@@ -11,14 +11,36 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
-// listCNP returns all Cilium network policies plus an availability flag so the
-// UI can distinguish "no policies yet" from "Cilium CRDs are not installed".
+// policyKind is which family of network policy a request is about; Cilium's
+// unless it says Kubernetes'.
+func policyKind(r *http.Request) string {
+	if r.URL.Query().Get("kind") == k8s.KindKubernetes {
+		return k8s.KindKubernetes
+	}
+	return k8s.KindCilium
+}
+
+// manifestKind is the family and scope a manifest kind stands for.
+func manifestKind(kind string) (family, scope string) {
+	switch kind {
+	case "NetworkPolicy":
+		return k8s.KindKubernetes, "namespace"
+	case "CiliumClusterwideNetworkPolicy":
+		return k8s.KindCilium, "cluster"
+	}
+	return k8s.KindCilium, "namespace"
+}
+
+// listCNP returns every network policy plus an availability flag, so the UI can
+// distinguish "no policies yet" from "none could be listed", and which
+// families there are, so it does not offer one the cluster does not have.
 func listCNP(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		records, err := store.ListCNP(r.Context())
+		records, kinds, err := store.ListCNP(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusOK, map[string]any{
 				"available": false,
+				"kinds":     kinds,
 				"policies":  []k8s.CNPRecord{},
 				"message":   err.Error(),
 			})
@@ -26,6 +48,7 @@ func listCNP(store *k8s.Store) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, map[string]any{
 			"available": true,
+			"kinds":     kinds,
 			"policies":  inScope(scopeOf(r), records, func(p k8s.CNPRecord) string { return p.Namespace }),
 		})
 	}
@@ -33,8 +56,9 @@ func listCNP(store *k8s.Store) http.HandlerFunc {
 
 func getCNP(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		kind := policyKind(r)
 		scope := r.URL.Query().Get("scope")
-		if scope != "cluster" {
+		if scope != "cluster" || kind == k8s.KindKubernetes {
 			scope = "namespace"
 		}
 		ns := r.URL.Query().Get("namespace")
@@ -48,7 +72,7 @@ func getCNP(store *k8s.Store) http.HandlerFunc {
 		if refuseOutside(w, r, ns) {
 			return
 		}
-		rec, err := store.GetCNP(r.Context(), scope, ns, chi.URLParam(r, "name"))
+		rec, err := store.GetCNP(r.Context(), kind, scope, ns, chi.URLParam(r, "name"))
 		if err != nil {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
@@ -58,7 +82,7 @@ func getCNP(store *k8s.Store) http.HandlerFunc {
 }
 
 // applyCNP creates or updates from raw YAML; the kind in the manifest decides
-// whether the policy is namespaced or cluster-wide.
+// whether the policy is Cilium's or Kubernetes', and namespaced or cluster-wide.
 func applyCNP(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -95,7 +119,7 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 		// An account limited to namespaces writes namespaced policies, in its
 		// namespaces. A manifest that cannot be read names none, and is refused.
 		if !scopeOf(r).cluster() {
-			if !parsed || manifest.Kind != "CiliumNetworkPolicy" {
+			if !parsed || (manifest.Kind != "CiliumNetworkPolicy" && manifest.Kind != "NetworkPolicy") {
 				refuseOutside(w, r, "")
 				return
 			}
@@ -112,8 +136,8 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 				}
 			}
 			if want := r.URL.Query().Get("scope"); want != "" && manifest.Kind != "" {
-				gotCluster := manifest.Kind == "CiliumClusterwideNetworkPolicy"
-				if gotCluster != (want == "cluster") {
+				family, scope := manifestKind(manifest.Kind)
+				if family != policyKind(r) || (scope == "cluster") != (want == "cluster") {
 					writeError(w, http.StatusBadRequest, fmt.Sprintf(
 						"manifest kind %s does not match the policy being edited; changing it would leave the original in place. Create a new policy instead", manifest.Kind))
 					return
@@ -123,11 +147,8 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 		// A create under a name that is taken replaced that policy without a
 		// word, which for one that is enforcing is a rule swapped unseen.
 		if parsed && chi.URLParam(r, "name") == "" && manifest.Metadata.Name != "" {
-			scope := "namespace"
-			if manifest.Kind == "CiliumClusterwideNetworkPolicy" {
-				scope = "cluster"
-			}
-			if _, err := store.GetCNP(r.Context(), scope, manifest.Metadata.Namespace, manifest.Metadata.Name); err == nil {
+			family, scope := manifestKind(manifest.Kind)
+			if _, err := store.GetCNP(r.Context(), family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name); err == nil {
 				writeError(w, http.StatusConflict, fmt.Sprintf(
 					"A network policy named %q already exists. Choose another name.", manifest.Metadata.Name))
 				return
@@ -143,8 +164,9 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 
 func deleteCNP(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		kind := policyKind(r)
 		scope := r.URL.Query().Get("scope")
-		if scope != "cluster" {
+		if scope != "cluster" || kind == k8s.KindKubernetes {
 			scope = "namespace"
 		}
 		ns := r.URL.Query().Get("namespace")
@@ -165,7 +187,7 @@ func deleteCNP(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "this policy is what isolates quarantined pods; release them on the Quarantine page instead")
 			return
 		}
-		if err := store.DeleteCNP(r.Context(), scope, ns, chi.URLParam(r, "name")); err != nil {
+		if err := store.DeleteCNP(r.Context(), kind, scope, ns, chi.URLParam(r, "name")); err != nil {
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}

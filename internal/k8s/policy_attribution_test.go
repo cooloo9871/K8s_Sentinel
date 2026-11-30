@@ -21,7 +21,68 @@ func emptyPolicyClient() *dynfake.FakeDynamicClient {
 	return dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		cnpGVR:  "CiliumNetworkPolicyList",
 		ccnpGVR: "CiliumClusterwideNetworkPolicyList",
+		npGVR:   "NetworkPolicyList",
 	})
+}
+
+// A Kubernetes NetworkPolicy drops by what it does not allow, so its denials
+// are found the same way an allowlist's are. The default deny is the case that
+// matters: it has no rules at all, and is responsible for every drop.
+func TestAttributionReadsKubernetesNetworkPolicies(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo", Labels: map[string]string{"app": "web"}},
+	})
+	client := emptyPolicyClient()
+	for _, y := range []string{`
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: demo
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+`, `
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: web-out
+  namespace: demo
+spec:
+  podSelector:
+    matchLabels:
+      app: web
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 10.0.0.0/8
+`, `
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: elsewhere
+  namespace: other
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+    - Egress
+`} {
+		s := &Store{client: client}
+		if err := s.ApplyCNPRaw(context.Background(), y, "test"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s := &Store{typed: typed, client: client}
+	if got := s.AttributePolicyDenial(context.Background(), "demo", "web", "ingress"); got != "default-deny" {
+		t.Errorf("ingress = %q, want default-deny", got)
+	}
+	if got := s.AttributePolicyDenial(context.Background(), "demo", "web", "egress"); got != "web-out" {
+		t.Errorf("egress = %q, want web-out", got)
+	}
 }
 
 // The allowlist policy that exposed the gap: it permits egress to port 80 only,

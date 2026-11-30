@@ -28,7 +28,9 @@ export type CNPScope = 'namespaced' | 'cluster'
 // range, or a domain name. The last two are for destinations that have neither
 // labels nor an identity worth naming: an external database subnet, a SaaS
 // endpoint.
-export type PeerKind = 'labels' | 'entity' | 'cidr' | 'fqdn'
+// 'any' is a Kubernetes NetworkPolicy rule with no peer at all: every source
+// or destination. Cilium's form does not offer it.
+export type PeerKind = 'labels' | 'entity' | 'cidr' | 'fqdn' | 'any'
 
 // Written on the policies this form generates, so editing one can reopen the
 // form instead of dropping to raw YAML. Matches how Admission Policy does it.
@@ -203,7 +205,7 @@ export function toLabelPairs(labels: Record<string, string>): LabelPair[] {
 }
 
 /** Reports label rows that are half filled in, which select nothing. */
-function labelRowErrors(pairs: LabelPair[], what: string): string[] {
+export function labelRowErrors(pairs: LabelPair[], what: string): string[] {
   const errors: string[] = []
   pairs.forEach((p, i) => {
     const key = p.key.trim()
@@ -215,12 +217,12 @@ function labelRowErrors(pairs: LabelPair[], what: string): string[] {
   return errors
 }
 
-const DNS1123 = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
+export const DNS1123 = /^[a-z0-9]([-a-z0-9]*[a-z0-9])?$/
 // Cilium's FQDNSelector shape, with * as the wildcard: no scheme, no spaces.
 const FQDN_RE = /^[*a-zA-Z0-9_][-*.a-zA-Z0-9_]*$/
 /** A well-formed IPv4 address or CIDR: four octets in range with no leading
  * zeros, prefix 0 to 32. */
-function isV4CIDR(v: string): boolean {
+export function isV4CIDR(v: string): boolean {
   const [addr, prefix, extra] = v.split('/')
   if (extra !== undefined) return false
   if (prefix !== undefined && (!/^(0|[1-9]\d?)$/.test(prefix) || Number(prefix) > 32)) return false
@@ -232,7 +234,7 @@ function isV4CIDR(v: string): boolean {
 /** A plausible IPv6 address or CIDR: hex groups and colons, one :: at most,
  * prefix 0 to 128. Deliberately looser than a full parser; the apiserver has
  * the final word, but 10.0.0.1:443 must not slip through as "IPv6". */
-function isV6CIDR(v: string): boolean {
+export function isV6CIDR(v: string): boolean {
   const [addr, prefix, extra] = v.split('/')
   if (extra !== undefined) return false
   if (prefix !== undefined && (!/^(0|[1-9]\d{0,2})$/.test(prefix) || Number(prefix) > 128)) return false
@@ -242,7 +244,7 @@ function isV6CIDR(v: string): boolean {
 }
 
 /** A bare address becomes a single-host CIDR, which is what Cilium expects. */
-function normalizeCIDR(v: string): string {
+export function normalizeCIDR(v: string): string {
   const s = v.trim()
   if (s.includes('/')) return s
   return s.includes(':') ? s + '/128' : s + '/32'
@@ -276,7 +278,7 @@ function filledHttp(r: CNPRule): HttpRule[] {
 }
 
 /** The ports of a rule, dropping rows left empty. */
-function filledPorts(r: CNPRule): PortEntry[] {
+export function filledPorts(r: CNPRule): PortEntry[] {
   return r.ports.filter(p => p.port.trim() !== '')
 }
 

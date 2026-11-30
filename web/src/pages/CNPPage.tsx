@@ -22,7 +22,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { YamlEditor } from '../components/YamlEditor'
 import { formatTWTime } from '../utils/time'
-import { cnpApi, namespaceApi, type CNPRecord } from '../api/client'
+import { cnpApi, namespaceApi, type CNPRecord, type NetworkPolicyKind } from '../api/client'
 import { NamespaceSelect } from '../components/NamespaceSelect'
 import { SelectorPreview } from '../components/SelectorPreview'
 import {
@@ -32,6 +32,10 @@ import {
   type CNPFormInput, type CNPRule, type CNPSection, type CNPDirection, type CNPMode, type CNPScope,
   type PeerKind, type LabelPair,
 } from '../utils/cnpForm'
+import {
+  emptyNPForm, npFormToYaml, plainMatchLabels, tryParseNPForm, validateNPForm,
+  type NPFormInput, type NPSection,
+} from '../utils/npForm'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 
@@ -115,12 +119,17 @@ function Field({ label, required, hint, className, children }: {
  *
  * Mode lives here rather than on the policy because it decides whether this
  * direction goes default-deny, and the two directions can differ.
+ *
+ * A Kubernetes NetworkPolicy has allow rules only, so it has no mode. What it
+ * has instead, passed as `native`, is a direction with no rules that is either
+ * left out or shut: its "deny all".
  */
-function RuleSection({ direction, section, onChange, clusterNamespaces }: {
+function RuleSection({ direction, section, onChange, clusterNamespaces, native }: {
   direction: CNPDirection
   section: CNPSection
   onChange: (next: CNPSection) => void
   clusterNamespaces: string[]
+  native?: { denyAll: boolean; onDenyAll: (denyAll: boolean) => void }
 }) {
   const setRules = (next: (rules: CNPRule[]) => CNPRule[]) =>
     onChange({ ...section, rules: next(section.rules) })
@@ -135,7 +144,18 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
         <Label className="text-sm font-medium">
           {direction === 'ingress' ? 'Ingress' : 'Egress'}
         </Label>
-        {section.rules.length > 0 && (
+        {native && section.rules.length === 0 && (
+          <Select value={native.denyAll ? 'deny' : 'open'} onValueChange={v => native.onDenyAll(v === 'deny')}>
+            <SelectTrigger className="h-8 w-36 text-sm"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="open">Unrestricted</SelectItem>
+                <SelectItem value="deny">Deny all</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
+        )}
+        {!native && section.rules.length > 0 && (
           <div className="flex items-center gap-2">
             <Label className="text-xs text-muted-foreground">Mode</Label>
             <Select value={section.mode} onValueChange={v => onChange({ ...section, mode: v as CNPMode })}>
@@ -154,7 +174,9 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
       {section.rules.length === 0 ? (
         <div className="flex items-center justify-between">
           <p className="text-[11px] text-muted-foreground">
-            No rules. This direction is left out of the policy.
+            {native?.denyAll
+              ? `No rules. All ${direction} is denied.`
+              : 'No rules. This direction is left out of the policy.'}
           </p>
           <Button variant="outline" size="sm" onClick={addRule}>+ Add rule</Button>
         </div>
@@ -183,6 +205,19 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
                   ? 'A reserved Cilium identity, which has no labels to select.'
                   : undefined}
               >
+                {native ? (
+                <Select value={r.peerKind}
+                  onValueChange={v => updateRule(i, r => ({ ...r, peerKind: v as PeerKind }))}>
+                  <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                  <SelectContent>
+                    <SelectGroup>
+                      <SelectItem value="labels">Labels</SelectItem>
+                      <SelectItem value="cidr">IP / CIDR</SelectItem>
+                      <SelectItem value="any">Any</SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                ) : (
                 <Select value={r.peerKind}
                   onValueChange={v => updateRule(i, r => ({ ...r, peerKind: v as PeerKind }))}>
                   <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
@@ -204,9 +239,10 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
                     </SelectGroup>
                   </SelectContent>
                 </Select>
+                )}
               </Field>
 
-              {r.peerKind === 'entity' ? (
+              {r.peerKind === 'any' ? null : r.peerKind === 'entity' ? (
                 <Field label={peerLabel(direction)} required>
                   <Select value={r.peerEntity}
                     onValueChange={v => updateRule(i, r => ({ ...r, peerEntity: v }))}>
@@ -297,7 +333,7 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
                 ))}
               </div>
 
-              <div className="flex flex-col gap-2 border-t pt-3">
+              {!native && <div className="flex flex-col gap-2 border-t pt-3">
                 <div className="flex items-center justify-between">
                   <Label className="text-xs">
                     L7 HTTP rules
@@ -358,7 +394,7 @@ function RuleSection({ direction, section, onChange, clusterNamespaces }: {
                     Alternatives: a request matching any of them matches the rule.
                   </p>
                 )}
-              </div>
+              </div>}
             </div>
           ))}
 
@@ -379,6 +415,9 @@ export function CNPPage() {
 
   const [policies, setPolicies] = useState<CNPRecord[]>([])
   const [available, setAvailable] = useState<boolean | null>(null)
+  // Which families the cluster has. Kubernetes' own is always there; Cilium's
+  // needs Cilium as the CNI.
+  const [kinds, setKinds] = useState<Record<NetworkPolicyKind, boolean>>({ cilium: true, kubernetes: true })
   const [unavailableMsg, setUnavailableMsg] = useState('')
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
@@ -396,6 +435,9 @@ export function CNPPage() {
   // Create flow only: build a simple rule in the form, or write YAML directly.
   const [mode, setMode] = useState<'form' | 'yaml'>('form')
   const [form, setForm] = useState<CNPFormInput>(emptyForm)
+  // Which family the form is writing, and the form for Kubernetes' own.
+  const [kind, setKind] = useState<NetworkPolicyKind>('cilium')
+  const [npForm, setNpForm] = useState<NPFormInput>(emptyNPForm)
   const [saving, setSaving] = useState(false)
   const [deleteTarget, setDeleteTarget] = useState<CNPRecord | null>(null)
   // A latch that flips once, unlike `loading` which toggles on every load. The
@@ -409,6 +451,7 @@ export function CNPPage() {
     try {
       const res = await cnpApi.list()
       setAvailable(res.available)
+      if (res.kinds) setKinds(res.kinds)
       setUnavailableMsg(res.message ?? '')
       setPolicies(res.policies ?? [])
       setPoliciesLoaded(true)
@@ -449,8 +492,9 @@ export function CNPPage() {
       if (!policiesLoaded) return
       const scope = searchParams.get('scope') ?? 'namespace'
       const ns = searchParams.get('namespace') ?? ''
+      const editKind = searchParams.get('kind') === 'kubernetes' ? 'kubernetes' : 'cilium'
       const rec = policies.find(x =>
-        x.name === editParam && x.scope === scope && (scope === 'cluster' || x.namespace === ns))
+        x.name === editParam && x.kind === editKind && x.scope === scope && (scope === 'cluster' || x.namespace === ns))
       if (!rec) {
         toast.error(`Policy ${editParam} no longer exists.`)
         navigate('/policies/network', { replace: true })
@@ -468,8 +512,16 @@ export function CNPPage() {
   }, [pathname, routeSearch, policiesLoaded])
   useEffect(() => { namespaceApi.list().then(setClusterNamespaces).catch(() => {}) }, [])
 
-  const formErrors = useMemo(() => validateCNPForm(form), [form])
-  const formYaml = useMemo(() => cnpFormToYaml(form), [form])
+  // A new policy opened before the list answered starts as Cilium's; on a
+  // cluster without Cilium that is a kind that cannot be applied.
+  useEffect(() => {
+    if (!editing && !kinds.cilium) setKind('kubernetes')
+  }, [kinds, editing])
+  const native = kind === 'kubernetes'
+  const formErrors = useMemo(() => native ? validateNPForm(npForm) : validateCNPForm(form), [native, form, npForm])
+  const formYaml = useMemo(() => native ? npFormToYaml(npForm) : cnpFormToYaml(form), [native, form, npForm])
+  const setNpSection = (direction: CNPDirection, next: Partial<NPSection>) =>
+    setNpForm(f => ({ ...f, [direction]: { ...f[direction], ...next } }))
   const setField = <K extends keyof CNPFormInput>(key: K, value: CNPFormInput[K]) =>
     setForm(prev => ({ ...prev, [key]: value }))
 
@@ -477,6 +529,8 @@ export function CNPPage() {
     setEditing(null)
     setMode(as)
     setForm(emptyForm())
+    setNpForm(emptyNPForm())
+    setKind(kinds.cilium ? 'cilium' : 'kubernetes')
     setYamlText('')
     setYamlValid(true)
     setEditorOpen(true)
@@ -487,14 +541,12 @@ export function CNPPage() {
   // and saving would silently drop the rest.
   const openEdit = (p: CNPRecord) => {
     setEditing(p)
-    const parsed = tryParseCNPForm(p.rawYaml)
-    if (parsed) {
-      setForm(parsed)
-      setMode('form')
-    } else {
-      setForm(emptyForm())
-      setMode('yaml')
-    }
+    setKind(p.kind)
+    const parsed = p.kind === 'kubernetes' ? null : tryParseCNPForm(p.rawYaml)
+    const parsedNative = p.kind === 'kubernetes' ? tryParseNPForm(p.rawYaml) : null
+    setForm(parsed ?? emptyForm())
+    setNpForm(parsedNative ?? emptyNPForm())
+    setMode(parsed || parsedNative ? 'form' : 'yaml')
     setYamlText(p.rawYaml)
     setYamlValid(true)
     setEditorOpen(true)
@@ -510,7 +562,7 @@ export function CNPPage() {
     if (!canApply) return
     setSaving(true)
     try {
-      if (editing) await cnpApi.update(editing.name, editing.namespace, editing.scope, outgoingYaml)
+      if (editing) await cnpApi.update(editing, outgoingYaml)
       else await cnpApi.apply(outgoingYaml)
       toast.success(editing ? 'Network policy updated.' : 'Network policy created.')
       load()
@@ -526,7 +578,7 @@ export function CNPPage() {
   const confirmDelete = async () => {
     if (!deleteTarget) return
     try {
-      await cnpApi.delete(deleteTarget.name, deleteTarget.scope, deleteTarget.namespace)
+      await cnpApi.delete(deleteTarget)
       toast.success(`Deleted ${deleteTarget.name}.`)
       load()
     } catch {
@@ -551,7 +603,7 @@ export function CNPPage() {
     return true
   })
 
-  // ── Cilium CRDs missing ──────────────────────────────────────────────────
+  // ── Nothing could be listed ──────────────────────────────────────────────
   if (available === false && !editorOpen) {
     return (
       <>
@@ -562,16 +614,13 @@ export function CNPPage() {
           <CardContent className="flex items-start gap-3 p-5">
             <IconAlertTriangle size={20} className="mt-0.5 shrink-0 text-amber-600" />
             <div className="flex flex-col gap-1.5">
-              <p className="text-sm font-medium text-amber-700">Cilium network policy CRDs not available</p>
-              <p className="text-xs text-amber-600">
-                This page manages <code className="font-mono">CiliumNetworkPolicy</code> and{' '}
-                <code className="font-mono">CiliumClusterwideNetworkPolicy</code>, which require Cilium as the cluster CNI.
-              </p>
+              <p className="text-sm font-medium text-amber-700">Network policies could not be listed</p>
               {unavailableMsg && (
-                <p className="mt-1 font-mono text-[11px] text-amber-600/80">{unavailableMsg}</p>
+                <p className="font-mono text-[11px] text-amber-600/80">{unavailableMsg}</p>
               )}
-              <p className="mt-1 text-xs text-amber-600">
-                On a Cilium cluster, also confirm K8s Sentinel&apos;s RBAC grants access to{' '}
+              <p className="text-xs text-amber-600">
+                Confirm K8s Sentinel&apos;s RBAC grants access to{' '}
+                <code className="font-mono">networkpolicies</code> and, on a Cilium cluster,{' '}
                 <code className="font-mono">ciliumnetworkpolicies</code>.
               </p>
             </div>
@@ -608,6 +657,63 @@ export function CNPPage() {
             {/* Left: form */}
             <Card>
               <CardContent className="flex flex-col gap-5 p-6">
+                <Field label="Kind">
+                  <Select value={kind} onValueChange={v => setKind(v as NetworkPolicyKind)} disabled={!!editing}>
+                    <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="cilium" disabled={!kinds.cilium}>
+                          {kinds.cilium ? 'Cilium' : 'Cilium (not installed)'}
+                        </SelectItem>
+                        <SelectItem value="kubernetes" disabled={!kinds.kubernetes}>
+                          {kinds.kubernetes ? 'Kubernetes' : 'Kubernetes (no access)'}
+                        </SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </Field>
+
+                {native ? (
+                  <>
+                    <div className="grid grid-cols-2 gap-4">
+                      <Field label="Name" required>
+                        <Input value={npForm.name} onChange={e => setNpForm(f => ({ ...f, name: e.target.value }))}
+                          readOnly={!!editing}
+                          className={`h-9 ${editing ? 'cursor-default opacity-60' : ''}`} />
+                      </Field>
+                      <Field label="Namespace" required>
+                        <NamespaceSelect
+                          value={npForm.namespace}
+                          onChange={v => setNpForm(f => ({ ...f, namespace: v }))}
+                          namespaces={clusterNamespaces}
+                          disabled={!!editing}
+                        />
+                      </Field>
+                    </div>
+                    <LabelRows
+                      title="Applies to"
+                      pairs={npForm.subject}
+                      onChange={pairs => setNpForm(f => ({ ...f, subject: pairs }))}
+                    />
+                    {npForm.namespace && (
+                      <SelectorPreview namespace={npForm.namespace} matchLabels={plainMatchLabels(npForm.subject)} />
+                    )}
+                    {(['ingress', 'egress'] as CNPDirection[]).map(direction => (
+                      <RuleSection
+                        key={direction}
+                        direction={direction}
+                        section={{ mode: 'whitelist', rules: npForm[direction].rules }}
+                        onChange={next => setNpSection(direction, { rules: next.rules })}
+                        clusterNamespaces={clusterNamespaces}
+                        native={{
+                          denyAll: npForm[direction].denyAll,
+                          onDenyAll: denyAll => setNpSection(direction, { denyAll }),
+                        }}
+                      />
+                    ))}
+                  </>
+                ) : (
+                <>
                 <div className="grid grid-cols-2 gap-4">
                   <Field label="Name" required>
                     <Input value={form.name} onChange={e => setField('name', e.target.value)}
@@ -734,6 +840,8 @@ export function CNPPage() {
                   onChange={next => setField('egress', next)}
                   clusterNamespaces={clusterNamespaces}
                 />
+                </>
+                )}
 
                 {formErrors.length > 0 && (
                   <ul className="flex flex-col gap-1 border-t pt-4">
@@ -754,7 +862,7 @@ export function CNPPage() {
               <div className="flex items-center justify-between border-b px-4 py-3">
                 <span className="text-sm font-medium">Generated YAML</span>
                 <Badge variant="secondary" className="font-mono text-[10px]">
-                  {form.scope === 'cluster' ? 'CiliumClusterwideNetworkPolicy' : 'CiliumNetworkPolicy'}
+                  {native ? 'NetworkPolicy' : form.scope === 'cluster' ? 'CiliumClusterwideNetworkPolicy' : 'CiliumNetworkPolicy'}
                 </Badge>
               </div>
               <CardContent className="min-h-0 flex-1 p-0">
@@ -820,6 +928,7 @@ export function CNPPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead>Name</TableHead>
+                  <TableHead>Kind</TableHead>
                   <TableHead>Scope</TableHead>
                   <TableHead>Applies to</TableHead>
                   <TableHead className="w-24">Rules</TableHead>
@@ -832,12 +941,12 @@ export function CNPPage() {
               <TableBody>
                 {filtered.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={isAdmin ? 8 : 7} className="py-10 text-center text-muted-foreground">
+                    <TableCell colSpan={isAdmin ? 9 : 8} className="py-10 text-center text-muted-foreground">
                       No policies found
                     </TableCell>
                   </TableRow>
                 ) : filtered.map(p => (
-                  <TableRow key={`${p.scope}-${p.namespace}-${p.name}`}>
+                  <TableRow key={`${p.kind}-${p.scope}-${p.namespace}-${p.name}`}>
                     <TableCell className="font-medium">
                       {p.name}
                       {p.hasL7 && (
@@ -845,11 +954,16 @@ export function CNPPage() {
                       )}
                     </TableCell>
                     <TableCell>
+                      <Badge variant="outline" className="text-[10px]">
+                        {p.kind === 'kubernetes' ? 'Kubernetes' : 'Cilium'}
+                      </Badge>
+                    </TableCell>
+                    <TableCell>
                       <Badge variant={p.scope === 'cluster' ? 'destructive' : 'secondary'} className="text-[10px]">
                         {p.scope === 'cluster' ? 'cluster-wide' : p.namespace}
                       </Badge>
                     </TableCell>
-                    <TableCell className="max-w-[220px] truncate font-mono text-xs text-muted-foreground" title={p.selector}>
+                    <TableCell className="max-w-[150px] truncate font-mono text-xs text-muted-foreground" title={p.selector}>
                       {p.selector}
                     </TableCell>
                     <TableCell className="text-xs text-muted-foreground">
@@ -865,7 +979,7 @@ export function CNPPage() {
                       <TableCell className="text-right">
                         <div className="flex justify-end gap-2">
                           <Button variant="outline" size="sm"
-                            onClick={() => navigate(`/policies/network/${p.name}/edit?scope=${p.scope}&namespace=${encodeURIComponent(p.namespace)}`)}>
+                            onClick={() => navigate(`/policies/network/${p.name}/edit?kind=${p.kind}&scope=${p.scope}&namespace=${encodeURIComponent(p.namespace)}`)}>
                             {managed(p) ? 'View' : 'Edit'}
                           </Button>
                           {!managed(p) && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget(p)}>Delete</Button>}

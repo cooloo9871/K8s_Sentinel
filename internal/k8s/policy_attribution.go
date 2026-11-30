@@ -189,6 +189,24 @@ func (s *Store) loadAttributionData(ctx context.Context) (attributionData, bool)
 	if list, err := s.client.Resource(ccnpGVR).List(ctx, fromCache); err == nil {
 		collect(list.Items, true)
 	}
+	// A Kubernetes NetworkPolicy drops the same way an allowlist does: by what
+	// it does not allow, with no rule for Hubble to name. Which directions it
+	// can be responsible for is what it restricts, not where it has rules: a
+	// default deny has none.
+	if list, err := s.client.Resource(npGVR).Namespace("").List(ctx, fromCache); err == nil {
+		for _, item := range list.Items {
+			specs := collectSpecs(item.Object)
+			sel := policySelector{Name: item.GetName(), Namespace: item.GetNamespace()}
+			_, _, sel.HasIngress, sel.HasEgress = nativeRules(specs)
+			for _, spec := range specs {
+				sel.MatchLabels, _, _ = unstructured.NestedStringMap(spec, "podSelector", "matchLabels")
+				if expr, ok, _ := unstructured.NestedSlice(spec, "podSelector", "matchExpressions"); ok && len(expr) > 0 {
+					sel.Unevaluatable = true
+				}
+			}
+			d.policies = append(d.policies, sel)
+		}
+	}
 	return d, ok
 }
 

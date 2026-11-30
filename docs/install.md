@@ -341,7 +341,7 @@ It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts
 | `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs |
 | `--yes` | Does not ask |
 
-Without `--purge` the policies stay and go on being enforced: network policies by Cilium, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Set `TETRAGON_NAMESPACE` if Tetragon is not in `kube-system`. A Trivy Operator outside `sentinel-system`, or a Tetragon outside `kube-system` (or `TETRAGON_NAMESPACE`), was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
+Without `--purge` the policies stay and go on being enforced: network policies by Cilium or whichever CNI enforces them, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Set `TETRAGON_NAMESPACE` if Tetragon is not in `kube-system`. A Trivy Operator outside `sentinel-system`, or a Tetragon outside `kube-system` (or `TETRAGON_NAMESPACE`), was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
 
 ## Container image
 
@@ -433,6 +433,7 @@ quarantine label; everything else is read-only.
 |---|---|---|
 | `cilium.io` | `tracingpolicies`, `tracingpoliciesnamespaced` | CRUD |
 | `cilium.io` | `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` | CRUD |
+| `networking.k8s.io` | `networkpolicies` | CRUD |
 | `cilium.io` | `ciliumnodes` | get, list |
 | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | CRUD |
 | `sentinel.io` | `vulnerabilitygates` | get, create, update |

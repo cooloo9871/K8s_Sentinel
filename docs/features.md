@@ -23,9 +23,19 @@ getting it running, see [install.md](install.md).
   - **Monitor All Process Executions** — observe process execution across every pod
   - **Monitor All File Access** — observe reads and writes on sensitive paths
 
-> Network rules are not part of the Tracing Policy templates or form — network access control belongs to [Network Policy](#network-policy-cilium). A `tcp_connect` kprobe bound to process context (for example, killing any binary other than an allow-listed one that opens an outbound connection) is still expressible in the YAML editor; it is the one network control CNP cannot represent, because CNP judges by workload identity and cannot distinguish processes inside a pod.
+> Network rules are not part of the Tracing Policy templates or form — network access control belongs to [Network Policy](#network-policy). A `tcp_connect` kprobe bound to process context (for example, killing any binary other than an allow-listed one that opens an outbound connection) is still expressible in the YAML editor; it is the one network control CNP cannot represent, because CNP judges by workload identity and cannot distinguish processes inside a pod.
 
-### Network Policy (Cilium)
+### Network Policy
+
+One list holds both families of network policy, and the **Kind** column says which each one is:
+
+- **Cilium** — `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy`. Needs Cilium as the CNI
+- **Kubernetes** — the `NetworkPolicy` of `networking.k8s.io/v1`, enforced by whichever CNI the cluster runs. On a cluster without Cilium it is the only kind offered
+
+**+ New Policy** asks for the kind first. **+ New YAML** takes a manifest of either. Two policies of one name in one namespace, one of each kind, are two policies: each is edited and deleted as itself, and an edit cannot turn one into the other.
+
+#### Cilium
+
 
 - Manage **CiliumNetworkPolicy** and **CiliumClusterwideNetworkPolicy** through a form builder, with a raw YAML editor for anything the form cannot express
 - A policy is anchored on **one** `endpointSelector`, which is what the form shows: **Applies to** belongs to the policy, while each rule contributes a peer with its own ports and HTTP rules
@@ -42,6 +52,22 @@ getting it running, see [install.md](install.md).
 - Policies built here carry `sentinel.io/builder: "true"`, so **Edit** reopens the form; anything else opens as YAML, since a hand-written policy can hold rules the form cannot show
 - The list shows what is easy to miss in raw YAML: whether a policy carries **L7** rules, and which direction it puts into **default deny**
 - Policy denials become Security Events, fire webhook alerts, reach syslog and show as red edges in Network Topology
+
+#### Kubernetes
+
+The form has the same shape, **Applies to** above the rules of each direction, and is narrower where Kubernetes is:
+
+- **Always namespaced.** There is no cluster-wide `NetworkPolicy`
+- **Applies to** may be left without a label, which selects every pod in the namespace. That is how a namespace-wide default deny is written
+- **Allow rules only.** Kubernetes has no deny rule, so there is no Blacklist and no Mode. A direction with rules permits what they name and drops the rest
+- **A direction with no rules is either Unrestricted or Deny all.** Unrestricted leaves it out of the policy. Deny all names it in `policyTypes` with nothing allowed. The form always writes `policyTypes`, since it is the one place that says a direction is restricted
+- A peer is **Labels** (with an optional **Peer namespace**), an **IP / CIDR**, or **Any**. Labels and a namespace in one rule mean pods with those labels *in* that namespace. The namespace is written as `kubernetes.io/metadata.name`, the label every namespace carries with its own name. **Any** writes a rule with no peer: every source or destination, on the ports given
+- **No Entity, FQDN or L7 HTTP rule.** Those are Cilium's
+- Policies built here carry `sentinel.io/builder: "true"`, so **Edit** reopens the form. Anything the form cannot show opens as YAML: `matchExpressions`, a namespace chosen by other labels, `ipBlock.except`, a named port, a port range, several peers in one rule, or `policyTypes` left out
+
+What Sentinel shows from a Kubernetes NetworkPolicy depends on the CNI. Under Cilium its denials are flows like any other, so they become Security Events naming the policy, fire alerts, and show as red edges in Network Topology. Under another CNI the policies are managed here and enforced there, and Sentinel does not see what they drop.
+
+Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `networkpolicies` in `networking.k8s.io`. Without it the list shows Cilium policies only and the Kubernetes kind reads **no access**.
 
 ### Quarantine
 

@@ -127,7 +127,7 @@ func TestTheQuarantinePolicyIsNotWrittenFromThePolicyList(t *testing.T) {
 	if w.Code != http.StatusConflict {
 		t.Errorf("edit = %d %s, want 409", w.Code, w.Body.String())
 	}
-	if _, err := store.GetCNP(context.Background(), "cluster", "", k8s.QuarantinePolicyName); err == nil {
+	if _, err := store.GetCNP(context.Background(), k8s.KindCilium, "cluster", "", k8s.QuarantinePolicyName); err == nil {
 		t.Error("a policy was written under the quarantine policy's name")
 	}
 	// A namespaced policy that happens to share the name is an ordinary policy.
@@ -136,5 +136,68 @@ func TestTheQuarantinePolicyIsNotWrittenFromThePolicyList(t *testing.T) {
 	applyCNP(store)(w, withClaims(httptest.NewRequest(http.MethodPost, "/api/cnp", bytes.NewReader(body)), "admin", auth.RoleAdmin))
 	if w.Code != http.StatusNoContent {
 		t.Errorf("a namespaced policy of the same name = %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A Kubernetes NetworkPolicy and a CiliumNetworkPolicy of one name in one
+// namespace are two policies. Each is made, found and removed as itself, and an
+// edit of one that sends the other's manifest is refused.
+func TestKubernetesAndCiliumPoliciesOfOneNameAreKeptApart(t *testing.T) {
+	client := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		{Group: "cilium.io", Version: "v2", Resource: "ciliumnetworkpolicies"}:            "CiliumNetworkPolicyList",
+		{Group: "cilium.io", Version: "v2", Resource: "ciliumclusterwidenetworkpolicies"}: "CiliumClusterwideNetworkPolicyList",
+		{Group: "networking.k8s.io", Version: "v1", Resource: "networkpolicies"}:          "NetworkPolicyList",
+	})
+	store := k8s.NewStore(client, nil, nil, "")
+	post := func(raw string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"rawYaml": raw})
+		w := httptest.NewRecorder()
+		applyCNP(store)(w, withClaims(httptest.NewRequest(http.MethodPost, "/api/cnp", bytes.NewReader(body)), "admin", auth.RoleAdmin))
+		return w
+	}
+	native := "apiVersion: networking.k8s.io/v1\nkind: NetworkPolicy\nmetadata:\n  name: web\n  namespace: demo\nspec:\n  podSelector: {}\n  policyTypes:\n    - Ingress\n"
+	cilium := "apiVersion: cilium.io/v2\nkind: CiliumNetworkPolicy\nmetadata:\n  name: web\n  namespace: demo\nspec:\n  endpointSelector: {}\n"
+	for _, raw := range []string{native, cilium} {
+		if w := post(raw); w.Code != http.StatusNoContent {
+			t.Fatalf("create = %d %s", w.Code, w.Body.String())
+		}
+	}
+	if w := post(native); w.Code != http.StatusConflict {
+		t.Errorf("second create of the Kubernetes policy = %d, want 409", w.Code)
+	}
+
+	records, kinds, err := store.ListCNP(context.Background())
+	if err != nil || len(records) != 2 || !kinds.Cilium || !kinds.Kubernetes {
+		t.Fatalf("list = %d policies, kinds %+v, err %v", len(records), kinds, err)
+	}
+
+	put := func(kind, raw string) *httptest.ResponseRecorder {
+		w, r := putCNP("web", "demo", "namespace&kind="+kind, raw)
+		applyCNP(store)(w, withClaims(r, "admin", auth.RoleAdmin))
+		return w
+	}
+	if w := put(k8s.KindKubernetes, native); w.Code != http.StatusNoContent {
+		t.Errorf("edit of the Kubernetes policy = %d %s", w.Code, w.Body.String())
+	}
+	if w := put(k8s.KindKubernetes, cilium); w.Code != http.StatusBadRequest {
+		t.Errorf("edit sending the other kind = %d, want 400", w.Code)
+	}
+	if w := put(k8s.KindCilium, native); w.Code != http.StatusBadRequest {
+		t.Errorf("edit of the Cilium policy sending a NetworkPolicy = %d, want 400", w.Code)
+	}
+
+	r := httptest.NewRequest(http.MethodDelete, "/api/cnp/web?namespace=demo&kind=kubernetes", nil)
+	rc := chi.NewRouteContext()
+	rc.URLParams.Add("name", "web")
+	w := httptest.NewRecorder()
+	deleteCNP(store)(w, withClaims(r.WithContext(context.WithValue(r.Context(), chi.RouteCtxKey, rc)), "admin", auth.RoleAdmin))
+	if w.Code != http.StatusNoContent {
+		t.Fatalf("delete = %d %s", w.Code, w.Body.String())
+	}
+	if _, err := store.GetCNP(context.Background(), k8s.KindCilium, "namespace", "demo", "web"); err != nil {
+		t.Error("deleting the Kubernetes policy took the Cilium one with it")
+	}
+	if _, err := store.GetCNP(context.Background(), k8s.KindKubernetes, "namespace", "demo", "web"); err == nil {
+		t.Error("the Kubernetes policy is still there")
 	}
 }

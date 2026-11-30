@@ -361,7 +361,10 @@ export const templateApi = {
     api.delete(`/templates/${id}`),
 }
 
+export type NetworkPolicyKind = 'cilium' | 'kubernetes'
+
 export interface CNPRecord {
+  kind: NetworkPolicyKind
   name: string
   namespace: string          // "" for cluster-wide
   scope: 'namespace' | 'cluster'
@@ -377,6 +380,8 @@ export interface CNPRecord {
 
 export interface CNPListResponse {
   available: boolean
+  // Which families could be listed: Cilium's is absent under another CNI.
+  kinds?: Record<NetworkPolicyKind, boolean>
   policies: CNPRecord[]
   message?: string
 }
@@ -390,10 +395,10 @@ export const cnpApi = {
   // renames the policy, moves it, or switches its kind — each would create a
   // copy and leave the original in place. A create has nothing to agree with
   // and POSTs.
-  update: (name: string, namespace: string, scope: string, rawYaml: string): Promise<void> =>
-    api.put(`/cnp/${name}`, { rawYaml }, { params: { namespace, scope } }),
-  delete: (name: string, scope: string, namespace: string): Promise<void> =>
-    api.delete(`/cnp/${name}`, { params: { scope, namespace } }),
+  update: (p: CNPRecord, rawYaml: string): Promise<void> =>
+    api.put(`/cnp/${p.name}`, { rawYaml }, { params: { namespace: p.namespace, scope: p.scope, kind: p.kind } }),
+  delete: (p: CNPRecord): Promise<void> =>
+    api.delete(`/cnp/${p.name}`, { params: { scope: p.scope, namespace: p.namespace, kind: p.kind } }),
 }
 
 export interface QuarantinedPod {

@@ -54,6 +54,7 @@ func routeClient(objs ...runtime.Object) *dynfake.FakeDynamicClient {
 			istioGatewayGVRs[1]:        "GatewayList",
 			cnpGVR:                     "CiliumNetworkPolicyList",
 			ccnpGVR:                    "CiliumClusterwideNetworkPolicyList",
+			npGVR:                      "NetworkPolicyList",
 			tcpRouteGVR:                "TCPRouteList",
 			tlsRouteGVR:                "TLSRouteList",
 			udpRouteGVR:                "UDPRouteList",

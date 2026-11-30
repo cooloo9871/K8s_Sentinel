@@ -121,7 +121,7 @@ fi
 # Before Tetragon and the CRDs go, while the objects can still be listed.
 if $PURGE; then
   echo "[policies] removing the policies made or edited in Sentinel"
-  for kind in tracingpolicies tracingpoliciesnamespaced ciliumnetworkpolicies ciliumclusterwidenetworkpolicies \
+  for kind in tracingpolicies tracingpoliciesnamespaced ciliumnetworkpolicies ciliumclusterwidenetworkpolicies networkpolicies.networking.k8s.io \
               validatingadmissionpolicies validatingadmissionpolicybindings; do
     served "$kind" || continue
     kubectl get "$kind" -A -o jsonpath='{range .items[*]}{.metadata.annotations.sentinel\.io/created-by}{"|"}{.metadata.namespace}{"|"}{.metadata.name}{"\n"}{end}' 2>/dev/null \

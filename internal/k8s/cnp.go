@@ -25,10 +25,30 @@ var (
 		Version:  "v2",
 		Resource: "ciliumclusterwidenetworkpolicies",
 	}
+	npGVR = schema.GroupVersionResource{
+		Group:    "networking.k8s.io",
+		Version:  "v1",
+		Resource: "networkpolicies",
+	}
 )
 
-// CNPRecord is a Cilium network policy flattened for the UI.
+// The two families of network policy this page manages. Kubernetes' own is
+// always namespaced; Cilium's is namespaced or cluster-wide.
+const (
+	KindCilium     = "cilium"
+	KindKubernetes = "kubernetes"
+)
+
+// CNPKinds says which families could be listed. Cilium's is absent on a
+// cluster with another CNI, and either is when the RBAC does not grant it.
+type CNPKinds struct {
+	Cilium     bool `json:"cilium"`
+	Kubernetes bool `json:"kubernetes"`
+}
+
+// CNPRecord is a network policy, Cilium's or Kubernetes' own, flattened for the UI.
 type CNPRecord struct {
+	Kind         string `json:"kind"` // "cilium" | "kubernetes"
 	Name         string `json:"name"`
 	Namespace    string `json:"namespace"` // empty for cluster-wide policies
 	Scope        string `json:"scope"`     // "namespace" | "cluster"
@@ -42,50 +62,65 @@ type CNPRecord struct {
 	RawYAML      string `json:"rawYaml"`
 }
 
-func cnpResource(scope string) schema.GroupVersionResource {
+func cnpResource(kind, scope string) schema.GroupVersionResource {
+	if kind == KindKubernetes {
+		return npGVR
+	}
 	if scope == "cluster" {
 		return ccnpGVR
 	}
 	return cnpGVR
 }
 
-// ListCNP returns all namespaced and cluster-wide Cilium network policies.
-// Returns ErrCiliumCRDMissing when the CRDs are not installed.
-func (s *Store) ListCNP(ctx context.Context) ([]CNPRecord, error) {
+// ListCNP returns every network policy: Cilium's, namespaced and cluster-wide,
+// and Kubernetes' own. It says which families it could list, and fails only
+// when it could list none.
+func (s *Store) ListCNP(ctx context.Context) ([]CNPRecord, CNPKinds, error) {
 	if s.client == nil {
-		return nil, fmt.Errorf("kubernetes client not initialised")
+		return nil, CNPKinds{}, fmt.Errorf("kubernetes client not initialised")
 	}
 	records := []CNPRecord{}
+
+	npList, npErr := s.client.Resource(npGVR).Namespace("").List(ctx, metav1.ListOptions{})
+	if npErr == nil {
+		for _, item := range npList.Items {
+			records = append(records, toCNPRecord(item, KindKubernetes, "namespace"))
+		}
+	}
 
 	nsList, nsErr := s.client.Resource(cnpGVR).Namespace("").List(ctx, metav1.ListOptions{})
 	if nsErr == nil {
 		for _, item := range nsList.Items {
-			records = append(records, toCNPRecord(item, "namespace"))
+			records = append(records, toCNPRecord(item, KindCilium, "namespace"))
 		}
 	}
 	cwList, cwErr := s.client.Resource(ccnpGVR).List(ctx, metav1.ListOptions{})
 	if cwErr == nil {
 		for _, item := range cwList.Items {
-			records = append(records, toCNPRecord(item, "cluster"))
+			records = append(records, toCNPRecord(item, KindCilium, "cluster"))
 		}
 	}
-	// Both failing means the CRDs are absent (or RBAC is missing) — surface it
-	// so the UI can explain instead of showing a misleading empty list.
-	if nsErr != nil && cwErr != nil {
-		return nil, fmt.Errorf("list Cilium network policies: %w", nsErr)
+	kinds := CNPKinds{Cilium: nsErr == nil || cwErr == nil, Kubernetes: npErr == nil}
+	// Nothing listed is not an empty cluster: surface it so the UI can explain
+	// instead of showing a misleading empty list.
+	if !kinds.Cilium && !kinds.Kubernetes {
+		return nil, kinds, fmt.Errorf("list network policies: %w", npErr)
 	}
 
 	sort.Slice(records, func(i, j int) bool {
 		if records[i].Namespace != records[j].Namespace {
 			return records[i].Namespace < records[j].Namespace
 		}
-		return records[i].Name < records[j].Name
+		if records[i].Name != records[j].Name {
+			return records[i].Name < records[j].Name
+		}
+		return records[i].Kind < records[j].Kind
 	})
-	return records, nil
+	return records, kinds, nil
 }
 
-func (s *Store) GetCNP(ctx context.Context, scope, namespace, name string) (CNPRecord, error) {
-	gvr := cnpResource(scope)
+func (s *Store) GetCNP(ctx context.Context, kind, scope, namespace, name string) (CNPRecord, error) {
+	gvr := cnpResource(kind, scope)
 	var (
 		item *unstructured.Unstructured
 		err  error
@@ -96,13 +131,13 @@ func (s *Store) GetCNP(ctx context.Context, scope, namespace, name string) (CNPR
 		item, err = s.client.Resource(gvr).Namespace(namespace).Get(ctx, name, metav1.GetOptions{})
 	}
 	if err != nil {
-		return CNPRecord{}, fmt.Errorf("get Cilium network policy %q: %w", name, err)
+		return CNPRecord{}, fmt.Errorf("get network policy %q: %w", name, err)
 	}
-	return toCNPRecord(*item, scope), nil
+	return toCNPRecord(*item, kind, scope), nil
 }
 
-// ApplyCNPRaw creates or updates a Cilium network policy from raw YAML.
-// Scope is derived from the manifest kind, so the caller does not pass it.
+// ApplyCNPRaw creates or updates a network policy from raw YAML. Which family
+// and scope it is comes from the manifest kind, so the caller does not pass them.
 func (s *Store) ApplyCNPRaw(ctx context.Context, rawYAML, createdBy string) error {
 	jsonBytes, err := yaml.YAMLToJSON([]byte(rawYAML))
 	if err != nil {
@@ -120,8 +155,10 @@ func (s *Store) ApplyCNPRaw(ctx context.Context, rawYAML, createdBy string) erro
 		gvr = cnpGVR
 	case "CiliumClusterwideNetworkPolicy":
 		gvr = ccnpGVR
+	case "NetworkPolicy":
+		gvr = npGVR
 	default:
-		return fmt.Errorf("unsupported kind %q, expected CiliumNetworkPolicy or CiliumClusterwideNetworkPolicy", kind)
+		return fmt.Errorf("unsupported kind %q, expected NetworkPolicy, CiliumNetworkPolicy or CiliumClusterwideNetworkPolicy", kind)
 	}
 	clusterScoped := gvr == ccnpGVR
 
@@ -134,7 +171,7 @@ func (s *Store) ApplyCNPRaw(ctx context.Context, rawYAML, createdBy string) erro
 		// Cluster-wide policies must not carry a namespace
 		obj.SetNamespace("")
 	} else if ns == "" {
-		return fmt.Errorf("metadata.namespace is required for CiliumNetworkPolicy")
+		return fmt.Errorf("metadata.namespace is required for %s", kind)
 	}
 
 	setCreatedByAnnotation(obj, createdBy)
@@ -174,8 +211,8 @@ func (s *Store) ApplyCNPRaw(ctx context.Context, rawYAML, createdBy string) erro
 	return err
 }
 
-func (s *Store) DeleteCNP(ctx context.Context, scope, namespace, name string) error {
-	gvr := cnpResource(scope)
+func (s *Store) DeleteCNP(ctx context.Context, kind, scope, namespace, name string) error {
+	gvr := cnpResource(kind, scope)
 	var err error
 	if scope == "cluster" {
 		err = s.client.Resource(gvr).Delete(ctx, name, metav1.DeleteOptions{})
@@ -183,12 +220,12 @@ func (s *Store) DeleteCNP(ctx context.Context, scope, namespace, name string) er
 		err = s.client.Resource(gvr).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	}
 	if err != nil {
-		return fmt.Errorf("delete Cilium network policy %q: %w", name, err)
+		return fmt.Errorf("delete network policy %q: %w", name, err)
 	}
 	return nil
 }
 
-func toCNPRecord(item unstructured.Unstructured, scope string) CNPRecord {
+func toCNPRecord(item unstructured.Unstructured, kind, scope string) CNPRecord {
 	rawYAML := ""
 	if rawJSON, err := json.Marshal(item.Object); err == nil {
 		if y, err := yaml.JSONToYAML(rawJSON); err == nil {
@@ -202,6 +239,10 @@ func toCNPRecord(item unstructured.Unstructured, scope string) CNPRecord {
 	ingress, egress := 0, 0
 	hasL7 := false
 	denyIngress, denyEgress := false, false
+	if kind == KindKubernetes {
+		ingress, egress, denyIngress, denyEgress = nativeRules(specs)
+		specs = nil
+	}
 	for _, spec := range specs {
 		// Whether this spec has rules in each direction. Cilium derives
 		// default-deny from that, but enableDefaultDeny overrides it.
@@ -266,10 +307,11 @@ func toCNPRecord(item unstructured.Unstructured, scope string) CNPRecord {
 	}
 
 	return CNPRecord{
+		Kind:         kind,
 		Name:         item.GetName(),
 		Namespace:    item.GetNamespace(),
 		Scope:        scope,
-		Selector:     describeSelector(specs),
+		Selector:     describeSelector(collectSpecs(item.Object)),
 		IngressRules: ingress,
 		EgressRules:  egress,
 		HasL7:        hasL7,
@@ -278,6 +320,26 @@ func toCNPRecord(item unstructured.Unstructured, scope string) CNPRecord {
 		CreatedAt:    createdAt,
 		RawYAML:      rawYAML,
 	}
+}
+
+// nativeRules counts the rules of a Kubernetes NetworkPolicy and says which
+// directions it isolates. That is what policyTypes names; left out, it is
+// ingress always and egress when there are egress rules.
+func nativeRules(specs []map[string]interface{}) (ingress, egress int, denyIngress, denyEgress bool) {
+	for _, spec := range specs {
+		in, _, _ := unstructured.NestedSlice(spec, "ingress")
+		eg, _, _ := unstructured.NestedSlice(spec, "egress")
+		ingress, egress = len(in), len(eg)
+		types, found, _ := unstructured.NestedStringSlice(spec, "policyTypes")
+		if !found || len(types) == 0 {
+			return ingress, egress, true, egress > 0
+		}
+		for _, t := range types {
+			denyIngress = denyIngress || t == "Ingress"
+			denyEgress = denyEgress || t == "Egress"
+		}
+	}
+	return
 }
 
 // collectSpecs normalizes the spec/specs duality into a single slice.
@@ -320,11 +382,12 @@ func rulesPresent(rules []interface{}) bool {
 	return false
 }
 
-// describeSelector renders endpointSelector / nodeSelector as "k=v, k2=v2",
-// or "all endpoints" when the selector is empty (which matches everything).
+// describeSelector renders endpointSelector / nodeSelector / podSelector as
+// "k=v, k2=v2", or "all endpoints" ("all pods" for a Kubernetes policy) when
+// the selector is empty, which matches everything.
 func describeSelector(specs []map[string]interface{}) string {
 	for _, spec := range specs {
-		for _, field := range []string{"endpointSelector", "nodeSelector"} {
+		for _, field := range []string{"endpointSelector", "nodeSelector", "podSelector"} {
 			sel, ok, _ := unstructured.NestedMap(spec, field)
 			if !ok {
 				continue
@@ -344,6 +407,9 @@ func describeSelector(specs []map[string]interface{}) string {
 			}
 			if expr, ok, _ := unstructured.NestedSlice(sel, "matchExpressions"); ok && len(expr) > 0 {
 				return fmt.Sprintf("%d match expression(s)", len(expr))
+			}
+			if field == "podSelector" {
+				return "all pods"
 			}
 			return "all endpoints"
 		}
