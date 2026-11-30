@@ -422,6 +422,7 @@ export function CNPPage() {
   const [loading, setLoading] = useState(true)
   const [search, setSearch] = useState('')
   const [nsFilter, setNsFilter] = useState<string[]>([])
+  const [kindFilter, setKindFilter] = useState<'all' | NetworkPolicyKind>('all')
   // Every namespace in the cluster, for the form. The filter's list comes from
   // the loaded policies instead, since filtering to an empty one is a dead end —
   // but creating a policy in a namespace that has none yet is the normal case.
@@ -594,6 +595,7 @@ export function CNPPage() {
 
   const filtered = policies.filter(p => {
     if (!matchesScopeFilter(p.scope, p.namespace, nsFilter)) return false
+    if (kindFilter !== 'all' && p.kind !== kindFilter) return false
     if (search) {
       const q = search.toLowerCase()
       if (!p.name.toLowerCase().includes(q) &&
@@ -666,7 +668,7 @@ export function CNPPage() {
                           {kinds.cilium ? 'Cilium' : 'Cilium (not installed)'}
                         </SelectItem>
                         <SelectItem value="kubernetes" disabled={!kinds.kubernetes}>
-                          {kinds.kubernetes ? 'Kubernetes' : 'Kubernetes (no access)'}
+                          {kinds.kubernetes ? 'Native' : 'Native (no access)'}
                         </SelectItem>
                       </SelectGroup>
                     </SelectContent>
@@ -902,6 +904,16 @@ export function CNPPage() {
             className="h-8 w-56 text-sm"
           />
           <ScopeFilter value={nsFilter} onChange={setNsFilter} namespaces={namespaces} />
+          <Select value={kindFilter} onValueChange={v => setKindFilter(v as 'all' | NetworkPolicyKind)}>
+            <SelectTrigger className="h-8 w-32 text-sm"><SelectValue /></SelectTrigger>
+            <SelectContent>
+              <SelectGroup>
+                <SelectItem value="all">All kinds</SelectItem>
+                <SelectItem value="cilium">Cilium</SelectItem>
+                <SelectItem value="kubernetes">Native</SelectItem>
+              </SelectGroup>
+            </SelectContent>
+          </Select>
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
@@ -955,7 +967,7 @@ export function CNPPage() {
                     </TableCell>
                     <TableCell>
                       <Badge variant="outline" className="text-[10px]">
-                        {p.kind === 'kubernetes' ? 'Kubernetes' : 'Cilium'}
+                        {p.kind === 'kubernetes' ? 'Native' : 'Cilium'}
                       </Badge>
                     </TableCell>
                     <TableCell>

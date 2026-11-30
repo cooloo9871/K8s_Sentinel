@@ -30,9 +30,9 @@ getting it running, see [install.md](install.md).
 One list holds both families of network policy, and the **Kind** column says which each one is:
 
 - **Cilium** — `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy`. Needs Cilium as the CNI
-- **Kubernetes** — the `NetworkPolicy` of `networking.k8s.io/v1`, enforced by whichever CNI the cluster runs. On a cluster without Cilium it is the only kind offered
+- **Native** — Kubernetes' own `NetworkPolicy` of `networking.k8s.io/v1`, enforced by whichever CNI the cluster runs. On a cluster without Cilium it is the only kind offered
 
-**+ New Policy** asks for the kind first. **+ New YAML** takes a manifest of either. Two policies of one name in one namespace, one of each kind, are two policies: each is edited and deleted as itself, and an edit cannot turn one into the other.
+A filter beside the namespace filter narrows the list to one kind. **+ New Policy** asks for the kind first. **+ New YAML** takes a manifest of either. Two policies of one name in one namespace, one of each kind, are two policies: each is edited and deleted as itself, and an edit cannot turn one into the other.
 
 #### Cilium
 
@@ -53,7 +53,7 @@ One list holds both families of network policy, and the **Kind** column says whi
 - The list shows what is easy to miss in raw YAML: whether a policy carries **L7** rules, and which direction it puts into **default deny**
 - Policy denials become Security Events, fire webhook alerts, reach syslog and show as red edges in Network Topology
 
-#### Kubernetes
+#### Native
 
 The form has the same shape, **Applies to** above the rules of each direction, and is narrower where Kubernetes is:
 
@@ -67,7 +67,7 @@ The form has the same shape, **Applies to** above the rules of each direction, a
 
 What Sentinel shows from a Kubernetes NetworkPolicy depends on the CNI. Under Cilium its denials are flows like any other, so they become Security Events naming the policy, fire alerts, and show as red edges in Network Topology. Under another CNI the policies are managed here and enforced there, and Sentinel does not see what they drop.
 
-Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `networkpolicies` in `networking.k8s.io`. Without it the list shows Cilium policies only and the Kubernetes kind reads **no access**.
+Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `networkpolicies` in `networking.k8s.io`. Without it the list shows Cilium policies only and the Native kind reads **no access**.
 
 ### Quarantine
 
