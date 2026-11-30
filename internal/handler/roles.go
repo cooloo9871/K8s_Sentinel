@@ -86,14 +86,9 @@ func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 	}
 }
 
-func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, dir *auth.Directory) http.HandlerFunc {
+func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := auth.Role(chi.URLParam(r, "name"))
-		// Nor could the people of a directory group that is given it.
-		if dir != nil && dir.UsesRole(name) {
-			writeError(w, http.StatusConflict, "A directory group is given this role. Change the group mapping first.")
-			return
-		}
 		// An account left on a role that is gone could do nothing at all.
 		n := 0
 		for _, u := range users.List() {

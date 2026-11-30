@@ -174,7 +174,6 @@ func main() {
 		Store:           store,
 		Users:           users,
 		Roles:           auth.NewRoleStore(data("roles.json")),
-		Directory:       auth.NewDirectory(data("ldap.json")),
 		Secret:          secret,
 		Alerts:          alerts,
 		Dispatcher:      dispatcher,

@@ -24,11 +24,9 @@ import (
 
 // Config holds dependencies for all handlers.
 type Config struct {
-	Store *k8s.Store
-	Users *auth.UserStore
-	Roles *auth.RoleStore
-	// Sign-in through an LDAP directory. Nil is a tree without one.
-	Directory       *auth.Directory
+	Store           *k8s.Store
+	Users           *auth.UserStore
+	Roles           *auth.RoleStore
 	Secret          []byte
 	Alerts          *alert.Store
 	Dispatcher      *alert.Dispatcher
@@ -53,9 +51,6 @@ func New(cfg Config) http.Handler {
 	if cfg.Roles == nil {
 		cfg.Roles = auth.NewRoleStore("")
 	}
-	if cfg.Directory == nil {
-		cfg.Directory = auth.NewDirectory("")
-	}
 	// Five failed logins per source IP a minute, then a brief block; slows brute
 	// force without letting an attacker lock a real user out.
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
@@ -73,13 +68,12 @@ func New(cfg Config) http.Handler {
 	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
 
 	// Public auth
-	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Secret, loginLimiter, cfg.Audit, cfg.Directory))
-	r.Get("/api/auth/methods", authMethodsHandler(cfg.Directory))
+	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Secret, loginLimiter, cfg.Audit))
 	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret))
 
 	// Authenticated routes
 	r.Group(func(r chi.Router) {
-		r.Use(authMiddleware(cfg.Secret, cfg.Users, cfg.Roles, cfg.Directory))
+		r.Use(authMiddleware(cfg.Secret, cfg.Users, cfg.Roles))
 		// A user who must change their password can reach only /me and their own
 		// password change until they do.
 		r.Use(mustChangeGate(cfg.Users))
@@ -246,7 +240,6 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/users", listUsersHandler(cfg.Users))
 			r.Get("/api/roles", listRolesHandler(cfg.Roles, cfg.Users))
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
-			r.Get("/api/settings/ldap", getLDAPHandler(cfg.Directory))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaSystem, manage), audited)
 				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles))
@@ -255,10 +248,8 @@ func New(cfg Config) http.Handler {
 				r.Delete("/api/users/{username}", deleteUserHandler(cfg.Users))
 				r.Post("/api/roles", createRoleHandler(cfg.Roles))
 				r.Put("/api/roles/{name}", updateRoleHandler(cfg.Roles))
-				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users, cfg.Directory))
+				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users))
 				r.Put("/api/settings/session-ttl", setSessionTTLHandler(cfg.Users))
-				r.Put("/api/settings/ldap", setLDAPHandler(cfg.Directory, cfg.Roles))
-				r.Post("/api/settings/ldap/test", testLDAPHandler(cfg.Directory))
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
 			})

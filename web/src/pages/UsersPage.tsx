@@ -26,7 +26,7 @@ const MIN_PASSWORD_LENGTH = 8
 // shown with a capital and the rest as they were typed.
 const BUILT_IN = ['admin', 'viewer']
 
-export function RoleSelect({ value, onChange, roles }: { value: string; onChange: (v: string) => void; roles: string[] }) {
+function RoleSelect({ value, onChange, roles }: { value: string; onChange: (v: string) => void; roles: string[] }) {
   return (
     <Select value={value} onValueChange={onChange}>
       <SelectTrigger className="h-8 w-56 text-sm"><SelectValue /></SelectTrigger>
@@ -41,7 +41,7 @@ export function RoleSelect({ value, onChange, roles }: { value: string; onChange
   )
 }
 
-export function AccessPicker({ limited, onLimited, chosen, onChosen, namespaces }: {
+function AccessPicker({ limited, onLimited, chosen, onChosen, namespaces }: {
   limited: boolean
   onLimited: (v: boolean) => void
   chosen: string[]

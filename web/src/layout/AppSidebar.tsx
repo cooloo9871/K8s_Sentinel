@@ -64,7 +64,6 @@ const GROUPS: NavGroup[] = [
     items: [
       { to: '/settings/users', label: 'Users', area: 'system', clusterOnly: true },
       { to: '/settings/roles', label: 'Roles', area: 'system', clusterOnly: true },
-      { to: '/settings/sso', label: 'Single Sign-On', area: 'system', clusterOnly: true },
       { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true },
       { to: '/security/rsyslog', label: 'Syslog', area: 'notifications', clusterOnly: true },
       { to: '/settings/retention', label: 'Event Retention', area: 'system', clusterOnly: true },

@@ -8,7 +8,6 @@ import { DiscoveryProvider } from './layout/DiscoveryProvider'
 import { AuthProvider, useAuth } from './layout/AuthContext'
 import type { Area } from './api/client'
 import { RolesPage } from './pages/RolesPage'
-import { SsoPage } from './pages/SsoPage'
 import { LoginPage } from './pages/LoginPage'
 import { ForcePasswordChangePage } from './pages/ForcePasswordChangePage'
 import { DashboardPage } from './pages/DashboardPage'
@@ -97,7 +96,6 @@ function AppRoutes() {
           <Route path="/security/rsyslog" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/new" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/:id/edit" element={page('notifications', <RsyslogPage />, true)} />
-          <Route path="/settings/sso" element={page('system', <SsoPage />, true)} />
           <Route path="/settings/retention" element={page('system', <SecurityRetentionPage />, true)} />
           <Route path="/settings/audit" element={page('system', <AuditLogPage />, true)} />
           <Route path="/security/admission" element={page('events', <AdmissionEventsPage />)} />

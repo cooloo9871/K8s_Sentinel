@@ -33,9 +33,6 @@ type User struct {
 	// Unix seconds of the last password change. A session signed before it is
 	// no longer accepted, so resetting a password ends whoever was using it.
 	PasswordChangedAt int64 `json:"passwordChangedAt,omitempty"`
-	// SourceLDAP for an account that signed in through the directory. Such an
-	// account is in no file, so this is never written.
-	Source string `json:"-"`
 }
 
 // MinPasswordLength is the shortest password accepted. Short enough not to

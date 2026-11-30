@@ -13,9 +13,6 @@ import (
 type Claims struct {
 	Username string `json:"username"`
 	Role     Role   `json:"role"`
-	// SourceLDAP for a session made through the directory; a local account's
-	// has none. It says which of the two the name is looked up in.
-	Source string `json:"src,omitempty"`
 	// Not in the token: read from the account on every request, as the role is.
 	Namespaces []string `json:"-"`
 	// What the account's role grants, resolved on every request too.
@@ -75,7 +72,6 @@ func SignToken(secret []byte, u User, expiry time.Duration) (string, error) {
 	claims := Claims{
 		Username: u.Username,
 		Role:     u.Role,
-		Source:   u.Source,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        fmt.Sprintf("%x", jti),
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
