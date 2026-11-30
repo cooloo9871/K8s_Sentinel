@@ -73,7 +73,7 @@ export function AuditLogPage() {
 
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Audit Log</h4>
         </div>

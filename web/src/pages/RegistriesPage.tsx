@@ -348,7 +348,7 @@ function RegistryImages({ id, isAdmin }: { id: string; isAdmin: boolean }) {
 
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">{registry.name}</h4>
           <p className="font-mono text-sm text-muted-foreground">{registry.url}</p>
@@ -507,7 +507,7 @@ function RegistryImages({ id, isAdmin }: { id: string; isAdmin: boolean }) {
                       {open && (
                         <TableRow className="bg-muted/30 hover:bg-muted/30">
                           <TableCell colSpan={9} className="py-3 pl-10 pr-6">
-                            <div className="flex flex-col gap-3 text-xs">
+                            <div className="sticky left-10 w-[calc(100cqw-4rem)] flex flex-col gap-3 text-xs">
                               <span className="font-mono" style={{ wordBreak: 'break-all' }}>{img.image}</span>
                               {!img.scanned && (
                                 <p className="whitespace-normal text-amber-700" style={{ wordBreak: 'break-word' }}>
@@ -652,7 +652,7 @@ export function RegistriesPage() {
 
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <h4 className="text-xl font-semibold">Registries</h4>
         {isAdmin && <Button onClick={() => navigate(`${BASE}/new`)}>+ Add Registry</Button>}
       </div>

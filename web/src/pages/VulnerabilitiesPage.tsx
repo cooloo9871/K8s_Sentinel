@@ -82,7 +82,7 @@ export function VulnerabilitiesPage() {
   }
 
   const header = (actions?: React.ReactNode) => (
-    <div className="mb-4 flex items-start justify-between">
+    <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
       <h4 className="text-xl font-semibold">Vulnerabilities</h4>
       <div className="flex gap-2">
         {actions}
@@ -324,12 +324,14 @@ export function VulnerabilitiesPage() {
                       {open && (
                         <TableRow className="bg-muted/30 hover:bg-muted/30">
                           <TableCell colSpan={11} className="py-3 pl-10 pr-6">
-                            <WorkloadDetail
-                              workload={w}
-                              detail={details[key]}
-                              showAll={showAll.has(key)}
-                              onShowAll={() => setShowAll(prev => new Set(prev).add(key))}
-                            />
+                            <div className="sticky left-10 w-[calc(100cqw-4rem)]">
+                              <WorkloadDetail
+                                workload={w}
+                                detail={details[key]}
+                                showAll={showAll.has(key)}
+                                onShowAll={() => setShowAll(prev => new Set(prev).add(key))}
+                              />
+                            </div>
                           </TableCell>
                         </TableRow>
                       )}

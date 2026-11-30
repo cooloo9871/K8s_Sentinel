@@ -115,7 +115,7 @@ export function TetragonStatusPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Event Sources</h4>
         </div>
@@ -180,7 +180,7 @@ export function TetragonStatusPage() {
           <p className="text-sm">Make sure Tetragon is installed in the kube-system namespace</p>
         </div>
       ) : (
-        <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+        <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
           {agents
             .sort((a, b) => a.nodeName.localeCompare(b.nodeName))
             .map(agent => (

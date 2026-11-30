@@ -201,7 +201,7 @@ export function PolicyTemplatesPage() {
   if (showNewForm) {
     return (
       <>
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">New Template</h4>
             <p className="text-sm text-muted-foreground">
@@ -252,7 +252,7 @@ export function PolicyTemplatesPage() {
   if (editingTemplate) {
     return (
       <>
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">{canManage && editingTemplate?.custom ? 'Edit Template' : 'View Template'}</h4>
             <p className="text-sm text-muted-foreground">{editingTemplate.name}</p>
@@ -273,14 +273,14 @@ export function PolicyTemplatesPage() {
   /* ── template list ── */
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Policy Templates</h4>
         </div>
       </div>
 
-      <div className="mb-4 flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             placeholder="Search by name..."
             value={search}
@@ -309,7 +309,7 @@ export function PolicyTemplatesPage() {
         )}
       </div>
 
-      <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-3">
+      <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
         {filteredTemplates.length === 0 && (
           <p className="col-span-full py-10 text-center text-sm text-muted-foreground">No templates found</p>
         )}
@@ -328,7 +328,7 @@ export function PolicyTemplatesPage() {
             <CardContent className="pt-3">
               {t.description && <p className="text-xs text-muted-foreground mb-3">{t.description}</p>}
               <pre className="rounded bg-muted px-3 py-2 text-[10px] font-mono overflow-x-auto max-h-48">{t.yaml.trim()}</pre>
-              <div className="mt-2 flex gap-2">
+              <div className="mt-2 flex flex-wrap gap-2">
                 <Button variant="ghost" size="sm" className="flex-1 text-xs" onClick={() => openEditor(t)}>{canManage && t.custom ? 'Open in Editor' : 'View YAML'}</Button>
                 {canManage && t.custom && (
                   <Button variant="ghost" size="sm" className="text-xs text-destructive hover:text-destructive" onClick={() => setDeleteTarget(t)}>Delete</Button>

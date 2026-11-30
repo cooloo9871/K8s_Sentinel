@@ -102,6 +102,9 @@ function DetailRow({ e, quarantined, onChanged }: {
   return (
     <TableRow className="bg-muted/30 hover:bg-muted/30">
       <TableCell colSpan={7} className="py-3 pl-10 pr-6">
+        {/* As wide as what is visible, not as the table: on a narrow window the
+            table scrolls sideways, and the detail should not have to. */}
+        <div className="sticky left-10 w-[calc(100cqw-4rem)]">
         <div className="flex flex-col gap-1 text-xs">
           {items.map(({ label, value }) => (
             <div key={label} className="flex min-w-0 gap-1.5">
@@ -111,6 +114,7 @@ function DetailRow({ e, quarantined, onChanged }: {
           ))}
         </div>
         <QuarantineAction namespace={e.namespace} pod={e.pod} quarantined={quarantined} onChanged={onChanged} />
+        </div>
       </TableCell>
     </TableRow>
   )
@@ -210,7 +214,7 @@ export function SecurityEventsPage() {
   return (
     <>
       {/* Row 1: title + actions */}
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Security Events</h4>
         </div>

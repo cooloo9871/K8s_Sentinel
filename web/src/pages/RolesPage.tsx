@@ -83,7 +83,7 @@ function RoleForm({ initial, readOnly, onSave, onCancel }: {
         )}
         <div className="flex flex-col divide-y rounded-lg border">
           {AREAS.map(area => (
-            <div key={area} className="flex items-center justify-between gap-4 px-3 py-2.5">
+            <div key={area} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5">
               <div className="min-w-0">
                 <p className="text-sm font-medium">{AREA_INFO[area].label}</p>
                 <p className="text-xs text-muted-foreground">{AREA_INFO[area].pages}</p>
@@ -205,7 +205,7 @@ export function RolesPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <h4 className="text-xl font-semibold">Roles</h4>
         {canManage && <Button onClick={() => navigate(`${BASE}/new`)}>+ New Role</Button>}
       </div>

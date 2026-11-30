@@ -153,7 +153,7 @@ export function PolicyForm({ namespaces, action, value, onChange }: Props) {
   }
 
   return (
-    <div className="grid grid-cols-2 gap-6">
+    <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
       {/* Left: form cards */}
       <div className="flex flex-col gap-4">
 

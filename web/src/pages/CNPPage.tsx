@@ -636,7 +636,7 @@ export function CNPPage() {
   if (editorOpen) {
     return (
       <>
-        <div className="mb-4 flex items-start justify-between">
+        <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">
               {editing ? `${managed(editing) ? 'View' : 'Edit'} ${editing.name}` : 'New Network Policy'}
@@ -655,7 +655,7 @@ export function CNPPage() {
         </div>
 
         {usingForm ? (
-          <div className="grid grid-cols-2 gap-6">
+          <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
             {/* Left: form */}
             <Card>
               <CardContent className="flex flex-col gap-5 p-6">
@@ -889,14 +889,14 @@ export function CNPPage() {
   // ── List view ────────────────────────────────────────────────────────────
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Network Policy</h4>
         </div>
       </div>
 
-      <div className="mb-4 flex items-center justify-between">
-        <div className="flex items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             placeholder="Search by name..."
             value={search}

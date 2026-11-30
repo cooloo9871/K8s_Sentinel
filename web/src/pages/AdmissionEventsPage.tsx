@@ -55,7 +55,7 @@ export function AdmissionEventsPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Admission Events</h4>
         </div>
@@ -188,7 +188,7 @@ export function AdmissionEventsPage() {
                     {expanded.has(e.id) && (
                       <TableRow key={`detail-${e.id}`} className="bg-muted/30 hover:bg-muted/30">
                         <TableCell colSpan={7} className="py-3 pl-10 pr-6">
-                          <div className="flex flex-col gap-1 text-xs">
+                          <div className="sticky left-10 w-[calc(100cqw-4rem)] flex flex-col gap-1 text-xs">
                             {(e.resource || e.involvedKind) && (
                               <div className="flex gap-1.5">
                                 <span className="shrink-0 text-muted-foreground">Object:</span>

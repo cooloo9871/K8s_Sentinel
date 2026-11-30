@@ -1674,7 +1674,7 @@ export function VAPPage() {
     const canApply = builderName.trim() !== '' && rulesOk
     return (
       <>
-        <div className="mb-6 flex items-center justify-between">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">{builderEditName ? `Edit ${builderEditName}` : 'New Policy'}</h4>
           </div>
@@ -1688,7 +1688,7 @@ export function VAPPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
           {/* Left: form */}
           <Card>
             <CardContent className="flex flex-col gap-5 p-6">
@@ -2251,7 +2251,7 @@ export function VAPPage() {
       && (bindingNsMode === 'all' || bindingNamespaces.length > 0)
     return (
       <>
-        <div className="mb-6 flex items-center justify-between">
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">{bindingEditName ? `Edit ${bindingEditName}` : 'New Binding'}</h4>
           </div>
@@ -2265,7 +2265,7 @@ export function VAPPage() {
           </div>
         </div>
 
-        <div className="grid grid-cols-2 gap-6">
+        <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
           {/* Left: form */}
           <Card>
             <CardContent className="flex flex-col gap-5 p-6">
@@ -2380,7 +2380,7 @@ export function VAPPage() {
       : `New ${editor.kind === 'policy' ? 'Policy' : 'Binding'}`
     return (
       <>
-        <div className="mb-4 flex items-center justify-between">
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <h4 className="text-xl font-semibold">{title}</h4>
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={() => navigate('/policies/admission')}>Cancel</Button>
@@ -2422,7 +2422,7 @@ export function VAPPage() {
 
         {/* Policies Tab */}
         <TabsContent value="policies">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <Input placeholder="Search by name..." value={search} onChange={e => setSearch(e.target.value)} className="h-8 w-56 text-sm" />
             <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={() => load(true)} disabled={loading}>
@@ -2485,7 +2485,7 @@ export function VAPPage() {
 
         {/* Bindings Tab */}
         <TabsContent value="bindings">
-          <div className="mb-4 flex items-center justify-between">
+          <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
             <Input placeholder="Search by name..." value={search} onChange={e => setSearch(e.target.value)} className="h-8 w-56 text-sm" />
             <div className="flex gap-2">
               <Button variant="outline" size="sm" onClick={() => load(true)} disabled={loading}>

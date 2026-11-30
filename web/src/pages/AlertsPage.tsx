@@ -233,7 +233,7 @@ export function AlertsPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Alerts</h4>
         </div>

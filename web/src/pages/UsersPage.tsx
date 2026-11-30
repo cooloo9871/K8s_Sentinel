@@ -265,7 +265,7 @@ export function UsersPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Users</h4>
         </div>
@@ -277,8 +277,8 @@ export function UsersPage() {
       <div className="flex flex-col gap-2">
         {users.map(u => (
           <Card key={u.username}>
-            <CardContent className="flex items-center justify-between py-3">
-              <div className="flex items-center gap-3">
+            <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3">
+              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                 <span className="font-medium text-sm">{u.username}</span>
                 <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
                 {u.username === me?.username && (
@@ -288,7 +288,7 @@ export function UsersPage() {
                   <Badge key={ns} variant="outline" className="font-mono text-[10px]">{ns}</Badge>
                 ))}
               </div>
-              <div className="flex items-center gap-2 text-xs text-muted-foreground">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{new Date(u.createdAt).toLocaleDateString()}</span>
                 {(canManage || u.username === me?.username) && (
                   <Button variant="ghost" size="sm" className="text-xs h-7"

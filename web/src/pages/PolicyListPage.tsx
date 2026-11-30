@@ -157,14 +157,14 @@ export function PolicyListPage() {
   return (
     <>
       {/* Page header */}
-      <div className="mb-4 flex items-center justify-between">
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Tracing Policy</h4>
         </div>
       </div>
 
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
           <Input
             placeholder="Search by name..."
             value={search}

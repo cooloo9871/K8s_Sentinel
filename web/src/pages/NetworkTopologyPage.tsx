@@ -606,7 +606,7 @@ export function NetworkTopologyPage() {
 
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Network Topology</h4>
         </div>
@@ -628,7 +628,7 @@ export function NetworkTopologyPage() {
       </div>
 
       {/* Filter bar */}
-      <div className="mb-4 flex items-center gap-2">
+      <div className="mb-4 flex flex-wrap items-center gap-2">
         {/* Every node here has a namespace, so there is no cluster-scoped entry
             to offer — unlike the policy pages using the same control. */}
         <ScopeFilter
@@ -833,7 +833,7 @@ export function NetworkTopologyPage() {
                 with no way to reach it. */}
             <Card className="flex h-full flex-col overflow-hidden">
               <CardContent className="min-h-0 flex-1 overflow-y-auto p-4">
-                <div className="mb-3 flex items-center justify-between">
+                <div className="mb-3 flex flex-wrap items-center justify-between gap-2">
                   <span className="text-sm font-semibold">
                     {selectedEdge ? 'Connection Detail'
                       : selectedNode ? KIND_LABEL[selectedNode.kind].title

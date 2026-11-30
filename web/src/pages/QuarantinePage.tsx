@@ -54,7 +54,7 @@ export function QuarantinePage() {
 
   return (
     <>
-      <div className="mb-4 flex items-start justify-between">
+      <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <h4 className="text-xl font-semibold">Quarantine</h4>
         <Button variant="outline" size="sm" className="h-8 gap-1.5" onClick={load}>
           <IconRefresh size={14} /> Refresh

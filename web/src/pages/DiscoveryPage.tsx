@@ -64,7 +64,7 @@ function WorkloadCard({ wl, creatingFor, onCreatePolicy, isAdmin }: {
         )}
       </CardHeader>
       <CardContent className="pt-3 text-xs">
-        <div className="mb-1 flex items-center justify-between">
+        <div className="mb-1 flex flex-wrap items-center justify-between gap-2">
           <span className="font-medium">Process</span>
           <Badge variant="secondary" className="text-[10px]">{binaries.length}</Badge>
         </div>
@@ -184,7 +184,7 @@ export function DiscoveryPage() {
 
   return (
     <>
-      <div className="mb-6 flex items-start justify-between">
+      <div className="mb-6 flex flex-wrap items-start justify-between gap-2">
         <div>
           <h4 className="text-xl font-semibold">Behavior Discovery</h4>
         </div>
@@ -242,7 +242,7 @@ export function DiscoveryPage() {
                     </span>
                     <span className="text-xs text-zinc-500 dark:text-zinc-400">{items.length} workload{items.length !== 1 ? 's' : ''}</span>
                   </div>
-                  <div className="grid gap-4 p-4 md:grid-cols-2 xl:grid-cols-3">
+                  <div className="grid gap-4 p-4 lg:grid-cols-2 xl:grid-cols-3">
                     {items.map(wl => <WorkloadCard key={wl.key} wl={wl} creatingFor={creatingFor} onCreatePolicy={handleCreatePolicy} isAdmin={isAdmin} />)}
                   </div>
                 </div>
