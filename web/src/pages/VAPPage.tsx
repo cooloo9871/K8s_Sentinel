@@ -2463,7 +2463,7 @@ export function VAPPage() {
                           {p.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
                         </TableCell>
                         <TableCell>
-                          <Badge variant={p.failurePolicy === 'Fail' ? 'destructive' : 'secondary'}>{p.failurePolicy || '—'}</Badge>
+                          <Badge variant="secondary">{p.failurePolicy || '—'}</Badge>
                         </TableCell>
                         <TableCell className="text-muted-foreground">{p.validationCount}</TableCell>
                         <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>

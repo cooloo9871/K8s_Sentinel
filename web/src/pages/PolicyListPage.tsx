@@ -238,7 +238,7 @@ export function PolicyListPage() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <Badge variant={p.scope === 'cluster' ? 'destructive' : 'secondary'}>
+                        <Badge variant="secondary">
                           {p.scope}
                         </Badge>
                       </TableCell>

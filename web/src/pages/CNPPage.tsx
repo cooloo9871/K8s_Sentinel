@@ -42,7 +42,7 @@ import { useAuth } from '../layout/AuthContext'
 function DenyBadge({ deny }: { deny: CNPRecord['defaultDeny'] }) {
   if (!deny) return <span className="text-muted-foreground text-xs">—</span>
   const label = deny === 'both' ? 'Ingress + Egress' : deny === 'ingress' ? 'Ingress' : 'Egress'
-  return <Badge variant="destructive" className="text-[10px]">{label}</Badge>
+  return <Badge variant="secondary" className="text-[10px]">{label}</Badge>
 }
 
 function LabelRows({ title, required, hint, pairs, onChange }: {
@@ -971,7 +971,7 @@ export function CNPPage() {
                       </Badge>
                     </TableCell>
                     <TableCell>
-                      <Badge variant={p.scope === 'cluster' ? 'destructive' : 'secondary'} className="text-[10px]">
+                      <Badge variant="secondary" className="text-[10px]">
                         {p.scope === 'cluster' ? 'cluster-wide' : p.namespace}
                       </Badge>
                     </TableCell>

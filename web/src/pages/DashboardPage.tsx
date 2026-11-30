@@ -277,7 +277,7 @@ export function DashboardPage() {
                   <TableRow key={`${p.scope}-${p.namespace ?? ''}-${p.name}`}>
                     <TableCell className="font-medium">{p.name}</TableCell>
                     <TableCell>
-                      <Badge variant={p.scope === 'cluster' ? 'destructive' : 'secondary'}>{p.scope}</Badge>
+                      <Badge variant="secondary">{p.scope}</Badge>
                     </TableCell>
                     <TableCell>
                       <Badge variant={p.mode === 'Protect' ? 'destructive' : p.mode === 'Mixed' ? 'outline' : 'secondary'}>{p.mode}</Badge>
@@ -327,7 +327,7 @@ export function DashboardPage() {
                   <TableRow key={p.name}>
                     <TableCell className="font-medium">{p.name}</TableCell>
                     <TableCell>
-                      <Badge variant={p.failurePolicy === 'Fail' ? 'destructive' : 'secondary'}>{p.failurePolicy || '—'}</Badge>
+                      <Badge variant="secondary">{p.failurePolicy || '—'}</Badge>
                     </TableCell>
                     <TableCell className="text-muted-foreground">{p.validationCount}</TableCell>
                     <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
@@ -385,7 +385,7 @@ export function DashboardPage() {
                         )}
                       </TableCell>
                       <TableCell>
-                        <Badge variant={p.scope === 'cluster' ? 'destructive' : 'secondary'}>
+                        <Badge variant="secondary">
                           {p.scope === 'cluster' ? 'cluster-wide' : p.namespace}
                         </Badge>
                       </TableCell>
@@ -400,7 +400,7 @@ export function DashboardPage() {
                       </TableCell>
                       <TableCell>
                         {p.defaultDeny
-                          ? <Badge variant="destructive" className="text-[10px]">
+                          ? <Badge variant="secondary" className="text-[10px]">
                               {p.defaultDeny === 'both' ? 'Ingress + Egress' : p.defaultDeny === 'ingress' ? 'Ingress' : 'Egress'}
                             </Badge>
                           : <span className="text-muted-foreground text-xs">—</span>}
