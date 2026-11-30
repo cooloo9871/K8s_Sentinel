@@ -60,6 +60,7 @@ var openRoutes = map[string]bool{
 // Not behind the session at all.
 var publicRoutes = map[string]bool{
 	"POST /api/auth/login":  true,
+	"GET /api/auth/methods": true,
 	"POST /api/auth/logout": true,
 }
 
@@ -143,6 +144,7 @@ var routePerms = map[string][]perm{
 	"GET /api/users":                       systemV,
 	"GET /api/roles":                       systemV,
 	"GET /api/settings/session-ttl":        systemV,
+	"GET /api/settings/ldap":               systemV,
 	"POST /api/users":                      systemM,
 	"PUT /api/users/{username}/namespaces": systemM,
 	"PUT /api/users/{username}/role":       systemM,
@@ -151,6 +153,8 @@ var routePerms = map[string][]perm{
 	"PUT /api/roles/{name}":                systemM,
 	"DELETE /api/roles/{name}":             systemM,
 	"PUT /api/settings/session-ttl":        systemM,
+	"PUT /api/settings/ldap":               systemM,
+	"POST /api/settings/ldap/test":         systemM,
 	"PUT /api/security-events/retention":   systemM,
 	"PUT /api/admission-events/retention":  systemM,
 }

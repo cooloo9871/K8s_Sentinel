@@ -33,6 +33,7 @@ const ROUTE_LABELS: Record<string, string> = {
   settings: 'Settings',
   users: 'Users',
   roles: 'Roles',
+  sso: 'Single Sign-On',
   quarantine: 'Quarantine',
   bindings: 'Bindings',
 }

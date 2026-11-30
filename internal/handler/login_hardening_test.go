@@ -199,7 +199,7 @@ func TestLoginIsAudited(t *testing.T) {
 	users := auth.NewUserStore(filepath.Join(t.TempDir(), "users.json")) // admin/admin
 	store := audit.NewStore(filepath.Join(t.TempDir(), "audit.json"))
 	limiter := auth.NewLoginLimiter(2, time.Minute)
-	h := loginHandler(users, []byte("0123456789abcdef0123456789abcdef"), limiter, store)
+	h := loginHandler(users, []byte("0123456789abcdef0123456789abcdef"), limiter, store, nil)
 
 	post := func(user, pass string) int {
 		req := httptest.NewRequest(http.MethodPost, "/api/auth/login",

@@ -118,11 +118,16 @@ export interface AuthUser {
   // The namespaces the account is limited to; empty is the whole cluster.
   namespaces?: string[]
   mustChangePassword?: boolean
+  // Where the account is from: kept here, or signed in through the directory.
+  source?: 'local' | 'ldap'
 }
 
 export const authApi = {
-  login: (username: string, password: string): Promise<AuthUser> =>
-    api.post('/auth/login', { username, password }).then((r) => r.data),
+  login: (username: string, password: string, source: 'local' | 'ldap' = 'local'): Promise<AuthUser> =>
+    api.post('/auth/login', { username, password, source }).then((r) => r.data),
+  // What there is to sign in with, asked before anyone has.
+  methods: (): Promise<{ ldap: boolean }> =>
+    api.get('/auth/methods').then((r) => r.data),
   logout: (): Promise<void> =>
     api.post('/auth/logout'),
   me: (): Promise<AuthUser> =>
@@ -323,6 +328,46 @@ export const settingsApi = {
     api.get('/settings/session-ttl').then((r) => r.data),
   setSessionTTL: (seconds: number): Promise<void> =>
     api.put('/settings/session-ttl', { sessionTTL: seconds }),
+}
+
+export interface LdapMapping {
+  // The group's DN, or its name alone.
+  group: string
+  role: string
+  // Empty is the whole cluster.
+  namespaces?: string[]
+}
+
+export interface LdapSettings {
+  enabled: boolean
+  url: string
+  startTLS: boolean
+  skipVerify: boolean
+  caCert: string
+  bindDN: string
+  // Only ever sent. Left out, the one that is kept stays.
+  bindPassword?: string
+  hasBindPassword?: boolean
+  userBaseDN: string
+  userFilter: string
+  // Empty reads memberOf from the person's entry.
+  groupBaseDN: string
+  groupFilter: string
+  mappings: LdapMapping[]
+}
+
+export interface LdapTestResult {
+  ok: boolean
+  error?: string
+  user?: { dn: string; groups: string[]; role?: string; namespaces?: string[] }
+}
+
+export const ldapApi = {
+  get: (): Promise<LdapSettings> => api.get('/settings/ldap').then((r) => r.data),
+  set: (settings: LdapSettings): Promise<void> => api.put('/settings/ldap', settings),
+  // Tries settings that are not saved. With a name, looks that person up.
+  test: (settings: LdapSettings, username: string, password: string): Promise<LdapTestResult> =>
+    api.post('/settings/ldap/test', { ...settings, username, password }, { timeout: 30_000 }).then((r) => r.data),
 }
 
 export interface SecurityRetention {

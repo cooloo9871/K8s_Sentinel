@@ -3,7 +3,9 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"os"
 	"strings"
@@ -34,7 +36,7 @@ func usernameFromCtx(r *http.Request) string {
 	return ""
 }
 
-func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore) func(http.Handler) http.Handler {
+func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore, dir *auth.Directory) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			cookie, err := r.Cookie("sentinel_token")
@@ -54,8 +56,22 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 			// The token says who signed in; what they may do now is the store's
 			// to say. A deleted account, or a session from before a password
 			// change, is refused, and the role is the current one.
-			u, ok := users.Get(claims.Username)
-			if !ok || (claims.IssuedAt != nil && claims.IssuedAt.Unix() < u.PasswordChangedAt) {
+			//
+			// An account of the directory is in no file. What it may do was read
+			// from its groups when it signed in, and is kept for as long as that
+			// session: gone with a restart, or with a change to the directory's
+			// settings, after which it signs in again.
+			var u auth.User
+			var ok bool
+			if claims.Source == auth.SourceLDAP {
+				if dir != nil {
+					u, ok = dir.Session(claims.Username)
+				}
+			} else {
+				u, ok = users.Get(claims.Username)
+				ok = ok && (claims.IssuedAt == nil || claims.IssuedAt.Unix() >= u.PasswordChangedAt)
+			}
+			if !ok {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -72,7 +88,7 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 	}
 }
 
-func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
+func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store, dir *auth.Directory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
 		// The rate-limit check comes first, and a blocked attempt is NOT audited:
@@ -89,19 +105,43 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 		var body struct {
 			Username string `json:"username"`
 			Password string `json:"password"`
+			// "ldap" for an account of the directory. Anything else is local.
+			Source string `json:"source"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		u, ok := users.Authenticate(body.Username, body.Password)
-		if !ok {
-			recordLogin(auditStore, body.Username, ip, http.StatusUnauthorized)
-			http.Error(w, "invalid credentials", http.StatusUnauthorized)
-			return
+		ttl := time.Duration(users.GetSessionTTL()) * time.Second
+		var u auth.User
+		if body.Source == auth.SourceLDAP {
+			var err error
+			if u, err = directorySignIn(dir, users, body.Username, body.Password, ttl); err != nil {
+				status, msg := http.StatusUnauthorized, "invalid credentials"
+				switch {
+				case errors.Is(err, auth.ErrLDAPCredentials), errors.Is(err, auth.ErrLDAPDisabled):
+				case errors.Is(err, auth.ErrLDAPNoAccess), errors.Is(err, errLocalNameTaken):
+					// Said only to someone the directory has just vouched for.
+					status, msg = http.StatusForbidden, err.Error()
+				default:
+					// The directory could not be asked. Why is for the log, not
+					// for whoever is at the sign-in page.
+					log.Printf("ldap: sign-in of %q: %v", body.Username, err)
+					status, msg = http.StatusBadGateway, "the directory could not be reached"
+				}
+				recordLogin(auditStore, body.Username, ip, status, auth.SourceLDAP)
+				http.Error(w, msg, status)
+				return
+			}
+		} else {
+			var ok bool
+			if u, ok = users.Authenticate(body.Username, body.Password); !ok {
+				recordLogin(auditStore, body.Username, ip, http.StatusUnauthorized, "")
+				http.Error(w, "invalid credentials", http.StatusUnauthorized)
+				return
+			}
 		}
 		limiter.Reset(ip)
-		ttl := time.Duration(users.GetSessionTTL()) * time.Second
 		token, err := auth.SignToken(secret, u, ttl)
 		if err != nil {
 			http.Error(w, "internal error", http.StatusInternalServerError)
@@ -116,13 +156,51 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 			SameSite: http.SameSiteStrictMode,
 			MaxAge:   users.GetSessionTTL(),
 		})
-		recordLogin(auditStore, u.Username, ip, http.StatusOK)
+		recordLogin(auditStore, u.Username, ip, http.StatusOK, u.Source)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           u.Username,
 			"role":               u.Role,
 			"namespaces":         nonNil(u.Namespaces),
 			"mustChangePassword": u.MustChangePassword,
+			"source":             sourceOf(u.Source),
 		})
+	}
+}
+
+// sourceOf names where an account is from, for the interface.
+func sourceOf(source string) string {
+	if source == auth.SourceLDAP {
+		return auth.SourceLDAP
+	}
+	return "local"
+}
+
+// errLocalNameTaken refuses a directory account whose name a local account
+// has. The audit log names who did a thing by that name alone, and two people
+// under one name is what it must never have.
+var errLocalNameTaken = errors.New("a local account has this name; ask an administrator")
+
+func directorySignIn(dir *auth.Directory, users *auth.UserStore, username, password string, ttl time.Duration) (auth.User, error) {
+	if dir == nil {
+		return auth.User{}, auth.ErrLDAPDisabled
+	}
+	u, err := dir.Authenticate(username, password, ttl)
+	if err != nil {
+		return auth.User{}, err
+	}
+	for _, local := range users.List() {
+		if strings.EqualFold(local.Username, u.Username) {
+			return auth.User{}, errLocalNameTaken
+		}
+	}
+	return u, nil
+}
+
+// authMethodsHandler tells the sign-in page, before anyone has signed in,
+// whether there is a directory to sign in through. Nothing else of it is said.
+func authMethodsHandler(dir *auth.Directory) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"ldap": dir != nil && dir.Enabled()})
 	}
 }
 
@@ -130,13 +208,17 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 // the target, and the outcome as the status (200 ok, 401 wrong credentials, 429
 // rate-limited). Failed attempts are the point — the log answers "who tried to
 // sign in as whom, from where". The password is never recorded.
-func recordLogin(store *audit.Store, username, ip string, status int) {
+func recordLogin(store *audit.Store, username, ip string, status int, source string) {
 	if store == nil {
 		return
 	}
+	action := "Sign in"
+	if source == auth.SourceLDAP {
+		action = "Sign in (LDAP)"
+	}
 	store.Record(audit.Entry{
 		User:   username,
-		Action: "Sign in",
+		Action: action,
 		Target: ip,
 		Method: http.MethodPost,
 		Path:   "/api/auth/login",
@@ -226,7 +308,8 @@ func meHandler(users *auth.UserStore) http.HandlerFunc {
 			"role":               claims.Role,
 			"permissions":        permissionsOf(claims),
 			"namespaces":         nonNil(claims.Namespaces),
-			"mustChangePassword": users.RequiresPasswordChange(claims.Username),
+			"mustChangePassword": claims.Source != auth.SourceLDAP && users.RequiresPasswordChange(claims.Username),
+			"source":             sourceOf(claims.Source),
 		})
 	}
 }
@@ -238,7 +321,8 @@ func mustChangeGate(users *auth.UserStore) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			claims := claimsFromCtx(r)
-			if claims == nil || !users.RequiresPasswordChange(claims.Username) {
+			// A directory account has no password here to change.
+			if claims == nil || claims.Source == auth.SourceLDAP || !users.RequiresPasswordChange(claims.Username) {
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -436,6 +520,12 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 	return func(w http.ResponseWriter, r *http.Request) {
 		claims := claimsFromCtx(r)
 		username := chi.URLParam(r, "username")
+		// A directory account's password is the directory's. Its name here is
+		// not a local account's, and must not be taken for one of the same name.
+		if claims.Source == auth.SourceLDAP && claims.Username == username {
+			http.Error(w, "this account's password is kept by the directory", http.StatusBadRequest)
+			return
+		}
 		// Another account's password is for whoever manages the accounts of the
 		// whole cluster to set: anyone else could otherwise take over any account.
 		if claims.Username != username && (!can(r, auth.AreaSystem, auth.LevelManage) || len(claims.Namespaces) > 0) {

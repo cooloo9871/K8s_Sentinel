@@ -744,7 +744,7 @@ server.
 
 | Data | Where |
 |---|---|
-| Users, JWT secret, security events, admission events, alert rules, rsyslog configs, templates | JSON under `DATA_DIR` |
+| Users, directory settings (`ldap.json`), JWT secret, security events, admission events, alert rules, rsyslog configs, templates | JSON under `DATA_DIR` |
 | Topology buffer, SSE subscriptions, token revocation list, assorted caches | Memory |
 
 File writes are **asynchronous**: snapshot plus generation number, a stale goroutine
@@ -853,6 +853,30 @@ admin group (fixed in v0.47.1).
 > on restart (acceptable — bcrypt already makes each attempt cost ~50-100ms, and
 > an attacker cannot force restarts); the revocation list is likewise memory-only
 > (see the previous section).
+
+**Directory sign-in** (`internal/auth/ldap.go`). A sign-in marked `source: ldap`
+is not looked up in the user file. Sentinel binds as the configured account,
+searches for exactly one entry by the filter (the typed name escaped into it),
+reads the groups, and then binds as that entry with the typed password: the
+directory decides. An empty password is refused before any connection is made,
+because a directory accepts a bind with no password as an anonymous one. The
+first group mapping that matches gives the role and namespaces; with none the
+sign-in is refused with a 403 that says so, which only someone who has just
+proved their password is told.
+
+The session is a JWT like any other, with `src: ldap` in it. The middleware
+looks such a token's name up in the directory's sessions, kept in memory with
+the role read at sign-in, and not in the user file: a directory account and a
+local account are never taken for one another, and a directory name that a
+local account has is refused at sign-in. The sessions are dropped when the
+settings are saved and are gone with a restart, after which the token is
+refused and the person signs in again. The role is not re-read from the
+directory during a session.
+
+The settings endpoints never return the bind password, and keep a stored one
+only for the same server URL and bind DN: otherwise an administrator could
+point the URL at a server of their own and have the password sent to it.
+`GET /api/auth/methods` is public and says only whether a directory is enabled.
 
 Every response carries security headers (v0.53.0): `nosniff`, `X-Frame-Options:
 DENY`, `Referrer-Policy: no-referrer`, and a Content-Security-Policy locked to
