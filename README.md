@@ -45,6 +45,7 @@ Requires **Kubernetes 1.32+**, **Cilium** (kube-proxy replacement + Hubble Relay
 git clone https://github.com/cooloo9871/K8s_Sentinel.git && cd K8s_Sentinel
 
 # Installs Tetragon, Sentinel and Trivy Operator from inside the cluster
+kubectl create namespace sentinel-system --save-config
 kubectl apply -f deploy/install-job.yaml
 
 kubectl port-forward -n sentinel-system svc/sentinel 8080:80

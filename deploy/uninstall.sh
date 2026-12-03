@@ -187,7 +187,8 @@ if served vulnerabilitygates.sentinel.io; then
   del vulnerabilitygates.sentinel.io sentinel-vulnerability-gate
 fi
 
-# What deploy/install-job.yaml leaves in kube-system.
+# What deploy/install-job.yaml leaves. In kube-system from a version before
+# v0.90.0; since then it is in the namespace removed above.
 del job -n kube-system sentinel-installer
 del clusterrolebinding sentinel-installer
 del serviceaccount -n kube-system sentinel-installer

@@ -1,13 +1,19 @@
 # K8s Sentinel installer Job
-# Usage: kubectl apply -f deploy/install-job.yaml
-# Logs:  kubectl logs -n kube-system job/sentinel-installer -f
+# Usage: kubectl create namespace sentinel-system --save-config
+#        kubectl apply -f deploy/install-job.yaml
+# Logs:  kubectl logs -n sentinel-system job/sentinel-installer -f
 # Clean: kubectl delete -f deploy/install-job.yaml
+#
+# It runs in sentinel-system, with everything it installs. The namespace is
+# made by hand first and is deliberately not in this file: "kubectl delete -f"
+# on this file, which is how a failed Job is cleaned up, would then delete the
+# namespace and all of Sentinel with it.
 ---
 apiVersion: v1
 kind: ServiceAccount
 metadata:
   name: sentinel-installer
-  namespace: kube-system
+  namespace: sentinel-system
 
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -21,14 +27,14 @@ roleRef:
 subjects:
   - kind: ServiceAccount
     name: sentinel-installer
-    namespace: kube-system
+    namespace: sentinel-system
 
 ---
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: sentinel-installer
-  namespace: kube-system
+  namespace: sentinel-system
 spec:
   ttlSecondsAfterFinished: 600   # auto-delete pod 10 min after completion
   template:
@@ -38,6 +44,12 @@ spec:
       containers:
         - name: installer
           image: quay.io/cooloo9871/helm-kubectl:3.17
+          # Helm keeps its repositories under HOME. Where the platform runs
+          # the pod as a user of its own choosing (OpenShift), the image's
+          # HOME is not that user's to write.
+          env:
+            - name: HOME
+              value: /tmp
           command:
             - /bin/sh
             - -c
@@ -136,5 +148,5 @@ spec:
 
               # Last, because nothing after it can talk to the API: the
               # installer gives up cluster-admin instead of leaving a
-              # ServiceAccount with it in kube-system for good.
+              # ServiceAccount with it for good.
               kubectl delete clusterrolebinding sentinel-installer --ignore-not-found

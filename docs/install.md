@@ -138,12 +138,13 @@ Operator, no local helm needed. Runs in the cluster, so it needs egress to
 `github.com`.
 
 ```bash
+kubectl create namespace sentinel-system --save-config
 kubectl apply -f deploy/install-job.yaml
-kubectl wait --for=condition=ready pod -l job-name=sentinel-installer -n kube-system --timeout=120s
-kubectl logs -n kube-system job/sentinel-installer -f
+kubectl wait --for=condition=ready pod -l job-name=sentinel-installer -n sentinel-system --timeout=120s
+kubectl logs -n sentinel-system job/sentinel-installer -f
 ```
 
-The Job always installs what is on the `main` branch: it fetches `deploy/sentinel.yaml`, `deploy/tetragon-grpc-policy.yaml` and `deploy/trivy-operator-values.yaml` from GitHub and does not read your clone. To install a pinned version or edited manifests, use Option B or C. The Job runs as cluster-admin and removes that binding itself as its last step, once everything is installed; the Job is deleted ten minutes after it finishes. A Job that failed keeps the binding so that it can retry: remove it with `kubectl delete -f deploy/install-job.yaml`.
+The Job always installs what is on the `main` branch: it fetches `deploy/sentinel.yaml`, `deploy/tetragon-grpc-policy.yaml` and `deploy/trivy-operator-values.yaml` from GitHub and does not read your clone. To install a pinned version or edited manifests, use Option B or C. The Job runs in `sentinel-system`, which is why the namespace is made first; it is not in the Job's file, so that `kubectl delete -f deploy/install-job.yaml` removes the Job and never the namespace. The Job runs as cluster-admin and removes that binding itself as its last step, once everything is installed; the Job is deleted ten minutes after it finishes. A Job that failed keeps the binding so that it can retry: remove it with `kubectl delete -f deploy/install-job.yaml`.
 
 **Option B — local script** — the same three steps, run from your machine.
 
@@ -400,7 +401,7 @@ bash deploy/uninstall.sh --dry-run   # shows what would be removed
 bash deploy/uninstall.sh             # asks, then removes
 ```
 
-It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left in `kube-system`. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way.
+It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way.
 
 | Option | Effect |
 |---|---|
