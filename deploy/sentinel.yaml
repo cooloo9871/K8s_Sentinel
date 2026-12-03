@@ -28,6 +28,26 @@ metadata:
   name: sentinel
   namespace: sentinel-system
 ---
+# For OpenShift, and without effect anywhere else, where the ClusterRole it
+# names does not exist. OpenShift gives a namespace a range of user IDs and
+# refuses a pod that asks for one outside it, which Sentinel (10001), Trivy
+# Operator and the scans they start all do. The nonroot-v2 constraint lets a
+# pod in this namespace name its own ID as long as it is not root, and allows
+# nothing else the restricted one does not.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-openshift-nonroot
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:nonroot-v2
+subjects:
+  - apiGroup: rbac.authorization.k8s.io
+    kind: Group
+    name: system:serviceaccounts:sentinel-system
+---
 # The kind Sentinel keeps its scan counts in: how many critical and high
 # vulnerabilities each scanned image has. Admission policies made with the
 # Vulnerability Limit and Blocked CVEs rules read it. See the ClusterRole below for why this is a kind

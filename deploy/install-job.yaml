@@ -58,9 +58,19 @@ spec:
                 # API has no authentication, so it goes on the pod network
                 # rather than the node's (hostNetwork=false), where the
                 # NetworkPolicy applied below can limit it to Sentinel.
+                #
+                # On OpenShift the agent runs privileged: SELinux keeps a
+                # container that is not from the directories Tetragon keeps
+                # on the node, and it does not start.
+                privileged=""
+                api_versions="$(kubectl api-versions)"
+                if echo "$api_versions" | grep -q '^security\.openshift\.io/'; then
+                  echo "  OpenShift detected, the agent is installed privileged"
+                  privileged="--set tetragon.securityContext.privileged=true"
+                fi
                 helm install tetragon cilium/tetragon -n kube-system \
                   --set hostNetwork=false \
-                  --set tetragon.grpc.address=0.0.0.0:54321
+                  --set tetragon.grpc.address=0.0.0.0:54321 $privileged
                 echo "  waiting for DaemonSet..."
                 kubectl rollout status daemonset/tetragon -n kube-system --timeout=120s
                 echo "  ready"

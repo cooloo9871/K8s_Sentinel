@@ -63,9 +63,16 @@ else
   #
   # Installed as a Helm release, the way install-job.yaml does: applied as
   # rendered templates there was no release for a later `helm upgrade`.
-  "${HELM}" install tetragon cilium/tetragon -n kube-system \
-    --set hostNetwork=false \
-    --set tetragon.grpc.address=0.0.0.0:54321
+  #
+  # On OpenShift the agent runs privileged: SELinux keeps a container that is
+  # not from the directories Tetragon keeps on the node, and it does not start.
+  tetragon_args=(--set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321)
+  api_versions="$(kubectl api-versions)"
+  if grep -q '^security\.openshift\.io/' <<<"${api_versions}"; then
+    echo "[tetragon] OpenShift detected, the agent is installed privileged"
+    tetragon_args+=(--set tetragon.securityContext.privileged=true)
+  fi
+  "${HELM}" install tetragon cilium/tetragon -n kube-system "${tetragon_args[@]}"
 
   echo "[tetragon] waiting for DaemonSet to be ready..."
   kubectl rollout status daemonset/tetragon -n kube-system --timeout=120s

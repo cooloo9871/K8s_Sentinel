@@ -172,6 +172,35 @@ kubectl -n sentinel-system rollout restart deployment/sentinel
 
 An offline install made with the v0.77.0 bundle applied `tetragon-crio.yaml`; apply `manifests/tetragon.yaml` from this bundle over it instead.
 
+### OpenShift
+
+Install the same way, with any of the options above or the [offline bundle](#offline-install). Tested on OpenShift 4.22 (Kubernetes 1.35) with OVN-Kubernetes. OpenShift 4.19 is the first release on Kubernetes 1.32; on 4.18 the Tetragon 1.8.0 that the installers bring is refused by the API server, and Sentinel is not supported there.
+
+Two things differ from other clusters, and both are taken care of:
+
+- **Tetragon runs privileged.** The installers see that the cluster is OpenShift and install it with `tetragon.securityContext.privileged=true`. Unprivileged, SELinux keeps the agent from the directories it holds on the node and it never becomes ready. For a Tetragon that was installed before Sentinel, set the value yourself with the version of the chart that is installed:
+
+  ```bash
+  helm -n kube-system upgrade tetragon cilium/tetragon --version <installed version> --reuse-values \
+    --set tetragon.securityContext.privileged=true
+  ```
+
+- **Pods in `sentinel-system` name their own user ID.** OpenShift gives each namespace a range of user IDs and refuses a pod that asks for one outside it. `deploy/sentinel.yaml` holds a RoleBinding, `sentinel-openshift-nonroot`, that gives the namespace's ServiceAccounts the `nonroot-v2` security context constraint: a pod may name its ID as long as it is not root, and gains nothing else. On a cluster that is not OpenShift the binding names a ClusterRole that does not exist and has no effect.
+
+What does not work on OpenShift yet, because it reads Cilium:
+
+- **Network Topology** and **network denial events** are empty: they come from Hubble.
+- **Quarantine** is refused: it isolates a pod with a Cilium policy.
+- The **Network Policy** page offers the Native kind only.
+
+**Admission Events** need the API server's audit log sent to Sentinel, and [the page that says how](audit-webhook.md) does not cover OpenShift, where the API server's settings belong to the platform. Admission policies themselves are enforced.
+
+To reach the UI from outside the cluster, the `sentinel` Service is a NodePort as elsewhere, or give it a Route:
+
+```bash
+oc -n sentinel-system create route edge sentinel --service=sentinel
+```
+
 ## Offline install
 
 For a cluster with no internet access. Every [release](https://github.com/cooloo9871/K8s_Sentinel/releases) from v0.71.0 on carries two assets:

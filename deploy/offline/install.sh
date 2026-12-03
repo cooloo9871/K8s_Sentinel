@@ -96,8 +96,16 @@ existing_tetragon="$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon
 if [ -n "$existing_tetragon" ]; then
   echo "[tetragon] already installed, skipping"
 else
+  # On OpenShift the agent runs privileged: SELinux keeps a container that is
+  # not from the directories Tetragon keeps on the node, and it does not start.
+  tetragon_manifest="$WORK/tetragon.yaml"
+  api_versions="$(kubectl api-versions)"
+  if grep -q '^security\.openshift\.io/' <<<"$api_versions"; then
+    echo "[tetragon] OpenShift detected, the agent is installed privileged"
+    tetragon_manifest="$WORK/tetragon-openshift.yaml"
+  fi
   echo "[tetragon] installing"
-  kubectl apply -f "$WORK/tetragon.yaml"
+  kubectl apply -f "$tetragon_manifest"
   kubectl rollout status daemonset/tetragon -n kube-system --timeout=300s
 fi
 kubectl apply -f "$WORK/tetragon-grpc-policy.yaml"

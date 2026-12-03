@@ -31,6 +31,12 @@ helm template tetragon tetragon --repo https://helm.cilium.io --version "$TETRAG
   --namespace kube-system --include-crds \
   --set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321 \
   > "$B/manifests/tetragon.yaml"
+# For OpenShift, where the agent has to run privileged. install.sh picks one.
+helm template tetragon tetragon --repo https://helm.cilium.io --version "$TETRAGON_CHART_VERSION" \
+  --namespace kube-system --include-crds \
+  --set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321 \
+  --set tetragon.securityContext.privileged=true \
+  > "$B/manifests/tetragon-openshift.yaml"
 # The operator's CRDs go in a file of their own: the chart also holds objects
 # of those kinds, and applied in one go with their definitions they are refused
 # as kinds the API server has not heard of yet.
