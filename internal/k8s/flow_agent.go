@@ -108,6 +108,9 @@ func (t *flowTranslator) knows(agentIP string) bool {
 const (
 	tcpSYN    = 0x02  // a bare SYN: the packet that opens a connection
 	tcpSYNACK = 0x100 // the agent's own bit for SYN+ACK, the answer to it
+	// What a SYN may carry and still be nothing but a SYN: the two bits that
+	// ask for congestion notification, and the urgent bit.
+	tcpSYNExtras = 0x20 | 0x40 | 0x80
 
 	connMemory = 10 * time.Minute
 )
@@ -152,6 +155,12 @@ func (t *flowTranslator) isReply(proto uint32, src, dst string, srcPort, dstPort
 		}
 	}
 	return srcPort != 0 && dstPort != 0 && srcPort < dstPort
+}
+
+// unansweredSYN reports whether the flags of a record are those of a SYN and
+// nothing after it.
+func unansweredSYN(flags uint32) bool {
+	return flags&tcpSYN != 0 && flags&^(tcpSYN|tcpSYNExtras) == 0
 }
 
 // dueForNames reports whether the batch has an address inside a pod network
@@ -281,6 +290,17 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 			// The wording IsPolicyDenial looks for, then the kernel's own name.
 			f.DropReason = "POLICY_DENIED (" + name + ")"
 		}
+	}
+
+	// A record of nothing but the opening packet is a connection asked for
+	// and, so far, not answered. It is no connection, and it is exactly what
+	// a denied one looks like where it left the pod: the same packet is
+	// reported again where it was dropped, and that record is the truth of
+	// it. Kept as an allowed flow, this one outlived the denial on the graph
+	// and turned a refused connection blue. One that is answered is reported
+	// again with the packets that followed, and is kept then.
+	if proto == 6 && f.Verdict == "allowed" && unansweredSYN(r.GetFlags()) {
+		return CiliumFlow{}, false
 	}
 
 	if r.GetDnsId() != 0 || r.GetDnsFlags() != 0 || r.GetDnsName() != "" {

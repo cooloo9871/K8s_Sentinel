@@ -254,6 +254,17 @@ which that CNI does not put in `node.Spec.PodCIDR`, and names two addresses of
 each node that pod traffic carries: the second of its subnet, and its address in
 the join network.
 
+**An unanswered SYN is no connection.** A connection a policy refuses is
+reported twice: where the SYN left the pod, untouched, and where it was dropped.
+The first carries nothing but the SYN, and kept as an allowed flow it outlived
+the denial on the graph: the edge went red for two minutes and then blue, for a
+connection that never was. `translate` leaves out a TCP record whose flags are a
+SYN and nothing after it, unless it is the dropped one. A connection that is
+answered is reported again with the packets that followed and is kept then; the
+handshake is still noted, so those later records are read the right way round.
+What goes with it is every attempt nobody answered: a closed port, a host that
+is not there. Hubble's flows do not pass through here.
+
 ### 3.27 Audit forwarders: admission events without a webhook
 
 Admission Events are complete only with the API server's audit log

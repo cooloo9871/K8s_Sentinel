@@ -28,6 +28,9 @@ func tcpRecord(flags uint32) *pbflow.Record {
 	}
 }
 
+// The bit for an ACK, which every packet of a connection after the first has.
+const tcpACK = 0x10
+
 var (
 	testIPs = map[string]IPInfo{
 		"10.1.0.7":  {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod"},
@@ -38,7 +41,7 @@ var (
 )
 
 func TestRecordBecomesANamedFlow(t *testing.T) {
-	f, ok := newFlowTranslator().translate(tcpRecord(tcpSYN), testIPs, testNodes, time.Now())
+	f, ok := newFlowTranslator().translate(tcpRecord(tcpSYN|tcpACK), testIPs, testNodes, time.Now())
 	if !ok {
 		t.Fatal("the record was not translated")
 	}
@@ -61,7 +64,7 @@ func TestDropCountsOnlyByTheReportingNodesNumbering(t *testing.T) {
 	tr.setCauses("10.0.0.6", map[string]uint32{"OVS_DROP_EXPLICIT": 0x30003, "SKB_DROP_REASON_TCP_FLAGS": 29})
 
 	dropped := func(agent *pbflow.IP, cause uint32) CiliumFlow {
-		r := tcpRecord(tcpSYN)
+		r := tcpRecord(tcpSYN | tcpACK)
 		r.AgentIp, r.PktDropPackets, r.PktDropLatestDropCause = agent, 1, cause
 		f, _ := tr.translate(r, testIPs, testNodes, time.Now())
 		return f
@@ -241,7 +244,7 @@ func TestNetworkChatterIsSkipped(t *testing.T) {
 		}
 	}
 	// The cloud metadata address is link-local too, and a pod reaching it matters.
-	r := tcpRecord(tcpSYN)
+	r := tcpRecord(tcpSYN | tcpACK)
 	r.Network.DstAddr = v4(169, 254, 169, 254)
 	if _, ok := newFlowTranslator().translate(r, testIPs, testNodes, time.Now()); !ok {
 		t.Error("a connection to the metadata address was skipped")
@@ -309,5 +312,45 @@ func TestUnknownPodAddressAsksForNamesOnce(t *testing.T) {
 	}
 	if !tr.dueForNames(batch(v4(10, 1, 9, 9)), testIPs, nodes, now.Add(6*time.Second)) {
 		t.Error("it never asks again")
+	}
+}
+
+// A connection a policy refuses is reported twice: where the SYN left the
+// pod, untouched, and where it was dropped. Only the second is kept, or the
+// first would stand as an allowed connection that never was.
+func TestAnUnansweredSYNIsNoConnection(t *testing.T) {
+	tr := newFlowTranslator()
+	tr.setCauses("10.0.0.5", map[string]uint32{"OVS_DROP_EXPLICIT": 0x20003})
+	now := time.Now()
+
+	for _, flags := range []uint32{tcpSYN, tcpSYN | 0x40 | 0x80} { // plain, and asking for ECN
+		if f, ok := tr.translate(tcpRecord(flags), testIPs, testNodes, now); ok {
+			t.Errorf("flags %#x: a SYN nobody answered was kept as %+v", flags, f)
+		}
+	}
+	// The same SYN where it was dropped is the denial.
+	r := tcpRecord(tcpSYN)
+	r.PktDropPackets, r.PktDropLatestDropCause = 1, 0x20003
+	if f, ok := tr.translate(r, testIPs, testNodes, now); !ok || !f.IsPolicyDenial() {
+		t.Errorf("the dropped SYN = %+v %v, want a policy denial", f, ok)
+	}
+	// An answered connection: the opening record alone is not kept, and the
+	// packets that follow are, from the end that opened it.
+	tr = newFlowTranslator()
+	if _, ok := tr.translate(tcpRecord(tcpSYN), testIPs, testNodes, now); ok {
+		t.Error("the opening record was kept before anything answered")
+	}
+	if f, ok := tr.translate(tcpRecord(tcpACK|0x08), testIPs, testNodes, now); !ok || f.IsReply || f.Verdict != "allowed" {
+		t.Errorf("the packets after the handshake = %+v %v, want an allowed request", f, ok)
+	}
+	// A record holding the whole exchange is kept as it always was.
+	if _, ok := newFlowTranslator().translate(tcpRecord(tcpSYN|tcpACK|0x08|0x200), testIPs, testNodes, now); !ok {
+		t.Error("a whole connection in one record was not kept")
+	}
+	// UDP has no handshake and is not judged by one.
+	u := tcpRecord(0)
+	u.Transport.Protocol = 17
+	if _, ok := tr.translate(u, testIPs, testNodes, now); !ok {
+		t.Error("a UDP record was not kept")
 	}
 }
