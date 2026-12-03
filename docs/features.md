@@ -350,7 +350,7 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 
 - ValidatingAdmissionPolicy violations, with several namespaces selectable at once and one panel for **Severity** and **Source**. The audit log alone is the default view
 - **Critical** for `Deny` (request blocked) and **Warning** for `Audit` (request allowed but recorded)
-- Sourced from Kubernetes Warning Events (no setup) or the **kube-apiserver audit webhook** (full coverage, [setup required](audit-webhook.md))
+- Sourced from Kubernetes Warning Events (no setup) or the **kube-apiserver audit webhook** (full coverage, [setup required](audit-webhook.md)). On OpenShift, where the API server cannot be given a webhook, the installers add [audit forwarders](audit-webhook.md#openshift) that read its audit log instead
 - 30-second deduplication, persisted; default 500 events with a 30-day TTL
 
 ### Audit Log

@@ -206,7 +206,7 @@ Two things differ from other clusters, and both are taken care of:
 
 What does not work on OpenShift, because it is Cilium's: the **Network Policy** page offers the Native kind only, and the topology has no HTTP detail.
 
-**Admission Events** need the API server's audit log sent to Sentinel, and [the page that says how](audit-webhook.md) does not cover OpenShift, where the API server's settings belong to the platform. Admission policies themselves are enforced.
+**Admission Events** need the API server's audit log, and on OpenShift the API server's settings belong to the platform: it cannot be pointed at Sentinel. The installers add audit forwarders instead, a DaemonSet on the control-plane nodes that reads the audit log the API server writes there and sends Sentinel the requests an admission policy refused or warned about. See [OpenShift](audit-webhook.md#openshift). The forwarders run as root under the `privileged` security context constraint, granted to their ServiceAccount alone by a RoleBinding in `deploy/audit-forwarder.yaml`.
 
 To reach the UI from outside the cluster, the `sentinel` Service is a NodePort as elsewhere, or give it a Route:
 
@@ -401,7 +401,7 @@ bash deploy/uninstall.sh --dry-run   # shows what would be removed
 bash deploy/uninstall.sh             # asks, then removes
 ```
 
-It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way. So does `sentinel-host-connections`, the tracing policy Sentinel keeps for itself.
+It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents and audit forwarders where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way. So does `sentinel-host-connections`, the tracing policy Sentinel keeps for itself.
 
 | Option | Effect |
 |---|---|
@@ -468,7 +468,7 @@ volumes:
 | `CILIUM_NAMESPACE` | `kube-system` | Namespace where Cilium is installed |
 | `TETRAGON_GRPC_PORT` | `54321` | Port of the Tetragon agent's gRPC server |
 | `HUBBLE_RELAY_ADDRESS` | `hubble-relay.<ns>.svc:80` | Hubble Relay endpoint; the default resolves the namespace Cilium was found in |
-| `FLOW_COLLECTOR_ADDR` | `:9443` | Where Sentinel listens for the flow agents on a cluster without Cilium. The `sentinel-flows` Service and the agents' `TARGET_PORT` must agree with it |
+| `FLOW_COLLECTOR_ADDR` | `:9443` | Where Sentinel listens for its own agents: the flow agents on a cluster without Cilium, and the audit forwarders on OpenShift. Closed until one of them is installed. The `sentinel-flows` Service and the agents' `TARGET_PORT` must agree with it |
 | `HUBBLE_RELAY_TLS` / `TETRAGON_GRPC_TLS` | *(unset)* | Set to `true` when the endpoint serves TLS; `*_CA` names a CA file when the certificate is not signed by a system root, and `*_SERVER_NAME` names the identity to verify against (required for the Tetragon agents, which are dialed by pod IP) |
 | `AUDIT_WEBHOOK_TOKEN` | *(unset)* | Token the [audit webhook](audit-webhook.md) requires when set, carried at the end of the webhook URL; unset leaves the endpoint open |
 | `JWT_SECRET` | *(unset)* | Session-token signing key, at least 32 characters. Inject it from a Kubernetes Secret and sessions survive Pod restarts without a PersistentVolume; unset, the key lives in `DATA_DIR/.jwt-secret` and on an `emptyDir` regenerates on every restart, logging everyone out |
@@ -524,7 +524,7 @@ quarantine label; everything else is read-only.
 | `batch` | `jobs` | get, list |
 | `policy.networking.k8s.io` | `adminnetworkpolicies` | get, create |
 
-On a cluster without Cilium, `deploy/flow-agent.yaml` adds a Role in `sentinel-system` for the two Secrets that hold the flow agents' certificates: `get` on both, `update` on the agents', and `create`. These are the only Secrets Sentinel can read.
+On a cluster without Cilium, `deploy/flow-agent.yaml` (and on OpenShift `deploy/audit-forwarder.yaml`, which carries the same Role) adds a Role in `sentinel-system` for the two Secrets that hold the flow agents' certificates: `get` on both, `update` on the agents', and `create`. These are the only Secrets Sentinel can read.
 
 ### Exec in the Tetragon namespace
 

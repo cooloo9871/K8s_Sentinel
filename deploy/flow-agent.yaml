@@ -71,7 +71,7 @@ subjects:
     namespace: sentinel-system
 ---
 # Where the agents send. Sentinel opens this port only when it finds the
-# DaemonSet below and no Cilium.
+# DaemonSet below, or the audit forwarders of audit-forwarder.yaml.
 apiVersion: v1
 kind: Service
 metadata:

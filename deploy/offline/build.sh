@@ -91,6 +91,15 @@ if ! grep -q "image: ghcr.io/cooloo9871/sentinel:$VERSION" "$B/manifests/flow-ag
   exit 1
 fi
 
+# The audit forwarders, for OpenShift; install.sh applies them only there.
+# They run this release's Sentinel image.
+sed "s#\\(image: ghcr.io/cooloo9871/sentinel\\):latest#\\1:$VERSION#; s#imagePullPolicy: Always#imagePullPolicy: IfNotPresent#" \
+  "$DEPLOY/audit-forwarder.yaml" > "$B/manifests/audit-forwarder.yaml"
+if ! grep -q "image: ghcr.io/cooloo9871/sentinel:$VERSION" "$B/manifests/audit-forwarder.yaml"; then
+  echo "build: deploy/audit-forwarder.yaml no longer has the image line this rewrites" >&2
+  exit 1
+fi
+
 # Every image: what a container runs, and the Trivy the operator starts for
 # each scan, which is in its configuration and not in any pod spec here.
 {

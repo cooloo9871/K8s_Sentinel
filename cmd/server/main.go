@@ -36,6 +36,13 @@ func main() {
 		reportDropCauses(ctx)
 		return
 	}
+	// And on the control-plane nodes of a cluster whose API server cannot be
+	// given an audit webhook, where it reads the audit log and passes on what
+	// the admission policies refused.
+	if len(os.Args) > 1 && os.Args[1] == "forward-audit-log" {
+		forwardAuditLog(ctx)
+		return
+	}
 
 	dynClient, typedClient, restCfg, err := k8sclient.NewClients()
 	if err != nil {
@@ -79,6 +86,9 @@ func main() {
 
 	admissionStore := admission.NewStore(data("admission-events.json"))
 	go admissionStore.Run(ctx, typedClient)
+	// The port Sentinel's own agents report to: flows, and audit events.
+	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore))
+	store.StartAgentListener(ctx)
 
 	securityStore := security.NewStore(data("security-events.json"))
 	go securityStore.Run(ctx, store)

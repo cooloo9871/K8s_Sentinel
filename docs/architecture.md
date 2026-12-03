@@ -254,6 +254,26 @@ which that CNI does not put in `node.Spec.PodCIDR`, and names two addresses of
 each node that pod traffic carries: the second of its subnet, and its address in
 the join network.
 
+### 3.27 Audit forwarders: admission events without a webhook
+
+Admission Events are complete only with the API server's audit log
+(`docs/audit-webhook.md`). Where the API server's flags are the platform's, as on
+OpenShift, it cannot be told to post to Sentinel, so Sentinel goes to the log.
+
+`deploy/audit-forwarder.yaml` runs this binary as `forward-audit-log`
+(`cmd/server/auditforward.go`) on every control-plane node. It follows the log
+files by polling: read to the end, and when another file has taken the path's
+place (the API server rotates by renaming), read that one from its start. A line
+is kept only if its text names an admission policy; nothing is parsed on the
+node. What is kept is posted one event to a line.
+
+It posts to the agent port, `/audit-events`, behind the same certificate the
+flow agents present. The port is one listener (`StartAgentListener`) for every
+agent Sentinel installs, opened when either DaemonSet is found: gRPC is the flow
+agents', and the plain routes are the drop causes and the audit events. The
+handler is the one behind the audit webhook, which reads an `EventList`, a JSON
+array, or one event to a line alike.
+
 ### 3.3 Ingestion health — knowing when we are blind
 
 The worst failure mode for a security console is looking like it is monitoring

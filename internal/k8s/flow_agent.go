@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -308,7 +309,6 @@ type flowCollector struct {
 	pbflow.UnimplementedCollectorServer
 	s       *Store
 	ctx     context.Context
-	out     chan<- CiliumFlow
 	started time.Time
 }
 
@@ -320,6 +320,10 @@ type flowCollector struct {
 const dropCausesGrace = 20 * time.Second
 
 func (c *flowCollector) Send(ctx context.Context, recs *pbflow.Records) (*pbflow.CollectorReply, error) {
+	// Nobody reads the flows where they come from Hubble.
+	if c.s.FlowSource() != "agent" {
+		return &pbflow.CollectorReply{}, nil
+	}
 	c.s.ingestion.MarkHubbleConnected()
 	if time.Since(c.started) < dropCausesGrace {
 		return &pbflow.CollectorReply{}, nil
@@ -354,7 +358,7 @@ func (c *flowCollector) Send(ctx context.Context, recs *pbflow.Records) (*pbflow
 			continue
 		}
 		select {
-		case c.out <- f:
+		case c.s.agentFlows <- f:
 		case <-c.ctx.Done():
 			return &pbflow.CollectorReply{}, nil
 		case <-ctx.Done():
@@ -386,48 +390,124 @@ func (s *Store) handleDropCauses(w http.ResponseWriter, r *http.Request) {
 	w.WriteHeader(http.StatusNoContent)
 }
 
-// streamAgentFlows serves the collector port until the context ends or the
-// listener fails, sending every flow to out. It is the agent source's
-// counterpart of StreamCiliumFlows.
-func (s *Store) streamAgentFlows(ctx context.Context, out chan<- CiliumFlow) error {
+// AuditEventsPath is where the audit forwarders post what they read of the API
+// server's audit log.
+const AuditEventsPath = "/audit-events"
+
+// auditForwarderDaemonSet is the name deploy/audit-forwarder.yaml gives the
+// forwarders, and how Sentinel knows they are installed.
+const auditForwarderDaemonSet = "sentinel-audit-forwarder"
+
+// SetAuditHandler says what takes the audit forwarders' posts. Set before the
+// listener starts.
+func (s *Store) SetAuditHandler(h http.Handler) { s.auditHandler = h }
+
+// agentsInstalled reports whether anything that reports to the agent port is
+// installed: the flow agents or the audit forwarders.
+func (s *Store) agentsInstalled(ctx context.Context) bool {
+	if s.typed == nil {
+		return false
+	}
+	for _, name := range []string{flowAgentDaemonSet, auditForwarderDaemonSet} {
+		if _, err := s.typed.AppsV1().DaemonSets(OwnNamespace()).Get(ctx, name, metav1.GetOptions{}); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// StartAgentListener serves the port Sentinel's own agents report to, once
+// any of them is installed. Looked for every minute: they may be installed
+// after Sentinel. Until then the port is closed.
+func (s *Store) StartAgentListener(ctx context.Context) {
+	go func() {
+		for !s.agentsInstalled(ctx) {
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(time.Minute):
+			}
+		}
+		log.Printf("agent-listener: agents detected, serving %s", envOr("FLOW_COLLECTOR_ADDR", ":9443"))
+		for ctx.Err() == nil {
+			if err := s.serveAgents(ctx); err != nil && ctx.Err() == nil {
+				log.Printf("agent-listener: %v", err)
+				if s.FlowSource() == "agent" {
+					s.ingestion.MarkHubbleError(err)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(15 * time.Second):
+			}
+		}
+	}()
+}
+
+// serveAgents serves the agent port until the context ends or the listener
+// fails. Every caller has shown the agents' certificate.
+func (s *Store) serveAgents(ctx context.Context) error {
 	tlsCfg, err := s.flowServerTLS(ctx, OwnNamespace())
 	if err != nil {
-		s.ingestion.MarkHubbleError(err)
 		return err
 	}
 	ln, err := net.Listen("tcp", envOr("FLOW_COLLECTOR_ADDR", ":9443"))
 	if err != nil {
-		s.ingestion.MarkHubbleError(err)
 		return err
 	}
-	// Until an agent sends, nothing is known to work. Said as an error so the
-	// status page does not show a stream that nobody is on the other end of.
-	s.ingestion.MarkHubbleError(fmt.Errorf("no flow agent has reported yet"))
-
 	g := grpc.NewServer()
-	pbflow.RegisterCollectorServer(g, &flowCollector{s: s, ctx: ctx, out: out, started: time.Now()})
+	pbflow.RegisterCollectorServer(g, &flowCollector{s: s, ctx: ctx, started: time.Now()})
 	srv := &http.Server{
 		TLSConfig:         tlsCfg,
 		ReadHeaderTimeout: 10 * time.Second,
-		// One port for both callers: the agents speak gRPC, the node reports
-		// are plain requests. Both have already shown the agents' certificate.
+		// One port for every caller: the flow agents speak gRPC, the rest are
+		// plain requests.
 		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+			switch {
+			case r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc"):
 				g.ServeHTTP(w, r)
-				return
+			case r.URL.Path == AuditEventsPath && s.auditHandler != nil:
+				s.auditHandler.ServeHTTP(w, r)
+			default:
+				s.handleDropCauses(w, r)
 			}
-			s.handleDropCauses(w, r)
 		}),
 	}
+	stop := make(chan struct{})
+	defer close(stop)
 	go func() {
-		<-ctx.Done()
+		select {
+		case <-ctx.Done():
+		case <-stop:
+		}
 		_ = srv.Close()
 	}()
 	if err := srv.ServeTLS(ln, "", ""); err != nil && ctx.Err() == nil {
-		s.ingestion.MarkHubbleError(err)
 		return err
 	}
 	return nil
+}
+
+// streamAgentFlows sends every flow the agents report to out, until the
+// context ends. It is the agent source's counterpart of StreamCiliumFlows;
+// the port itself is StartAgentListener's.
+func (s *Store) streamAgentFlows(ctx context.Context, out chan<- CiliumFlow) error {
+	// Until an agent sends, nothing is known to work. Said as an error so the
+	// status page does not show a stream that nobody is on the other end of.
+	s.ingestion.MarkHubbleError(fmt.Errorf("no flow agent has reported yet"))
+	for {
+		select {
+		case f := <-s.agentFlows:
+			select {
+			case out <- f:
+			case <-ctx.Done():
+				return nil
+			}
+		case <-ctx.Done():
+			return nil
+		}
+	}
 }
 
 // OwnNamespace is the namespace Sentinel runs in.

@@ -46,7 +46,7 @@ func reportDropCauses(ctx context.Context) {
 				}
 				causes, readAt = fresh, time.Now()
 			}
-			client, err := dropCausesClient()
+			client, err := agentClient()
 			if err != nil {
 				return err
 			}
@@ -115,9 +115,9 @@ func readDropCauses(dir string) (map[string]uint32, error) {
 	return out, nil
 }
 
-// dropCausesClient presents the agents' certificate, read again on every use
+// agentClient presents the agents' certificate, read again on every use
 // since Sentinel may replace it.
-func dropCausesClient() (*http.Client, error) {
+func agentClient() (*http.Client, error) {
 	ca, err := os.ReadFile(os.Getenv("TARGET_TLS_CA_CERT_PATH"))
 	if err != nil {
 		return nil, err
@@ -132,7 +132,7 @@ func dropCausesClient() (*http.Client, error) {
 	}
 	return &http.Client{
 		Timeout: 15 * time.Second,
-		// One request a minute: a connection kept open between them is only
+		// A request now and then: a connection kept open between them is only
 		// one more thing to go stale.
 		Transport: &http.Transport{DisableKeepAlives: true, TLSClientConfig: &tls.Config{
 			RootCAs:      pool,

@@ -1,0 +1,174 @@
+# Admission Events for a cluster whose API server cannot be given an audit
+# webhook.
+#
+# Where the API server's flags are yours to set, point its audit webhook at
+# Sentinel (docs/audit-webhook.md) and none of this is installed. On OpenShift
+# they belong to the platform, and the installer applies this file instead: a
+# forwarder on every control-plane node that reads the audit log the API
+# server writes there, and sends Sentinel the requests an admission policy
+# refused or warned about. Nothing else in the log leaves the node.
+#
+# The forwarders run as root with the node's log directories mounted read
+# only, in Sentinel's namespace with everything else Sentinel installs.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sentinel-audit-forwarder
+  namespace: sentinel-system
+automountServiceAccountToken: false
+---
+# The audit log is root's, and on a node with SELinux a container reads it
+# only unconfined. OpenShift admits that for an account that may use the
+# privileged security context constraint. On a cluster that is not OpenShift
+# this names a ClusterRole that does not exist, and has no effect.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-audit-forwarder-openshift-privileged
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: sentinel-audit-forwarder
+    namespace: sentinel-system
+---
+# The port the forwarders send to takes a caller only with a certificate.
+# Sentinel makes the authority itself on first use and keeps it in a Secret of
+# its own, and puts the certificate its agents present in a second one, which
+# they mount. These two are the only Secrets Sentinel can read. The same Role,
+# RoleBinding and Service are in flow-agent.yaml, for a cluster that has the
+# flow agents and not these.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sentinel-flow-tls
+  namespace: sentinel-system
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sentinel-flow-tls", "sentinel-flow-agent-tls"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sentinel-flow-agent-tls"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-flow-tls
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sentinel-flow-tls
+subjects:
+  - kind: ServiceAccount
+    name: sentinel
+    namespace: sentinel-system
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: sentinel-flows
+  namespace: sentinel-system
+spec:
+  selector:
+    app: sentinel
+  ports:
+    - name: flows
+      port: 9443
+      targetPort: 9443
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sentinel-audit-forwarder
+  namespace: sentinel-system
+spec:
+  selector:
+    matchLabels:
+      app: sentinel-audit-forwarder
+  template:
+    metadata:
+      labels:
+        app: sentinel-audit-forwarder
+    spec:
+      serviceAccountName: sentinel-audit-forwarder
+      automountServiceAccountToken: false
+      # Where the API server runs, and so where its log is.
+      nodeSelector:
+        node-role.kubernetes.io/control-plane: ""
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: forwarder
+          image: ghcr.io/cooloo9871/sentinel:latest
+          imagePullPolicy: Always
+          args: ["forward-audit-log"]
+          env:
+            # The kube-apiserver's log, and the one of OpenShift's own API
+            # server, which admits the resources that are OpenShift's (a
+            # Route, say). Both are followed; one that is not there is said
+            # in the log and looked for again.
+            - name: AUDIT_LOG_PATHS
+              value: /var/log/kube-apiserver/audit.log,/var/log/openshift-apiserver/audit.log
+            - name: TARGET_HOST
+              value: sentinel-flows.sentinel-system.svc
+            - name: TARGET_PORT
+              value: "9443"
+            - name: TARGET_TLS_CA_CERT_PATH
+              value: /etc/sentinel-flow/ca.crt
+            - name: TARGET_TLS_USER_CERT_PATH
+              value: /etc/sentinel-flow/tls.crt
+            - name: TARGET_TLS_USER_KEY_PATH
+              value: /etc/sentinel-flow/tls.key
+          securityContext:
+            # Root, for a file only root may read, and nothing more of root's:
+            # no capability, no way to gain one, nothing to write to.
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop:
+                - ALL
+            # With SELinux, the type that may read the node's logs. Ignored
+            # where SELinux is not in use.
+            seLinuxOptions:
+              type: spc_t
+          resources:
+            requests:
+              cpu: 10m
+              memory: 32Mi
+            limits:
+              memory: 128Mi
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/sentinel-flow
+              readOnly: true
+            - name: kube-apiserver-log
+              mountPath: /var/log/kube-apiserver
+              readOnly: true
+            - name: openshift-apiserver-log
+              mountPath: /var/log/openshift-apiserver
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: sentinel-flow-agent-tls
+        - name: kube-apiserver-log
+          hostPath:
+            path: /var/log/kube-apiserver
+            type: Directory
+        - name: openshift-apiserver-log
+          hostPath:
+            path: /var/log/openshift-apiserver
+            type: Directory

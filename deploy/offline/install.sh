@@ -135,6 +135,17 @@ else
   kubectl rollout status daemonset/sentinel-flow-agent -n sentinel-system --timeout=300s
 fi
 
+# ── Audit forwarders ──────────────────────────────────────────────────────────
+# On OpenShift the API server cannot be pointed at Sentinel, so Sentinel reads
+# its audit log on the control-plane nodes. Anywhere else the API server's own
+# audit webhook does this.
+openshift_apis="$(kubectl api-versions)"
+if grep -q '^security\.openshift\.io/' <<<"$openshift_apis"; then
+  echo "[audit-forwarder] OpenShift detected, installing"
+  kubectl apply -f "$WORK/audit-forwarder.yaml"
+  kubectl rollout status daemonset/sentinel-audit-forwarder -n sentinel-system --timeout=300s
+fi
+
 # ── Trivy Operator ────────────────────────────────────────────────────────────
 existing_operator="$(kubectl get deployment -A -l app.kubernetes.io/name=trivy-operator -o name)"
 if [ -n "$existing_operator" ]; then

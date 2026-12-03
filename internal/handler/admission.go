@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"bytes"
 	"crypto/subtle"
 	"encoding/json"
 	"fmt"
@@ -71,32 +72,13 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 			return
 		}
 
-		var list struct {
-			Items []struct {
-				AuditID                  string            `json:"auditID"`
-				RequestReceivedTimestamp string            `json:"requestReceivedTimestamp"`
-				Annotations              map[string]string `json:"annotations"`
-				User                     struct {
-					Username string `json:"username"`
-				} `json:"user"`
-				Verb      string `json:"verb"`
-				ObjectRef struct {
-					Resource  string `json:"resource"`
-					Name      string `json:"name"`
-					Namespace string `json:"namespace"`
-				} `json:"objectRef"`
-				ResponseStatus struct {
-					Code    int    `json:"code"`
-					Message string `json:"message"`
-				} `json:"responseStatus"`
-			} `json:"items"`
-		}
-		if err := json.Unmarshal(body, &list); err != nil {
+		items, err := auditItems(body)
+		if err != nil {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
 
-		for _, item := range list.Items {
+		for _, item := range items {
 			t := item.RequestReceivedTimestamp
 			if t == "" {
 				t = time.Now().UTC().Format(time.RFC3339)
@@ -161,6 +143,71 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 			}
 		}
 		w.WriteHeader(http.StatusOK)
+	}
+}
+
+// AgentAuditHandler takes what Sentinel's audit forwarders read of the API
+// server's audit log. It is served on the agent port, where the caller has
+// already shown the agents' certificate, so it asks for no token.
+func AgentAuditHandler(store *admission.Store) http.Handler {
+	return admissionWebhook(store, "")
+}
+
+// auditItem is what is read of one audit event.
+type auditItem struct {
+	AuditID                  string            `json:"auditID"`
+	RequestReceivedTimestamp string            `json:"requestReceivedTimestamp"`
+	Annotations              map[string]string `json:"annotations"`
+	User                     struct {
+		Username string `json:"username"`
+	} `json:"user"`
+	Verb      string `json:"verb"`
+	ObjectRef struct {
+		Resource  string `json:"resource"`
+		Name      string `json:"name"`
+		Namespace string `json:"namespace"`
+	} `json:"objectRef"`
+	ResponseStatus struct {
+		Code    int    `json:"code"`
+		Message string `json:"message"`
+	} `json:"responseStatus"`
+}
+
+// auditItems reads the audit events out of a request body, however the sender
+// batches them. The kube-apiserver sends an EventList, with the events under
+// "items". A log forwarder reading the audit log (OpenShift's, where the API
+// server's own webhook is the platform's to set) sends the events themselves:
+// as a JSON array, or one to a line.
+func auditItems(body []byte) ([]auditItem, error) {
+	var items []auditItem
+	dec := json.NewDecoder(bytes.NewReader(body))
+	for {
+		var raw json.RawMessage
+		if err := dec.Decode(&raw); err == io.EOF {
+			return items, nil
+		} else if err != nil {
+			return nil, err
+		}
+		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '[' {
+			var batch []auditItem
+			if err := json.Unmarshal(raw, &batch); err != nil {
+				return nil, err
+			}
+			items = append(items, batch...)
+			continue
+		}
+		var one struct {
+			Items *[]auditItem `json:"items"`
+			auditItem
+		}
+		if err := json.Unmarshal(raw, &one); err != nil {
+			return nil, err
+		}
+		if one.Items != nil {
+			items = append(items, *one.Items...)
+		} else {
+			items = append(items, one.auditItem)
+		}
 	}
 }
 

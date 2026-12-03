@@ -178,3 +178,31 @@ at all and no error anywhere says why. After
 changing the flags, the kube-apiserver restarts itself (static pod) and events
 start arriving within a few seconds; the **Source** filter on Admission Events
 shows which pipeline each event came from.
+
+## OpenShift
+
+On OpenShift the kube-apiserver's flags belong to the platform, and it cannot be
+given an audit webhook. It writes its audit log to the control-plane nodes all the
+same, and Sentinel reads it there. The installers apply `deploy/audit-forwarder.yaml`
+on OpenShift; nothing on this page needs doing by hand.
+
+```bash
+kubectl apply -f deploy/audit-forwarder.yaml
+```
+
+- **What it installs.** A DaemonSet, `sentinel-audit-forwarder`, on the control-plane nodes in `sentinel-system`. Each pod follows `/var/log/kube-apiserver/audit.log` and `/var/log/openshift-apiserver/audit.log`, the second for the resources that are OpenShift's own, a `Route` for one
+- **What leaves the node.** Only the requests an admission policy refused or warned about. The rest of the log, which is nearly all of it, is read and dropped where it is
+- **How it reaches Sentinel.** Over the port Sentinel's flow agents use, which takes a caller only with the certificate Sentinel issues them. `AUDIT_WEBHOOK_TOKEN` plays no part
+- **What it needs.** Root, to read a file only root may read, and on a node with SELinux the unconfined type. It has no capabilities, cannot gain any, and mounts the two log directories read only
+- **What it does not catch.** Requests made while a forwarder was not running: each starts at the end of the log. A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can
+
+The audit profile is left as the cluster has it. `Default` records what is needed.
+
+To check that it works:
+
+```bash
+kubectl -n sentinel-system logs ds/sentinel-audit-forwarder
+# audit-forwarder: forwarding /var/log/kube-apiserver/audit.log, ... to https://sentinel-flows.sentinel-system.svc:9443/audit-events
+```
+
+The same file serves any cluster where the API server's flags are out of reach but its audit log is on the control-plane nodes: set `AUDIT_LOG_PATHS` and the two `hostPath` volumes to where the log is.

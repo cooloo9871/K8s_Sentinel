@@ -113,6 +113,19 @@ else
   kubectl rollout status daemonset/sentinel-flow-agent -n sentinel-system --timeout=300s
 fi
 
+# ── Audit forwarders ──────────────────────────────────────────────────────────
+
+# Admission Events are complete only with the API server's audit log. On
+# OpenShift the API server cannot be pointed at Sentinel, so Sentinel reads
+# the log where it is written, on the control-plane nodes. Anywhere else the
+# API server's own audit webhook does this; see docs/audit-webhook.md.
+openshift_apis="$(kubectl api-versions)"
+if grep -q '^security\.openshift\.io/' <<<"${openshift_apis}"; then
+  echo "[audit-forwarder] OpenShift detected, installing the audit forwarders..."
+  kubectl apply -f "${SCRIPT_DIR}/audit-forwarder.yaml"
+  kubectl rollout status daemonset/sentinel-audit-forwarder -n sentinel-system --timeout=300s
+fi
+
 # ── Trivy Operator ────────────────────────────────────────────────────────────
 
 # Scans the images of running workloads; the Vulnerabilities page reads its

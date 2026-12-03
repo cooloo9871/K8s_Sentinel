@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"strconv"
 	"strings"
 	"sync"
@@ -63,6 +64,10 @@ type Store struct {
 	containers *containerResolver
 	lineage    *containerLineage
 	hostConns  *hostConns
+	// What the flow agents report, on its way to the flow stream.
+	agentFlows chan CiliumFlow
+	// What takes the audit forwarders' posts; see SetAuditHandler.
+	auditHandler http.Handler
 
 	policyLoads policyLoads
 
@@ -149,6 +154,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		containers:   newContainerResolver(),
 		lineage:      newContainerLineage(),
 		hostConns:    newHostConns(),
+		agentFlows:   make(chan CiliumFlow, 512),
 		tetragonSubs: make(map[chan TetragonEvent]struct{}),
 		ciliumSubs:   make(map[chan CiliumFlow]struct{}),
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
