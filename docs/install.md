@@ -208,6 +208,8 @@ What does not work on OpenShift, because it is Cilium's: the **Network Policy** 
 
 **Admission Events** need the API server's audit log, and on OpenShift the API server's settings belong to the platform: it cannot be pointed at Sentinel. The installers add audit forwarders instead, a DaemonSet on the control-plane nodes that reads the audit log the API server writes there and sends Sentinel the requests an admission policy refused or warned about. See [OpenShift](audit-webhook.md#openshift). The forwarders run as root under the `privileged` security context constraint, granted to their ServiceAccount alone by a RoleBinding in `deploy/audit-forwarder.yaml`.
 
+**Vulnerabilities** lists every workload, the platform's own included, and those start as not scanned: their images are pulled with the cluster's pull secret, which the scan jobs do not have. See [Images only the nodes can pull](#images-only-the-nodes-can-pull) for how to scan them.
+
 To reach the UI from outside the cluster, the `sentinel` Service is a NodePort as elsewhere, or give it a Route:
 
 ```bash
@@ -362,6 +364,65 @@ kubectl -n sentinel-system rollout restart deployment/trivy-operator
 ```
 
 **Upgrading Sentinel from a version before the Vulnerabilities page:** re-apply `deploy/sentinel.yaml`. The ClusterRole gained read-only rules for `vulnerabilityreports` and for `jobs`; without the first the page reports that Sentinel is not permitted to read reports.
+
+### Images only the nodes can pull
+
+A scan job fetches the image from its registry itself. It signs in with the `imagePullSecrets` of the workload it scans, and with nothing else. Where the nodes hold the credentials instead, and the pods name none, the job is refused and the workload stays **not scanned**:
+
+```
+GET https://quay.io/v2/openshift-release-dev/ocp-v4.0-art-dev/manifests/sha256:...
+UNAUTHORIZED: access to the requested resource is not authorized
+```
+
+OpenShift is the common case. The platform's own images, over a hundred workloads in the `openshift-*` namespaces, are pulled with the cluster's pull secret, which is on every node and in no pod. The Vulnerabilities page lists every workload that runs whether or not it could be scanned, so on a new OpenShift install most of them are counted as not fully scanned. Trivy Operator does not try a failed scan again, which is why no more scan jobs appear.
+
+To scan them, give the scan jobs the credentials the nodes have.
+
+```bash
+# 1. A copy of the cluster's pull secret, where the scan jobs run.
+oc get secret pull-secret -n openshift-config -o jsonpath='{.data.\.dockerconfigjson}' \
+  | base64 -d > pull-secret.json
+kubectl -n sentinel-system create secret generic platform-pull-secret \
+  --type=kubernetes.io/dockerconfigjson \
+  --from-file=.dockerconfigjson=pull-secret.json
+rm pull-secret.json
+```
+
+```yaml
+# 2. scan-credentials.yaml: mount it in every scan job, where Trivy looks for
+#    registry credentials. A scan job runs as a user with no home directory,
+#    so that place is /.docker/config.json.
+trivyOperator:
+  scanJobCustomVolumes:
+    - name: platform-pull-secret
+      secret:
+        secretName: platform-pull-secret
+        items:
+          - key: .dockerconfigjson
+            path: config.json
+  scanJobCustomVolumesMount:
+    - name: platform-pull-secret
+      mountPath: /.docker
+      readOnly: true
+```
+
+```bash
+# 3. Add it to the release the installer made, keeping every other value.
+helm repo add aqua https://aquasecurity.github.io/helm-charts/ --force-update
+helm upgrade trivy-operator aqua/trivy-operator -n sentinel-system \
+  --version "$(helm list -n sentinel-system -f '^trivy-operator$' -o json | sed 's/.*"chart":"trivy-operator-\([^"]*\)".*/\1/')" \
+  --reuse-values -f scan-credentials.yaml
+
+# 4. Restart the operator: it then scans again what failed before.
+kubectl -n sentinel-system rollout restart deployment/trivy-operator
+```
+
+The scans take some minutes, ten at a time. Sentinel reads the reports every five minutes; **Refresh** on the Vulnerabilities page reads them at once. On OpenShift 4.22 this took the count of workloads not fully scanned from 112 to 14 within ten minutes, with scans still running.
+
+- **What you are copying.** The pull secret signs in to Red Hat's registries as your account. In `sentinel-system` it can be read by whoever can read Secrets there, and by any pod started there that mounts it. That is why the installers do not do this for you
+- **It is a copy.** When the cluster's pull secret changes, make the Secret again
+- **An install from the offline bundle** has no Helm release. Set the same two values on the ConfigMap `trivy-operator` in `sentinel-system`, as the keys `scanJob.customVolumes` and `scanJob.customVolumesMount`, each holding the list above written as JSON, and restart the operator
+- **Any other registry whose credentials are on the nodes** is scanned the same way: put its credentials in the Secret
 
 ### Air-gapped clusters
 

@@ -16,6 +16,7 @@ import { IconRefresh, IconNetwork, IconAlertTriangle, IconSearch, IconLayoutGrid
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
+import { hideSystemNamespace } from '../utils/topologyScope'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -436,15 +437,12 @@ export function NetworkTopologyPage() {
 
     const visibleEdges = rawEdges.filter(isVisibleEdge)
 
-    // Hide kube-system unless the user explicitly filters to it
+    // Hide kube-system unless the user explicitly filters to it. A workload's
+    // DNS lookups stay, with the DNS pod they went to.
     const effectiveHide = hideSystem && !nsFilter.includes('kube-system')
-    const scopedNodes = effectiveHide
-      ? rawNodes.filter(n => n.namespace !== 'kube-system')
-      : rawNodes
-    const scopedIds = new Set(scopedNodes.map(n => n.id))
-    const scopedEdges = effectiveHide
-      ? visibleEdges.filter(e => scopedIds.has(e.source) && scopedIds.has(e.target))
-      : visibleEdges
+    const { nodes: scopedNodes, edges: scopedEdges } = effectiveHide
+      ? hideSystemNamespace(rawNodes, visibleEdges)
+      : { nodes: rawNodes, edges: visibleEdges }
 
     // "Primary" nodes: pods matching the filter criteria.
     // Every other kind is pulled in by a connection to a primary node rather

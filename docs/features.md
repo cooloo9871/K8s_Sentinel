@@ -138,6 +138,39 @@ OpenShift 4.22. Two things differ from Cilium's:
 
 With neither Cilium nor `AdminNetworkPolicy`, Quarantine is refused and says so.
 
+#### How soon it takes effect
+
+On OVN-Kubernetes the pod is cut off within a second or two of the label.
+
+On Cilium it takes between 5 and 35 seconds, a different time on each occasion. This is Cilium's doing and Sentinel cannot shorten it. A Cilium policy selects pods by *identity*, a number that stands for a set of labels, so a pod given the quarantine label must first be given a new identity. Cilium waits twice on the way:
+
+| Cilium setting | Default | What it waits for |
+|---|---|---|
+| `identity-max-jitter` | `30s` | After a pod's labels change, a random time up to this before the new identity is worked out. It spreads the load when many pods change labels at once, a relabelled namespace for one |
+| `identity-change-grace-period` | `5s` | Before the new identity is used, so that every other node has learnt of it and does not drop the pod's traffic as unknown |
+
+Until both have passed, the pod is labelled and listed as quarantined while its connections still go through. In the agent's log the wait lies between `Resolving identity labels (non-blocking)` and `Identity of endpoint changed`, and `cilium-dbg endpoint list` shows the endpoint as `waiting-for-identity` for the length of it. Measured on Cilium 1.19 with the defaults: 28 and 35 seconds. Release is delayed the same way.
+
+To shorten it, lower the first of the two. It is the cluster's Cilium configuration, and the agents read it when they start:
+
+```bash
+# The random wait before a pod whose labels changed is given its new identity:
+# at most 1 second, in place of the default 30. Quarantine should then take
+# effect about 5 seconds after the label, the grace period that remains. That
+# figure is worked out from Cilium's source and has not been measured.
+kubectl -n kube-system patch configmap cilium-config --type merge \
+  -p '{"data":{"identity-max-jitter":"1s"}}'
+
+# The agents read the ConfigMap at start. Traffic keeps flowing while they
+# restart, one node at a time.
+kubectl -n kube-system rollout restart daemonset/cilium
+kubectl -n kube-system rollout status daemonset/cilium
+```
+
+- **What it costs.** With little jitter, every pod whose labels change at the same moment asks for its identity at the same moment. On a large cluster, relabelling a namespace with many pods puts that load on the agents and the API server at once. On a small cluster it is not noticeable
+- **A Cilium installed with Helm** has the ConfigMap written again on every `helm upgrade`, and a patch made by hand is lost. Set it in the release instead, with the chart's `extraConfig` value: `--set extraConfig.identity-max-jitter=1s` (not tried here)
+- **Leave `identity-change-grace-period` as it is.** Shortened, a pod's own traffic can be dropped by nodes that have not yet learnt its new identity, on every label change and not only a quarantine
+
 Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `adminnetworkpolicies` in `policy.networking.k8s.io`.
 
 On OpenShift, a pod that an administrator created directly (not through a Deployment
@@ -203,6 +236,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
 - **Aggregated per source/destination pair** with a per-port breakdown in the detail panel, so ephemeral client ports do not fan out into parallel lines
 - **Hover focus** — labels appear only on the hovered node's edges and unrelated traffic dims out; hovering an edge makes it glow, and clicking the canvas clears the selection
 - **View** gathers the toggles into one panel, with a dot on the trigger when any of them is hiding something: **Hide kube-system** (on), **Hide health probes** (on), **Exposed only**, **Auto refresh**
+- **Hide kube-system** keeps one thing of the namespace: a workload's DNS lookups, drawn to the DNS pod they went to. Nothing else of that pod is shown, and a DNS pod that answered only kube-system's own lookups stays hidden. On OpenShift the DNS pods are in `openshift-dns`, which is not hidden at all
 - **Exposure badges** — pods reachable from outside are marked, with each path listed. Every entry point is followed to the pods behind it, not just recorded:
 
   | Type | Resolved from |
