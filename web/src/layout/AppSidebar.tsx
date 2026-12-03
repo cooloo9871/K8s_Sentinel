@@ -21,7 +21,8 @@ import {
 // limited to namespaces. The server refuses those pages' data either way.
 // area: the part of the product the page belongs to. It is listed for an
 // account whose role lets it view that area.
-type NavItem = { to: string; label: string; area: Area; clusterOnly?: boolean }
+// A page of several areas is listed for an account that views any of them.
+type NavItem = { to: string; label: string; area: Area | Area[]; clusterOnly?: boolean }
 type NavGroup = { label: string; items: NavItem[] }
 
 // The collapsible groups, as data: the open/closed state is keyed by label, so
@@ -40,9 +41,10 @@ const GROUPS: NavGroup[] = [
     items: [
       { to: '/policies/tracing', label: 'Tracing Policy', area: 'tracing' },
       { to: '/security/discovery', label: 'Behavior Discovery', area: 'tracing' },
-      { to: '/policies/templates', label: 'Templates', area: 'tracing' },
       { to: '/policies/admission', label: 'Admission Policy', area: 'admission' },
       { to: '/policies/network', label: 'Network Policy', area: 'network' },
+      // Of all three kinds of policy above.
+      { to: '/policies/templates', label: 'Templates', area: ['tracing', 'network', 'admission'] },
       { to: '/policies/quarantine', label: 'Quarantine', area: 'quarantine' },
     ],
   },
@@ -82,7 +84,7 @@ const GROUP_ITEM_CLASS = 'h-8 text-sm text-sidebar-foreground/70'
 export function AppSidebar() {
   const { pathname } = useLocation()
   const { limited, can } = useAuth()
-  const shown = (x: NavItem) => can(x.area, 'view') && (!x.clusterOnly || !limited)
+  const shown = (x: NavItem) => [x.area].flat().some(a => can(a, 'view')) && (!x.clusterOnly || !limited)
 
   const isActive = (path: string) =>
     pathname === path || pathname.startsWith(path + '/')

@@ -131,3 +131,26 @@ describe('scannerState', () => {
     expect(scannerState(ok({ lastScanAt: '2026-11-05T01:00:00Z' }), now).tone).toBe('ok')
   })
 })
+
+// The list carries no findings, so the server says which workloads have the
+// one the search names, and those pass alongside the ones matched by name.
+describe('filterWorkloads by a finding', () => {
+  const web = workload({ name: 'web' })
+  const api = workload({ name: 'api' })
+  const search = { search: 'CVE-2024-3094', namespaces: [], severities: [], flags: [] }
+
+  it('lists the workloads the server named', () => {
+    const findingMatches = new Set([workloadKey(api)])
+    expect(filterWorkloads([web, api], { ...search, findingMatches }).map(w => w.name)).toEqual(['api'])
+  })
+
+  it('lists nothing when no workload has it', () => {
+    expect(filterWorkloads([web, api], { ...search, findingMatches: new Set() })).toEqual([])
+    expect(filterWorkloads([web, api], search)).toEqual([])
+  })
+
+  it('still applies the other filters', () => {
+    const findingMatches = new Set([workloadKey(api)])
+    expect(filterWorkloads([web, api], { ...search, namespaces: ['other'], findingMatches })).toEqual([])
+  })
+})

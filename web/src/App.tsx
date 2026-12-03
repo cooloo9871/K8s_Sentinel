@@ -60,8 +60,8 @@ function AppRoutes() {
   // A page about the cluster as a whole has nothing to show an account that is
   // limited to namespaces; a link to one lands on the dashboard.
   // The same goes for a page the account's role does not show it.
-  const page = (area: Area, element: ReactElement, clusterOnly = false) =>
-    !can(area, 'view') || (clusterOnly && limited) ? <Navigate to="/dashboard" replace /> : element
+  const page = (area: Area | Area[], element: ReactElement, clusterOnly = false) =>
+    ![area].flat().some(a => can(a, 'view')) || (clusterOnly && limited) ? <Navigate to="/dashboard" replace /> : element
 
   // Without the permission there is nothing to stream, and asking would only
   // be refused over and over.
@@ -78,7 +78,7 @@ function AppRoutes() {
           <Route path="/policies" element={<Navigate to="/policies/tracing" replace />} />
           <Route path="/policies/tracing" element={page('tracing', <PolicyListPage />)} />
           <Route path="/policies/tracing/new" element={page('tracing', <PolicyEditPage />)} />
-          <Route path="/policies/templates" element={page('tracing', <PolicyTemplatesPage />)} />
+          <Route path="/policies/templates" element={page(['tracing', 'network', 'admission'], <PolicyTemplatesPage />)} />
 
           <Route path="/policies/tracing/:name/edit" element={page('tracing', <PolicyEditPage />)} />
 

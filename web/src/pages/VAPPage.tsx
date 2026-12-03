@@ -1359,7 +1359,9 @@ export function VAPPage() {
   // on the editor, and an edit has an address. The screens themselves are the
   // state below; this block drives it from the route.
   const navigate = useNavigate()
-  const { pathname, search: routeSearch } = useLocation()
+  const { pathname, search: routeSearch, state: routeState } = useLocation()
+  // Arriving from a template: the YAML editor opens on the template's text.
+  const templateYaml = (routeState as { templateYaml?: string } | null)?.templateYaml ?? ''
   const [searchParams] = useSearchParams()
   const isPolicyNew = !!useMatch('/policies/admission/new')
   const isBindingNew = !!useMatch('/policies/admission/bindings/new')
@@ -1461,10 +1463,10 @@ export function VAPPage() {
   useEffect(() => { namespaceApi.list().then(setClusterNamespaces).catch(() => {}) }, [])
 
   const openNew = (kind: 'policy' | 'binding') => {
-    setEditorYaml('')
+    setEditorYaml(templateYaml)
     setEditorValid(true)
     setEditorKey(k => k + 1)
-    setEditor({ kind, yaml: '' })
+    setEditor({ kind, yaml: templateYaml })
   }
 
   const openEdit = (kind: 'policy' | 'binding', name: string, rawYaml: string) => {

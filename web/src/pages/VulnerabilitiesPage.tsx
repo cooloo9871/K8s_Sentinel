@@ -38,6 +38,20 @@ export function VulnerabilitiesPage() {
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
   const [details, setDetails] = useState<Record<string, Detail>>({})
   const [showAll, setShowAll] = useState<Set<string>>(new Set())
+  // Which workloads have a finding named by what is in the search box. Asked
+  // of the server a moment after typing stops, and dropped if the box has
+  // changed by the time the answer comes.
+  const [findingMatches, setFindingMatches] = useState<Set<string>>(new Set())
+  useEffect(() => {
+    const q = search.trim()
+    if (q.length < 4) { setFindingMatches(new Set()); return }
+    let current = true
+    const timer = setTimeout(() => {
+      vulnApi.match(q).then(keys => { if (current) setFindingMatches(new Set(keys)) })
+        .catch(() => { if (current) setFindingMatches(new Set()) })
+    }, 250)
+    return () => { current = false; clearTimeout(timer) }
+  }, [search, overview])
 
   // Bumped on every load, so findings requested before a refresh are dropped
   // when they arrive after it instead of being shown against the new list.
@@ -144,7 +158,7 @@ export function VulnerabilitiesPage() {
 
   const workloads = overview.workloads
   const namespaces = [...new Set(workloads.map(w => w.namespace))].sort()
-  const filtered = filterWorkloads(workloads, { search, namespaces: namespaceFilter, severities, flags })
+  const filtered = filterWorkloads(workloads, { search, namespaces: namespaceFilter, severities, flags, findingMatches })
   const isFiltered = search.trim() !== '' || namespaceFilter.length > 0 ||
     severities.length > 0 || flags.length > 0
 
@@ -170,9 +184,9 @@ export function VulnerabilitiesPage() {
       )}
 
       <div className="mb-4 flex items-center gap-2">
-        <Input placeholder="Search workload or image..."
+        <Input placeholder="Search workload, image or CVE..."
           value={search} onChange={e => setSearch(e.target.value)}
-          className="h-8 w-56 text-sm" />
+          className="h-8 w-64 text-sm" />
         <ScopeFilter
           value={namespaceFilter}
           onChange={setNamespaceFilter}
@@ -326,6 +340,7 @@ export function VulnerabilitiesPage() {
                           <TableCell colSpan={11} className="py-3 pl-10 pr-6">
                             <div className="sticky left-10 w-[calc(100cqw-4rem)]">
                               <WorkloadDetail
+                                findingQuery={findingMatches.has(key) ? search.trim() : ''}
                                 workload={w}
                                 detail={details[key]}
                                 showAll={showAll.has(key)}
@@ -355,14 +370,20 @@ function imageStatus(i: ImageVuln) {
   return null
 }
 
-function WorkloadDetail({ workload, detail, showAll, onShowAll }: {
+function WorkloadDetail({ workload, detail, findingQuery, showAll, onShowAll }: {
   workload: WorkloadVuln
   detail: Detail | undefined
+  /** Set when the workload is listed for a finding the search names. */
+  findingQuery: string
   showAll: boolean
   onShowAll: () => void
 }) {
   const loaded = typeof detail === 'object' ? detail : null
-  const findings = loaded?.findings ?? []
+  // Found by a vulnerability's ID, the workload shows that vulnerability:
+  // among hundreds of findings it is otherwise somewhere down the list.
+  const named = findingQuery.toLowerCase()
+  const all = loaded?.findings ?? []
+  const findings = named ? all.filter(f => f.id.toLowerCase().includes(named)) : all
   const unavailable = loaded?.unavailable ?? []
   const severalImages = workload.images.length > 1
 

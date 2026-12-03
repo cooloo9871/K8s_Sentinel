@@ -5,6 +5,8 @@ export interface PolicyTemplate {
   tags: string[]
   yaml: string
   custom?: boolean  // user-created templates
+  // Which kind of policy it makes. The ones built in are all tracing policies.
+  category?: 'tracing' | 'network' | 'admission'
 }
 
 

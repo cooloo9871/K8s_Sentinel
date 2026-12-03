@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"os"
 	"sync"
+
+	"sigs.k8s.io/yaml"
 )
 
 // CustomTemplate is a user-created policy template stored on the pod filesystem.
@@ -14,6 +16,40 @@ type CustomTemplate struct {
 	Description string   `json:"description,omitempty"`
 	Tags        []string `json:"tags,omitempty"`
 	YAML        string   `json:"yaml"`
+	// Which kind of policy the manifest is: "tracing", "network" or
+	// "admission". Read from the manifest, never taken from the caller, so a
+	// template is always filed under what it would create.
+	Category string `json:"category"`
+}
+
+// The categories of template, named after the part of the product each
+// belongs to.
+const (
+	TemplateTracing   = "tracing"
+	TemplateNetwork   = "network"
+	TemplateAdmission = "admission"
+)
+
+var templateKinds = map[string]string{
+	"TracingPolicy":                    TemplateTracing,
+	"TracingPolicyNamespaced":          TemplateTracing,
+	"CiliumNetworkPolicy":              TemplateNetwork,
+	"CiliumClusterwideNetworkPolicy":   TemplateNetwork,
+	"NetworkPolicy":                    TemplateNetwork,
+	"ValidatingAdmissionPolicy":        TemplateAdmission,
+	"ValidatingAdmissionPolicyBinding": TemplateAdmission,
+}
+
+// TemplateCategory says which kind of policy a manifest is, by its kind.
+// Nothing for a manifest that is none of them, or is not a manifest.
+func TemplateCategory(manifest string) string {
+	var doc struct {
+		Kind string `json:"kind"`
+	}
+	if err := yaml.Unmarshal([]byte(manifest), &doc); err != nil {
+		return ""
+	}
+	return templateKinds[doc.Kind]
 }
 
 // TemplateStore persists custom templates to a JSON file.
@@ -34,7 +70,27 @@ func (ts *TemplateStore) List() []CustomTemplate {
 	defer ts.mu.RUnlock()
 	out := make([]CustomTemplate, len(ts.items))
 	copy(out, ts.items)
+	// One saved before templates had categories says what it is the same way.
+	// A manifest that is none of the kinds was always a tracing template:
+	// that is all there was.
+	for i := range out {
+		if out[i].Category == "" {
+			if out[i].Category = TemplateCategory(out[i].YAML); out[i].Category == "" {
+				out[i].Category = TemplateTracing
+			}
+		}
+	}
 	return out
+}
+
+// Get returns the template with the ID.
+func (ts *TemplateStore) Get(id string) (CustomTemplate, bool) {
+	for _, t := range ts.List() {
+		if t.ID == id {
+			return t, true
+		}
+	}
+	return CustomTemplate{}, false
 }
 
 // Add stores a template, and reports false when its ID is already taken.

@@ -43,6 +43,9 @@ var (
 	notifyM  = []perm{{auth.AreaNotifications, auth.LevelManage}}
 	systemV  = []perm{{auth.AreaSystem, auth.LevelView}}
 	systemM  = []perm{{auth.AreaSystem, auth.LevelManage}}
+	// Templates are of all three kinds of policy; any one opens the routes.
+	templateV = []perm{{auth.AreaTracing, auth.LevelView}, {auth.AreaNetwork, auth.LevelView}, {auth.AreaAdmission, auth.LevelView}}
+	templateM = []perm{{auth.AreaTracing, auth.LevelManage}, {auth.AreaNetwork, auth.LevelManage}, {auth.AreaAdmission, auth.LevelManage}}
 	// Read by the event pages and by the settings page.
 	retentionV = []perm{{auth.AreaEvents, auth.LevelView}, {auth.AreaSystem, auth.LevelView}}
 )
@@ -69,7 +72,7 @@ var routePerms = map[string][]perm{
 	"GET /api/policies/{name}":       tracingV,
 	"GET /api/workloads":             tracingV,
 	"GET /api/discovery/profiles":    tracingV,
-	"GET /api/templates":             tracingV,
+	"GET /api/templates":             templateV,
 	"GET /api/mode":                  tracingV,
 	"POST /api/policies":             tracingM,
 	"POST /api/policies/image-lock":  tracingM,
@@ -78,9 +81,9 @@ var routePerms = map[string][]perm{
 	"DELETE /api/policies/{name}":    tracingM,
 	"DELETE /api/discovery/profiles": tracingM,
 	"PUT /api/mode":                  tracingM,
-	"POST /api/templates":            tracingM,
-	"PUT /api/templates/{id}":        tracingM,
-	"DELETE /api/templates/{id}":     tracingM,
+	"POST /api/templates":            templateM,
+	"PUT /api/templates/{id}":        templateM,
+	"DELETE /api/templates/{id}":     templateM,
 
 	"GET /api/network-topology":    networkV,
 	"GET /api/cilium/status":       networkV,
@@ -116,8 +119,10 @@ var routePerms = map[string][]perm{
 
 	"GET /api/security-events/retention":  retentionV,
 	"GET /api/admission-events/retention": retentionV,
+	"GET /api/network-topology/retention": retentionV,
 
 	"GET /api/vulnerabilities":                           vulnV,
+	"GET /api/vulnerabilities/match":                     vulnV,
 	"GET /api/vulnerabilities/{namespace}/{kind}/{name}": vulnV,
 	"GET /api/registries":                                vulnV,
 	"GET /api/registries/{id}/images":                    vulnV,
@@ -153,6 +158,7 @@ var routePerms = map[string][]perm{
 	"PUT /api/settings/session-ttl":        systemM,
 	"PUT /api/security-events/retention":   systemM,
 	"PUT /api/admission-events/retention":  systemM,
+	"PUT /api/network-topology/retention":  systemM,
 }
 
 // probe is a handler tree with one account, "probe", whose role the test

@@ -2,6 +2,8 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"net/http"
 	"sort"
 	"strconv"
@@ -27,6 +29,8 @@ type TopologyNode struct {
 	Quarantined bool `json:"quarantined,omitempty"`
 	// Critical findings in the images this pod runs, per Trivy Operator.
 	CriticalVulns int `json:"criticalVulns,omitempty"`
+	// A pod in the history that no longer exists.
+	Gone bool `json:"gone,omitempty"`
 }
 
 // PortStat is one destination port's share of an aggregated edge.
@@ -61,6 +65,9 @@ type TopologyEdge struct {
 	HTTPURL    string `json:"httpURL,omitempty"`
 	HTTPStatus uint32 `json:"httpStatus,omitempty"`
 	DNSQuery   string `json:"dnsQuery,omitempty"`
+	// When the connection was last seen. Only in the history: on the live
+	// graph it would change with every poll and make each one look like news.
+	LastSeen string `json:"lastSeen,omitempty"`
 }
 
 // metadataServiceIP is the cloud instance metadata endpoint, the one link-local
@@ -105,6 +112,18 @@ type TopologyResponse struct {
 	FlowsEverSeen     bool   `json:"flowsEverSeen"`
 	PartialResolution bool   `json:"partialResolution"`
 	DataSource        string `json:"dataSource"` // "cilium" | "agent"
+	// Set when the graph is of the past: the stretch it covers.
+	HistoryFrom string `json:"historyFrom,omitempty"`
+	HistoryTo   string `json:"historyTo,omitempty"`
+}
+
+// topologyRanges are the stretches of the past the graph can be drawn for.
+var topologyRanges = map[string]time.Duration{
+	"1h":  time.Hour,
+	"6h":  6 * time.Hour,
+	"24h": 24 * time.Hour,
+	"3d":  3 * 24 * time.Hour,
+	"7d":  7 * 24 * time.Hour,
 }
 
 // getNetworkTopology serves the graph from Cilium/Hubble flows. There is no
@@ -117,7 +136,14 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Cache-Control", "no-cache, no-store, must-revalidate")
 
-		if k8sStore == nil || !k8sStore.HasCiliumTopoData() {
+		// A stretch of the past, or the live graph.
+		span, history := topologyRanges[r.URL.Query().Get("range")]
+		if r.URL.Query().Get("range") != "" && !history {
+			http.Error(w, "range must be one of 1h, 6h, 24h, 3d, 7d", http.StatusBadRequest)
+			return
+		}
+
+		if k8sStore == nil || (!history && !k8sStore.HasCiliumTopoData()) {
 			writeJSON(w, http.StatusOK, TopologyResponse{
 				Nodes:         []TopologyNode{},
 				Edges:         []TopologyEdge{},
@@ -140,7 +166,15 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 		exposures := k8sStore.CachedPodExposures(r.Context())
 		nodeIPMap := k8sStore.CachedNodeIPMap(r.Context())
 
-		topo := buildCiliumTopology(r.Context(), k8sStore, ipMap, nodeIPMap, exposures, k8sStore.PodVulnCounts(), partialResolution)
+		var topo TopologyResponse
+		if history {
+			now := time.Now()
+			topo = buildTopology(r.Context(), k8sStore, k8sStore.TopologyHistory(now.Add(-span)), true, ipMap, nodeIPMap, exposures, k8sStore.PodVulnCounts(), partialResolution)
+			topo.HistoryFrom = now.Add(-span).UTC().Format(time.RFC3339)
+			topo.HistoryTo = now.UTC().Format(time.RFC3339)
+		} else {
+			topo = buildCiliumTopology(r.Context(), k8sStore, ipMap, nodeIPMap, exposures, k8sStore.PodVulnCounts(), partialResolution)
+		}
 		// What is quarantined and what is vulnerable are marked only for an
 		// account whose role shows it those things.
 		seesQuarantine := can(r, auth.AreaQuarantine, auth.LevelView)
@@ -157,6 +191,31 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 	}
 }
 
+func getTopologyHistoryConfig(k8sStore *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, k8sStore.TopologyHistoryConfig())
+	}
+}
+
+func setTopologyHistoryConfig(k8sStore *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var cfg k8s.TopoHistoryConfig
+		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		if cfg.Days < k8s.TopoHistoryMinDays || cfg.Days > k8s.TopoHistoryMaxDays {
+			http.Error(w, fmt.Sprintf("days must be %d–%d", k8s.TopoHistoryMinDays, k8s.TopoHistoryMaxDays), http.StatusBadRequest)
+			return
+		}
+		if err := k8sStore.SetTopologyHistoryConfig(cfg); err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, cfg)
+	}
+}
+
 // flowDataSource names where the graph's flows come from: "cilium" for Hubble,
 // which also sees L7, and "agent" for Sentinel's flow agents, which do not.
 func flowDataSource(k8sStore *k8s.Store) string {
@@ -169,7 +228,16 @@ func flowDataSource(k8sStore *k8s.Store) string {
 // buildCiliumTopology constructs a topology response from Cilium/Hubble flow data.
 // It uses pod names directly from Hubble (no IP lookup needed for known pods).
 func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[string]k8s.IPInfo, nodeIPMap k8s.NodeIPMap, exposures map[string][]k8s.Exposure, podVulns map[string]k8s.VulnCounts, partialResolution bool) TopologyResponse {
-	entries := k8sStore.ListCiliumTopoEntries()
+	return buildTopology(ctx, k8sStore, k8sStore.ListCiliumTopoEntries(), false, ipMap, nodeIPMap, exposures, podVulns, partialResolution)
+}
+
+// buildTopology draws the graph from entries: the live buffer's, or with
+// history set, those of a stretch of the past. The past differs in three ways.
+// A pod that no longer exists stays, marked as gone, where the live graph drops
+// it. A pair that was ever denied is drawn as denied, since finding a refusal
+// nobody saw at the time is what looking back is for. And nothing is pruned
+// from the live buffer on the strength of it.
+func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.CiliumTopoEntry, history bool, ipMap map[string]k8s.IPInfo, nodeIPMap k8s.NodeIPMap, exposures map[string][]k8s.Exposure, podVulns map[string]k8s.VulnCounts, partialResolution bool) TopologyResponse {
 	nodeSet := make(map[string]TopologyNode)
 	now := time.Now()
 
@@ -203,8 +271,11 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		livePods[id] = true
 		podIP[id] = ip
 	}
-	gone := func(ns, pod string) bool {
+	missing := func(ns, pod string) bool {
 		return canPrune && pod != "" && !livePods[ns+"/"+pod]
+	}
+	gone := func(ns, pod string) bool {
+		return !history && missing(ns, pod)
 	}
 
 	// One edge per (src, dst, blocked) pair — ports are aggregated into a
@@ -236,7 +307,12 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 	resolveID := func(pod, ns, ip string, isWorld bool) (string, TopologyNode) {
 		if pod != "" {
 			id := ns + "/" + pod
-			return id, TopologyNode{ID: id, Label: pod, Pod: pod, Namespace: ns, Kind: "pod", IP: podIP[id]}
+			node := TopologyNode{ID: id, Label: pod, Pod: pod, Namespace: ns, Kind: "pod", IP: podIP[id]}
+			if history && missing(ns, pod) {
+				// The address it had: the one its flows carried.
+				node.Gone, node.IP = true, ip
+			}
+			return id, node
 		}
 		if ip == "" {
 			return "", TopologyNode{}
@@ -353,8 +429,8 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		}
 		if e.Port != "" {
 			ev.ports[normalizePort(e.Port)] += e.Count
-			if srcNode.Kind == "node" && dstPod != "" &&
-				k8sStore.IsHealthProbe(ctx, srcNode.Label, dstNs, dstPod, e.Port) {
+			if e.HealthProbe || (srcNode.Kind == "node" && dstPod != "" &&
+				k8sStore.IsHealthProbe(ctx, srcNode.Label, dstNs, dstPod, e.Port)) {
 				ev.healthProbe = true
 			}
 		}
@@ -425,7 +501,7 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		p := pairs[k.src+"|"+k.dst]
 		// A tie goes to the denial: of the two it is the one worth surfacing.
 		showBlocked := !p.blocked.IsZero() &&
-			(now.Sub(p.blocked) < denialStillLive || !p.allowed.After(p.blocked))
+			(history || now.Sub(p.blocked) < denialStillLive || !p.allowed.After(p.blocked))
 		if k.blocked != showBlocked {
 			continue
 		}
@@ -433,7 +509,12 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		if k.blocked {
 			suffix = ":blocked"
 		}
+		lastSeen := ""
+		if history {
+			lastSeen = ev.lastSeen.UTC().Format(time.RFC3339)
+		}
 		edges = append(edges, TopologyEdge{
+			LastSeen:    lastSeen,
 			ID:          k.src + "->" + k.dst + suffix,
 			Source:      k.src,
 			Target:      k.dst,

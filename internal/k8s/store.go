@@ -64,6 +64,9 @@ type Store struct {
 	containers *containerResolver
 	lineage    *containerLineage
 	hostConns  *hostConns
+	// Every connection by the hour, on disk; see topo_history.go. Unset until
+	// StartTopologyHistory, and then a *topoHistory.
+	topoHistory atomic.Value
 	// What the flow agents report, on its way to the flow stream.
 	agentFlows chan CiliumFlow
 	// What takes the audit forwarders' posts; see SetAuditHandler.
@@ -354,6 +357,9 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	}
 	s.ciliumTopo[key] = entry
 	s.ciliumFlowSeen = true
+	if h, _ := s.topoHistory.Load().(*topoHistory); h != nil {
+		h.add(entry, entry.LastSeen)
+	}
 
 	// Lazy cleanup every 2000 updates — removes entries past the window.
 	s.ciliumTopoCleanup++

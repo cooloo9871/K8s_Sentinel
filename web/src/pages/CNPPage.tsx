@@ -471,7 +471,9 @@ export function CNPPage() {
   // since a name alone is ambiguous across namespaces. Back returns to the
   // list, F5 stays on the editor, and an edit has an address.
   const navigate = useNavigate()
-  const { pathname, search: routeSearch } = useLocation()
+  const { pathname, search: routeSearch, state: routeState } = useLocation()
+  // Arriving from a template: the YAML editor opens on the template's text.
+  const templateYaml = (routeState as { templateYaml?: string } | null)?.templateYaml ?? ''
   const [searchParams] = useSearchParams()
   const isNew = !!useMatch('/policies/network/new')
   const openedNewRef = useRef('')
@@ -532,7 +534,7 @@ export function CNPPage() {
     setForm(emptyForm())
     setNpForm(emptyNPForm())
     setKind(kinds.cilium ? 'cilium' : 'kubernetes')
-    setYamlText('')
+    setYamlText(as === 'yaml' ? templateYaml : '')
     setYamlValid(true)
     setEditorOpen(true)
   }

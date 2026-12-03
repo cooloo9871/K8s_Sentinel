@@ -494,13 +494,14 @@ Default credentials are `admin` / `admin`. The first login is forced to a passwo
 
 K8s Sentinel stores the following under `/data/sentinel/` (override with the `DATA_DIR` environment variable).
 
-The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no StorageClass and suits evaluation. To keep data across Pod restarts (accounts, alert and syslog settings, custom templates, event history), mount a PersistentVolume instead, as shown below. For a single-instance deployment, also set the Deployment's update strategy to `Recreate` so a rollout does not briefly run two pods that both stream events.
+The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no StorageClass and suits evaluation. To keep data across Pod restarts (accounts, alert and syslog settings, custom templates, event history, the Network Topology's history), mount a PersistentVolume instead, as shown below. For a single-instance deployment, also set the Deployment's update strategy to `Recreate` so a rollout does not briefly run two pods that both stream events.
 
 | File | Contents |
 |---|---|
 | `users.json` | Accounts and session settings |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
+| `topology-history/` | Every connection the Network Topology saw, one compressed file an hour, for the days the retention says. Tens of kilobytes an hour on a small cluster; it grows with the number of pods that talk to each other, and with pods that come and go |
 | `alerts.json` | Webhook alert rules |
 | `rsyslog.json` | Syslog forwarding settings |
 | `admission-events.json` | Admission events (default 500, 30-day TTL) |

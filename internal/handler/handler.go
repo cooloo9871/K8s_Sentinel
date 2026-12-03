@@ -104,7 +104,6 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/policies/{name}", getPolicy(cfg.Store))
 			r.Get("/api/workloads", listWorkloads(cfg.Store))
 			r.Get("/api/discovery/profiles", getDiscoveryProfiles(cfg.Store))
-			r.Get("/api/templates", listTemplates(cfg.Store))
 			r.With(clusterWide).Get("/api/mode", getMode(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage), audited)
@@ -117,10 +116,21 @@ func New(cfg Config) http.Handler {
 				r.Group(func(r chi.Router) {
 					r.Use(clusterWide)
 					r.Put("/api/mode", setMode(cfg.Store))
-					r.Post("/api/templates", createTemplate(cfg.Store))
-					r.Put("/api/templates/{id}", updateTemplate(cfg.Store))
-					r.Delete("/api/templates/{id}", deleteTemplate(cfg.Store))
 				})
+			})
+		})
+
+		// Templates, of all three kinds of policy. An account that views or
+		// manages any one kind gets this far; the handlers go by the kind of
+		// each template.
+		r.Group(func(r chi.Router) {
+			r.Use(needAny(perm{auth.AreaTracing, view}, perm{auth.AreaNetwork, view}, perm{auth.AreaAdmission, view}))
+			r.Get("/api/templates", listTemplates(cfg.Store))
+			r.Group(func(r chi.Router) {
+				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide, audited)
+				r.Post("/api/templates", createTemplate(cfg.Store))
+				r.Put("/api/templates/{id}", updateTemplate(cfg.Store))
+				r.Delete("/api/templates/{id}", deleteTemplate(cfg.Store))
 			})
 		})
 
@@ -192,12 +202,14 @@ func New(cfg Config) http.Handler {
 			r.Use(needAny(perm{auth.AreaEvents, view}, perm{auth.AreaSystem, view}))
 			r.Get("/api/security-events/retention", getSecurityRetention(cfg.Security))
 			r.Get("/api/admission-events/retention", getAdmissionRetention(cfg.Admission))
+			r.Get("/api/network-topology/retention", getTopologyHistoryConfig(cfg.Store))
 		})
 
 		// Vulnerabilities, of what runs and of what a registry holds.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaVulnerabilities, view))
 			r.Get("/api/vulnerabilities", getVulnerabilities(cfg.Store))
+			r.Get("/api/vulnerabilities/match", matchVulnerabilities(cfg.Store))
 			r.Get("/api/vulnerabilities/{namespace}/{kind}/{name}", getWorkloadVulnerabilities(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
@@ -252,6 +264,7 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/settings/session-ttl", setSessionTTLHandler(cfg.Users))
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
+				r.Put("/api/network-topology/retention", setTopologyHistoryConfig(cfg.Store))
 			})
 		})
 	})

@@ -312,6 +312,31 @@ count and a lastSeen. The window is **15 minutes**.
 flow overwrites a denial in place — the red edge turns green while the policy is
 still dropping traffic.
 
+### 4.15 The history
+
+The buffer forgets after fifteen minutes, which is right for a graph of now and
+useless for a denial nobody was watching for. `topo_history.go` keeps every
+entry a second time, by the hour: `updateCiliumTopo` hands each flow's entry to
+`topoHistory.add`, which counts it in the bucket of the current UTC hour under
+the same key the buffer uses. Names are the ones the flow arrived with, so a pod
+deleted since is still there under its name.
+
+Once a minute the buckets that changed are written to
+`<DATA_DIR>/topology-history/<yyyymmddThh>.json.gz`, through a temporary file
+and a rename, and files past the retention are removed. As an entry is written
+it is *settled*: a denial with no policy name is given the one
+`AttributeFlowDenial` works out, and a connection from a node is marked if it
+was the kubelet's probe. Both need the pods to still exist, which they do a
+minute after the flow and may not a week later. A bucket takes no new pairs past
+50,000, so a scan of the cluster cannot fill the disk.
+
+`GET /api/network-topology?range=` reads the hours the period covers, adds
+their counts up per key, and gives the result to `buildTopology`, the same code
+that draws the live graph, with `history` set: nothing is pruned, a pod missing
+from the address map is marked `gone`, and a pair with any denial is drawn as
+denied. Reading is from disk each time, a file per hour; the current hour and
+any not yet written come from memory.
+
 ### 4.2 Which flows never enter the buffer
 
 | Excluded | Why |

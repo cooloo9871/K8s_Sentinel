@@ -484,6 +484,9 @@ type CiliumTopoEntry struct {
 	DNSQuery   string
 	Count      int
 	LastSeen   time.Time
+	// The kubelet's probe of the destination. Worked out for the history
+	// while the pod still exists; the live graph works it out when it is read.
+	HealthProbe bool
 }
 
 // SynthesizePolicyDenyEvent converts a Cilium network policy denial into a

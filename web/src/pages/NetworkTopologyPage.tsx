@@ -14,6 +14,8 @@ import { Input } from '@/components/ui/input'
 import { IconRefresh, IconNetwork, IconAlertTriangle, IconSearch, IconLayoutGrid, IconWorld, IconAdjustmentsHorizontal, IconLock, IconBug,
 } from '@tabler/icons-react'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
+import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
+import { formatTWTime } from '../utils/time'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { hideSystemNamespace } from '../utils/topologyScope'
@@ -41,6 +43,8 @@ interface TopologyNode {
   criticalVulns?: number
   // Derived client-side: this pod receives traffic from an ext: source
   extInbound?: boolean
+  // In the history: a pod that no longer exists
+  gone?: boolean
 }
 
 interface TopologyEdge {
@@ -61,7 +65,19 @@ interface TopologyEdge {
   httpURL?: string
   httpStatus?: number
   dnsQuery?: string
+  // In the history: when the connection was last seen
+  lastSeen?: string
 }
+
+// The stretches of the past the graph can be drawn for. Empty is the live graph.
+const RANGES = [
+  { value: 'live', label: 'Live' },
+  { value: '1h', label: 'Last hour' },
+  { value: '6h', label: 'Last 6 hours' },
+  { value: '24h', label: 'Last 24 hours' },
+  { value: '3d', label: 'Last 3 days' },
+  { value: '7d', label: 'Last 7 days' },
+] as const
 
 interface TopologyResponse {
   nodes: TopologyNode[]
@@ -94,11 +110,14 @@ function PodNode({ data }: { data: TopologyNode }) {
   // denials, and "this one is cut off" explains the whole picture where
   // "receiving unexplained external traffic" explains one edge. The lock says
   // which of the two red borders this is.
-  const border = data.quarantined ? 'border-red-500 border-2'
+  // A pod of the past that no longer exists: dashed and faded, the way a
+  // thing that is not there is drawn.
+  const border = data.gone ? 'border-dashed border-muted-foreground/50'
+    : data.quarantined ? 'border-red-500 border-2'
     : anomaly ? 'border-red-500/70'
     : 'border-primary/40'
   return (
-    <div className={`relative rounded-lg border ${border} bg-background px-3 py-2 shadow-sm min-w-[120px] text-center`}>
+    <div className={`relative rounded-lg border ${border} bg-background px-3 py-2 shadow-sm min-w-[120px] text-center ${data.gone ? 'text-muted-foreground' : ''}`}>
       <Handle type="target" position={Position.Left} className="!bg-primary" />
       {data.quarantined
         ? <IconLock size={12} className="absolute right-1 top-1 text-red-600" />
@@ -372,6 +391,9 @@ export function NetworkTopologyPage() {
   // On, because a 15-minute window shown without refreshing goes stale silently.
   // Off is available for reading the graph undisturbed.
   const [autoRefresh, setAutoRefresh] = useState(true)
+  // The live graph, or a stretch of the past read from what was kept.
+  const [range, setRange] = useState<string>('live')
+  const live = range === 'live'
   // Shared by the graph and the detail panel, so the panel never lists a
   // connection the graph is not drawing.
   const isVisibleEdge = useCallback((e: TopologyEdge) =>
@@ -394,7 +416,7 @@ export function NetworkTopologyPage() {
   const load = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLoading(true)
     try {
-      const res = await fetch('/api/network-topology', { credentials: 'include', cache: 'no-store' })
+      const res = await fetch('/api/network-topology' + (range === 'live' ? '' : `?range=${range}`), { credentials: 'include', cache: 'no-store' })
       const data: TopologyResponse = await res.json()
       setHasNetworkEvents(data.hasNetworkEvents)
       setFlowsEverSeen(!!data.flowsEverSeen)
@@ -417,14 +439,16 @@ export function NetworkTopologyPage() {
     } finally {
       if (showSpinner) setLoading(false)
     }
-  }, [])
+  }, [range])
 
   useEffect(() => {
-    load(true) // first load is the only one worth a spinner
-    if (!autoRefresh) return
+    load(true) // first load, and a change of range, are the ones worth a spinner
+    // The past does not change under the reader, and is read again only on
+    // Refresh.
+    if (!autoRefresh || !live) return
     const timer = setInterval(() => load(), 60_000)
     return () => clearInterval(timer)
-  }, [load, autoRefresh])
+  }, [load, autoRefresh, live])
 
   // Namespaces available for filter
   const namespaces = useMemo(() =>
@@ -556,6 +580,7 @@ export function NetworkTopologyPage() {
       exposed: nodes.some(n => ((n.data as TopologyNode).exposures?.length ?? 0) > 0),
       quarantined: nodes.some(n => (n.data as TopologyNode).quarantined),
       vulnerable: nodes.some(n => ((n.data as TopologyNode).criticalVulns ?? 0) > 0),
+      gone: nodes.some(n => (n.data as TopologyNode).gone),
       blocked: edges.some(e => (e.data as EdgeVisualData | undefined)?.blocked),
     }
   }, [nodes, edges])
@@ -627,6 +652,14 @@ export function NetworkTopologyPage() {
 
       {/* Filter bar */}
       <div className="mb-4 flex flex-wrap items-center gap-2">
+        <Select value={range} onValueChange={setRange}>
+          <SelectTrigger className="h-8 w-40 text-sm" aria-label="Time range"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              {RANGES.map(r => <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>)}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
         {/* Every node here has a namespace, so there is no cluster-scoped entry
             to offer — unlike the policy pages using the same control. */}
         <ScopeFilter
@@ -692,6 +725,12 @@ export function NetworkTopologyPage() {
               {c.label}
             </span>
           ))}
+          {legend.gone && (
+            <span className="flex items-center gap-1.5">
+              <span className="size-2.5 rounded border border-dashed border-muted-foreground/50 inline-block" />
+              Deleted
+            </span>
+          )}
           {legend.exposed && (
             <span className="flex items-center gap-1">
               <IconWorld size={12} className="text-amber-500" />
@@ -742,8 +781,9 @@ export function NetworkTopologyPage() {
           <CardContent className="flex items-start gap-3 p-4">
             <IconNetwork size={18} className="mt-0.5 shrink-0 text-muted-foreground" />
             <p className="text-sm text-muted-foreground">
-              No traffic in the last 15 minutes. The graph shows current connections, so it
-              fills in again as soon as pods talk to each other.
+              {live
+                ? 'No traffic in the last 15 minutes. The graph shows current connections, so it fills in again as soon as pods talk to each other.'
+                : 'No connections were recorded in this period.'}
             </p>
           </CardContent>
         </Card>
@@ -936,7 +976,7 @@ export function NetworkTopologyPage() {
                             </div>
                           </div>
                         )}
-                        {!selectedNode.quarantined && (
+                        {!selectedNode.quarantined && !selectedNode.gone && (
                           <QuarantineAction
                             namespace={selectedNode.namespace}
                             pod={selectedNode.pod}
@@ -1054,6 +1094,12 @@ export function NetworkTopologyPage() {
                         <span className="text-muted-foreground">Count</span>
                         <div className="mt-0.5">{selectedEdge.count} connection{selectedEdge.count !== 1 ? 's' : ''}</div>
                       </div>
+                      {selectedEdge.lastSeen && (
+                        <div>
+                          <span className="text-muted-foreground">Last seen</span>
+                          <div className="mt-0.5">{formatTWTime(selectedEdge.lastSeen)}</div>
+                        </div>
+                      )}
                       {selectedEdge.ports && selectedEdge.ports.length > 0 && (
                         <div>
                           {/* An edge is one verdict, so on a blocked edge these

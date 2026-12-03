@@ -404,3 +404,51 @@ func TestAHostNetworkPodAsTheSourceIsNotPrunedAsGone(t *testing.T) {
 		}
 	}
 }
+
+// The past: a pod that no longer exists stays and is marked, a pair that was
+// ever denied is drawn as denied, and nothing is taken from the live buffer.
+func TestHistoryKeepsDeletedPodsAndPastDenials(t *testing.T) {
+	now := time.Now()
+	ips := map[string]k8s.IPInfo{"10.1.0.7": {IP: "10.1.0.7", Name: "api", Namespace: "shop", Kind: "pod"}}
+	store := k8s.NewStore(nil, nil, nil, "")
+	live := []k8s.CiliumTopoEntry{{Key: "live", SrcNs: "shop", SrcPod: "old-web", DstNs: "shop", DstPod: "api",
+		Port: "8080", Verdict: "allowed", Count: 1, LastSeen: now}}
+	store.SeedCiliumTopoForTest(live)
+	past := []k8s.CiliumTopoEntry{
+		{Key: "d", SrcNs: "shop", SrcPod: "old-web", SrcIP: "10.1.0.9", DstNs: "shop", DstPod: "api",
+			Port: "8080", Verdict: "dropped", PolicyName: "deny-web", Count: 4, LastSeen: now.Add(-48 * time.Hour)},
+		{Key: "a", SrcNs: "shop", SrcPod: "old-web", SrcIP: "10.1.0.9", DstNs: "shop", DstPod: "api",
+			Port: "8080", Verdict: "allowed", Count: 900, LastSeen: now.Add(-time.Hour)},
+		{Key: "p", SrcIP: "10.0.0.5", DstNs: "shop", DstPod: "api", Port: "8081", Verdict: "allowed",
+			HealthProbe: true, Count: 50, LastSeen: now.Add(-time.Hour)},
+	}
+	nodes := k8s.NodeIPMap{IPToName: map[string]string{"10.0.0.5": "worker1"}}
+	resp := buildTopology(context.Background(), store, past, true, ips, nodes, nil, nil, false)
+
+	e := findEdge(resp, "shop/old-web", "shop/api")
+	if e == nil || !e.Blocked || e.DeniedBy != "deny-web" || e.Count != 4 || e.LastSeen == "" {
+		t.Fatalf("edge = %+v, want the denial of two days ago, named and dated", e)
+	}
+	if p := findEdge(resp, "node:10.0.0.5", "shop/api"); p == nil || !p.HealthProbe {
+		t.Errorf("probe edge = %+v, want it marked as a probe from what was recorded", p)
+	}
+	for _, n := range resp.Nodes {
+		switch n.ID {
+		case "shop/old-web":
+			if !n.Gone || n.IP != "10.1.0.9" {
+				t.Errorf("deleted pod = %+v, want it marked gone with the address it had", n)
+			}
+		case "shop/api":
+			if n.Gone {
+				t.Errorf("a pod that exists is marked gone: %+v", n)
+			}
+		}
+	}
+	if len(store.ListCiliumTopoEntries()) != 1 {
+		t.Error("reading the history pruned the live buffer")
+	}
+	// The live graph still drops the deleted pod.
+	if got := buildCiliumTopology(context.Background(), store, ips, nodes, nil, nil, false); len(got.Edges) != 0 {
+		t.Errorf("live graph has %d edges, want the deleted pod dropped", len(got.Edges))
+	}
+}

@@ -7,6 +7,7 @@ import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
 import {
   securityRetentionApi, type SecurityRetention,
   admissionRetentionApi, type AdmissionRetention,
+  topologyRetentionApi, type TopologyRetention,
 } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
@@ -26,12 +27,17 @@ export function SecurityRetentionPage() {
   const [admError, setAdmError] = useState(false)
   const [savingSec, setSavingSec] = useState(false)
   const [savingAdm, setSavingAdm] = useState(false)
+  const [topology, setTopology] = useState<TopologyRetention | null>(null)
+  const [topoError, setTopoError] = useState(false)
+  const [savingTopo, setSavingTopo] = useState(false)
 
   const fetchAll = () => {
     setSecError(false)
     setAdmError(false)
     securityRetentionApi.get().then(setSecurity).catch(() => setSecError(true))
     admissionRetentionApi.get().then(setAdmission).catch(() => setAdmError(true))
+    setTopoError(false)
+    topologyRetentionApi.get().then(setTopology).catch(() => setTopoError(true))
   }
 
   useEffect(() => { fetchAll() }, []) // eslint-disable-line react-hooks/exhaustive-deps
@@ -48,6 +54,19 @@ export function SecurityRetentionPage() {
       toast.error('Failed to update Security Events retention.')
     } finally {
       setSavingSec(false)
+    }
+  }
+
+  const handleSaveTopology = async () => {
+    if (!topology) return
+    setSavingTopo(true)
+    try {
+      setTopology(await topologyRetentionApi.set(topology))
+      toast.success('Network Topology retention updated.')
+    } catch {
+      toast.error('Failed to update Network Topology retention.')
+    } finally {
+      setSavingTopo(false)
     }
   }
 
@@ -76,6 +95,7 @@ export function SecurityRetentionPage() {
         <TabsList className="mb-4">
           <TabsTrigger value="security">Security Events</TabsTrigger>
           <TabsTrigger value="admission">Admission Events</TabsTrigger>
+          <TabsTrigger value="topology">Network Topology</TabsTrigger>
         </TabsList>
 
         <TabsContent value="security">
@@ -206,6 +226,46 @@ export function SecurityRetentionPage() {
                   <div className="flex justify-end">
                     <Button size="sm" onClick={handleSaveAdmission} disabled={savingAdm}>
                       {savingAdm ? 'Saving...' : 'Save'}
+                    </Button>
+                  </div>
+                )}
+              </>)}
+            </CardContent>
+          </Card>
+        </TabsContent>
+
+        <TabsContent value="topology">
+          <Card>
+            <CardHeader className="border-b pb-3">
+              <CardTitle className="text-sm font-medium">Network Topology Retention</CardTitle>
+            </CardHeader>
+            <CardContent className="pt-5 flex flex-col gap-5">
+              {topoError ? (
+                <div className="flex flex-col gap-3">
+                  <p className="text-sm text-destructive">Failed to load retention settings.</p>
+                  <Button size="sm" variant="outline" className="w-fit" onClick={fetchAll}>Retry</Button>
+                </div>
+              ) : !topology ? (
+                <div className="text-sm text-muted-foreground">Loading…</div>
+              ) : (<>
+                <div className="flex flex-col gap-1.5">
+                  <Label>TTL (days)</Label>
+                  <div className="flex items-center gap-3">
+                    <Input
+                      type="number" min={1} max={7}
+                      value={topology.days}
+                      onChange={e => setTopology({ days: Math.min(7, Math.max(1, parseInt(e.target.value) || 1)) })}
+                      className="h-8 w-36 text-sm"
+                      disabled={!isAdmin}
+                    />
+                    <span className="text-xs text-muted-foreground">1 – 7 days</span>
+                  </div>
+                </div>
+
+                {isAdmin && (
+                  <div className="flex justify-end">
+                    <Button size="sm" onClick={handleSaveTopology} disabled={savingTopo}>
+                      {savingTopo ? 'Saving...' : 'Save'}
                     </Button>
                   </div>
                 )}

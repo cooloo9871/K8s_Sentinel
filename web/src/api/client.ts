@@ -97,12 +97,16 @@ export const selectorApi = {
     api.post('/selector-preview', { namespace, matchLabels }).then((r) => r.data),
 }
 
+export type TemplateCategory = 'tracing' | 'network' | 'admission'
+
 export interface CustomTemplatePayload {
   id: string
   name: string
   description?: string
   tags?: string[]
   yaml: string
+  // Which kind of policy the YAML is. The server reads it from the YAML.
+  category?: TemplateCategory
 }
 
 // The parts of the product a role grants separately, and how much of each.
@@ -350,6 +354,15 @@ export const admissionRetentionApi = {
     api.put('/admission-events/retention', cfg).then((r) => r.data),
 }
 
+export interface TopologyRetention { days: number }
+
+export const topologyRetentionApi = {
+  get: (): Promise<TopologyRetention> =>
+    api.get('/network-topology/retention').then((r) => r.data),
+  set: (cfg: TopologyRetention): Promise<TopologyRetention> =>
+    api.put('/network-topology/retention', cfg).then((r) => r.data),
+}
+
 export const templateApi = {
   list: (): Promise<{ templates: CustomTemplatePayload[] }> =>
     api.get('/templates').then((r) => r.data),
@@ -480,6 +493,9 @@ export const vulnApi = {
   // refresh asks the server past its cache, for the Refresh button.
   overview: (refresh = false): Promise<VulnOverview> =>
     api.get('/vulnerabilities', { params: refresh ? { refresh: 1 } : undefined }).then((r) => r.data),
+  // The workloads with a finding whose ID holds the text, as "namespace/kind/name".
+  match: (id: string): Promise<string[]> =>
+    api.get('/vulnerabilities/match', { params: { id } }).then((r) => r.data.workloads),
   detail: (namespace: string, kind: string, name: string): Promise<VulnDetail> =>
     api.get(`/vulnerabilities/${encodeURIComponent(namespace)}/${encodeURIComponent(kind)}/${encodeURIComponent(name)}`)
       .then((r) => r.data),

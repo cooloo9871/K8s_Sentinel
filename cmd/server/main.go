@@ -75,6 +75,8 @@ func main() {
 	store.StartTetragonBroadcast(ctx)
 	// Cilium/Hubble flow broadcast — no-op if Cilium CNI is not detected.
 	store.StartCiliumBroadcast(ctx)
+	// Every connection by the hour, so the topology can be drawn for the past.
+	store.StartTopologyHistory(ctx, data("topology-history"))
 	// Who opens connections from the host network, for naming those flows.
 	store.StartHostConnectionTracking(ctx)
 

@@ -12,6 +12,11 @@ export interface VulnFilter {
   severities: string[]
   /** Every selected flag must hold. */
   flags: string[]
+  /**
+   * The workloads that have a finding whose ID holds the search text, by
+   * workloadKey. The server works this out: the list carries no findings.
+   */
+  findingMatches?: Set<string>
 }
 
 export const workloadKey = (w: WorkloadVuln) => `${w.namespace}/${w.kind}/${w.name}`
@@ -30,7 +35,8 @@ export function filterWorkloads(workloads: WorkloadVuln[], f: VulnFilter): Workl
         !f.severities.some(s => w.counts[s as VulnSeverity] > 0)) return false
     if (!f.flags.every(flag => FLAG_TEST[flag as VulnFlag](w))) return false
     if (q && !w.name.toLowerCase().includes(q) &&
-        !w.images.some(i => i.image.toLowerCase().includes(q))) return false
+        !w.images.some(i => i.image.toLowerCase().includes(q)) &&
+        !f.findingMatches?.has(workloadKey(w))) return false
     return true
   })
 }

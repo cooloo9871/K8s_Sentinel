@@ -12,7 +12,9 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import { YamlEditor } from '../components/YamlEditor'
-import { policyApi, templateApi, clusterApi, type CustomTemplatePayload } from '../api/client'
+import { useNavigate } from 'react-router-dom'
+import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { policyApi, templateApi, clusterApi, type CustomTemplatePayload, type TemplateCategory } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { POLICY_TEMPLATES, type PolicyTemplate } from '../data/policyTemplates'
@@ -34,16 +36,39 @@ function substituteCIDRs(yaml: string, podCIDRs: string[], serviceCIDRs: string[
 
 const DEFAULT_YAML = ''
 
+// The kinds of template, in the order the policies are listed in the sidebar.
+// A template is filed by what its YAML would create; the server decides.
+const CATEGORIES: { value: TemplateCategory; label: string }[] = [
+  { value: 'tracing', label: 'Tracing Policy' },
+  { value: 'admission', label: 'Admission Policy' },
+  { value: 'network', label: 'Network Policy' },
+]
+
+// Where a template of a policy that Sentinel does not create here is taken:
+// the YAML editor of that policy's own page, opened on the template's text.
+function createPath(category: TemplateCategory, yaml: string): string {
+  if (category === 'network') return '/policies/network/new?mode=yaml'
+  return /^kind:\s*ValidatingAdmissionPolicyBinding\s*$/m.test(yaml)
+    ? '/policies/admission/bindings/new?mode=yaml'
+    : '/policies/admission/new?mode=yaml'
+}
+
 function apiToTemplate(t: CustomTemplatePayload): PolicyTemplate {
   return { ...t, tags: t.tags ?? [], description: t.description ?? '', custom: true }
 }
 
 export function PolicyTemplatesPage() {
   const { limited, can } = useAuth()
-  const isAdmin = can('tracing', 'manage')
+  const navigate = useNavigate()
+  // The kinds this account's role shows it, and the one being looked at.
+  const categories = CATEGORIES.filter(c => can(c.value, 'view'))
+  const [category, setCategory] = useState<TemplateCategory>(categories[0]?.value ?? 'tracing')
+  const isAdmin = can(category, 'manage')
   // Templates are shared by everyone, so changing them is for an admin of the
   // whole cluster. An admin of some namespaces still makes policies from them.
   const canManage = isAdmin && !limited
+  // A new template may be of any kind the account manages.
+  const canAdd = !limited && CATEGORIES.some(c => can(c.value, 'manage'))
   const toast = useToast()
   const [customTemplates, setCustomTemplates] = useState<PolicyTemplate[]>([])
 
@@ -57,6 +82,7 @@ export function PolicyTemplatesPage() {
   useEffect(() => { loadCustom() }, [loadCustom])
 
   const allTemplates = [...POLICY_TEMPLATES, ...customTemplates]
+    .filter(t => (t.category ?? 'tracing') === category)
 
   // Search & filter
   const [search, setSearch] = useState('')
@@ -95,6 +121,12 @@ export function PolicyTemplatesPage() {
   /* ── use template ── */
   const openDialog = async (t: PolicyTemplate) => {
     if (dialogLoading) return
+    // Only a tracing policy is created from here. The others have forms and
+    // checks of their own, so the template is taken to their page.
+    if (category !== 'tracing') {
+      navigate(createPath(category, t.yaml), { state: { templateYaml: t.yaml } })
+      return
+    }
     const slug = t.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/(^-|-$)/g, '')
     const suffix = Math.random().toString(36).slice(2, 6)
     setPolicyName(`${slug}-${suffix}`)
@@ -174,12 +206,17 @@ export function PolicyTemplatesPage() {
       yaml: newYaml,
     }
     try {
-      await templateApi.create(payload)
+      const saved = await templateApi.create(payload)
       await loadCustom()
       toast.success('Template saved.')
       resetNewForm()
-    } catch {
-      toast.error('Failed to save template')
+      // Shown where it was filed, which is by what its YAML is.
+      if (saved.category) setCategory(saved.category)
+    } catch (e) {
+      // The server says why: a kind that is no policy, or one this role does
+      // not manage.
+      const reason = (e as { response?: { data?: { error?: string } } }).response?.data?.error
+      toast.error(reason || 'Failed to save template')
     } finally {
       setSavingNew(false)
     }
@@ -275,9 +312,17 @@ export function PolicyTemplatesPage() {
     <>
       <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
         <div>
-          <h4 className="text-xl font-semibold">Policy Templates</h4>
+          <h4 className="text-xl font-semibold">Templates</h4>
         </div>
       </div>
+
+      {categories.length > 1 && (
+        <Tabs value={category} onValueChange={v => setCategory(v as TemplateCategory)}>
+          <TabsList variant="line" className="mb-4 w-full justify-start rounded-none border-b bg-transparent p-0">
+            {categories.map(c => <TabsTrigger key={c.value} value={c.value}>{c.label}</TabsTrigger>)}
+          </TabsList>
+        </Tabs>
+      )}
 
       <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
         <div className="flex flex-wrap items-center gap-2">
@@ -291,7 +336,8 @@ export function PolicyTemplatesPage() {
               and a template belongs to none — its scope is whichever kind its
               manifest declares. Same control and size, options that are true
               here. */}
-          <Select value={scopeFilter} onValueChange={v => setScopeFilter(v as typeof scopeFilter)}>
+          {/* An admission policy is the cluster's, always. */}
+          {category !== 'admission' && <Select value={scopeFilter} onValueChange={v => setScopeFilter(v as typeof scopeFilter)}>
             <SelectTrigger className="h-8 w-52 text-sm">
               <SelectValue />
             </SelectTrigger>
@@ -302,9 +348,9 @@ export function PolicyTemplatesPage() {
                 <SelectItem value="namespace">Namespaced</SelectItem>
               </SelectGroup>
             </SelectContent>
-          </Select>
+          </Select>}
         </div>
-        {canManage && (
+        {canAdd && (
           <Button size="sm" onClick={() => setShowNewForm(true)}>+ New Template</Button>
         )}
       </div>
