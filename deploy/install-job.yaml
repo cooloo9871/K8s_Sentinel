@@ -41,12 +41,26 @@ spec:
     spec:
       serviceAccountName: sentinel-installer
       restartPolicy: OnFailure
+      # The pod needs nothing of the node: it talks to the API server and
+      # downloads charts. So it meets the restricted Pod Security level, and
+      # is admitted, without a warning, wherever the namespace asks for it
+      # (OpenShift warns on a new namespace until Sentinel's labels are on).
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
         - name: installer
           image: quay.io/cooloo9871/helm-kubectl:3.17
-          # Helm keeps its repositories under HOME. Where the platform runs
-          # the pod as a user of its own choosing (OpenShift), the image's
-          # HOME is not that user's to write.
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+          # Helm keeps its repositories under HOME, and the image's HOME is
+          # not this user's to write.
           env:
             - name: HOME
               value: /tmp
