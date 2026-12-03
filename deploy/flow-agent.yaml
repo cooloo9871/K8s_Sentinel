@@ -1,0 +1,214 @@
+# Network flows for a cluster without Cilium.
+#
+# On Cilium, Sentinel reads flows from Hubble and none of this is installed.
+# Elsewhere the installer applies this file: a flow agent on every node (the
+# NetObserv eBPF agent) that watches the node's packets and sends what it sees
+# to Sentinel, which draws the Network Topology and reports connections a
+# network policy dropped. The agent observes; it blocks nothing.
+#
+# The agents run privileged on the host network, in Sentinel's namespace with
+# everything else Sentinel installs.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: sentinel-flow-agent
+  namespace: sentinel-system
+automountServiceAccountToken: false
+---
+# OpenShift admits a privileged pod only for an account that may use the
+# privileged security context constraint. On a cluster that is not OpenShift
+# this names a ClusterRole that does not exist, and has no effect.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-flow-agent-openshift-privileged
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: sentinel-flow-agent
+    namespace: sentinel-system
+---
+# The collector port takes a caller only with a certificate, since an agent on
+# the host network cannot be told apart by a NetworkPolicy. Sentinel makes the
+# authority itself on first use and keeps it in a Secret of its own, and puts
+# the certificate the agents present in a second one, which they mount. These
+# two are the only Secrets Sentinel can read.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sentinel-flow-tls
+  namespace: sentinel-system
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sentinel-flow-tls", "sentinel-flow-agent-tls"]
+    verbs: ["get"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["sentinel-flow-agent-tls"]
+    verbs: ["update"]
+  - apiGroups: [""]
+    resources: ["secrets"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-flow-tls
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sentinel-flow-tls
+subjects:
+  - kind: ServiceAccount
+    name: sentinel
+    namespace: sentinel-system
+---
+# Where the agents send. Sentinel opens this port only when it finds the
+# DaemonSet below and no Cilium.
+apiVersion: v1
+kind: Service
+metadata:
+  name: sentinel-flows
+  namespace: sentinel-system
+spec:
+  selector:
+    app: sentinel
+  ports:
+    - name: flows
+      port: 9443
+      targetPort: 9443
+  type: ClusterIP
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: sentinel-flow-agent
+  namespace: sentinel-system
+spec:
+  selector:
+    matchLabels:
+      app: sentinel-flow-agent
+  template:
+    metadata:
+      labels:
+        app: sentinel-flow-agent
+    spec:
+      serviceAccountName: sentinel-flow-agent
+      automountServiceAccountToken: false
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations:
+        - operator: Exists
+      containers:
+        - name: agent
+          image: quay.io/netobserv/netobserv-ebpf-agent:v2.0.2-community
+          securityContext:
+            privileged: true
+            runAsUser: 0
+          env:
+            - name: EXPORT
+              value: grpc
+            - name: TARGET_HOST
+              value: sentinel-flows.sentinel-system.svc
+            - name: TARGET_PORT
+              value: "9443"
+            - name: TARGET_TLS_CA_CERT_PATH
+              value: /etc/sentinel-flow/ca.crt
+            - name: TARGET_TLS_USER_CERT_PATH
+              value: /etc/sentinel-flow/tls.crt
+            - name: TARGET_TLS_USER_KEY_PATH
+              value: /etc/sentinel-flow/tls.key
+            # The certificate files are read when the agent connects. Sentinel
+            # replaces them if its authority is ever made anew, and this is
+            # when an agent picks the new ones up.
+            - name: GRPC_RECONNECT_TIMER
+              value: 5m
+            - name: GRPC_RECONNECT_TIMER_RANDOMIZATION
+              value: 30s
+            # The address the agent gives as its own in every record, which is
+            # how Sentinel knows the node a record came from.
+            - name: AGENT_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+            - name: ENABLE_PKT_DROPS
+              value: "true"
+            - name: ENABLE_DNS_TRACKING
+              value: "true"
+            # A DNS Service on port 53 is often served by pods on 5353
+            # (OpenShift's are), and the pod's port is the one in the flows
+            # that are kept.
+            - name: DNS_TRACKING_PORT
+              value: "53,5353"
+          resources:
+            requests:
+              cpu: 100m
+              memory: 64Mi
+            limits:
+              memory: 800Mi
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/sentinel-flow
+              readOnly: true
+            - name: kernel-debug
+              mountPath: /sys/kernel/debug
+              mountPropagation: Bidirectional
+        # The agent reports why a packet was dropped as a number, and each
+        # kernel numbers its causes as it was built. This reads the node's own
+        # numbering from /sys/kernel/btf and tells Sentinel, once a minute.
+        - name: drop-causes
+          image: ghcr.io/cooloo9871/sentinel:latest
+          imagePullPolicy: Always
+          args: ["report-drop-causes"]
+          env:
+            - name: TARGET_HOST
+              value: sentinel-flows.sentinel-system.svc
+            - name: TARGET_PORT
+              value: "9443"
+            - name: TARGET_TLS_CA_CERT_PATH
+              value: /etc/sentinel-flow/ca.crt
+            - name: TARGET_TLS_USER_CERT_PATH
+              value: /etc/sentinel-flow/tls.crt
+            - name: TARGET_TLS_USER_KEY_PATH
+              value: /etc/sentinel-flow/tls.key
+            - name: AGENT_IP
+              valueFrom:
+                fieldRef:
+                  fieldPath: status.hostIP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            capabilities:
+              drop:
+                - ALL
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests:
+              cpu: 5m
+              memory: 32Mi
+            limits:
+              memory: 96Mi
+          volumeMounts:
+            - name: tls
+              mountPath: /etc/sentinel-flow
+              readOnly: true
+      volumes:
+        - name: tls
+          secret:
+            secretName: sentinel-flow-agent-tls
+            # Readable by the second container, which does not run as root.
+            defaultMode: 0444
+        - name: kernel-debug
+          hostPath:
+            path: /sys/kernel/debug
+            type: Directory

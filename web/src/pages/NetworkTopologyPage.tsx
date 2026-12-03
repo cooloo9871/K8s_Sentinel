@@ -751,7 +751,24 @@ export function NetworkTopologyPage() {
         </Card>
       )}
 
-      {!loading && hasNetworkEvents === false && !flowsEverSeen && (
+      {!loading && hasNetworkEvents === false && !flowsEverSeen && dataSource === 'agent' && (
+        <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
+          <CardContent className="flex items-start gap-3 p-4">
+            <IconAlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600" />
+            <div className="flex flex-col gap-1">
+              <p className="text-sm font-medium text-amber-700">No network connections recorded yet</p>
+              <p className="text-xs text-amber-600">
+                On this cluster Network Topology is built from the flow agents. Confirm one runs on every node:
+              </p>
+              <pre className="mt-1 overflow-x-auto rounded bg-amber-500/10 px-2 py-1.5 font-mono text-[11px] text-amber-700">
+{`kubectl -n sentinel-system get daemonset sentinel-flow-agent`}
+              </pre>
+            </div>
+          </CardContent>
+        </Card>
+      )}
+
+      {!loading && hasNetworkEvents === false && !flowsEverSeen && dataSource !== 'agent' && (
         <Card className="mb-4 border-amber-500/30 bg-amber-500/5">
           <CardContent className="flex items-start gap-3 p-4">
             <IconAlertTriangle size={18} className="mt-0.5 shrink-0 text-amber-600" />

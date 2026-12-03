@@ -199,6 +199,61 @@ Every flow goes three ways:
 3. If it is an attributable policy denial → synthesized into a `TetragonEvent` and fed
    into the security event stream
 
+### 3.25 Flow agents — network flows without Cilium
+
+`internal/k8s/flow_agent.go`, `flow_agent_tls.go`, `internal/btf`,
+`cmd/server/dropcauses.go`, `deploy/flow-agent.yaml`.
+
+`StartCiliumBroadcast` asks for Cilium first and, finding none, for the
+`sentinel-flow-agent` DaemonSet. With that it takes `streamAgentFlows` in place
+of `StreamCiliumFlows`. Both fill the same channel of `CiliumFlow`, and nothing
+after the channel knows which it was. `FlowSource()` says which, for the few
+places that must: the topology's `dataSource`, the name of the ingestion entry,
+and attribution.
+
+**The agents push.** Each is configured with a gRPC target and sends batches of
+records; Sentinel serves that collector service (`internal/pbflow`, the agent's
+generated code copied in). There is no API on the agent to pull from.
+
+**The port takes a certificate.** The agents are on the host network, where a
+NetworkPolicy cannot single them out. Sentinel makes an authority on first use,
+keeps it in the Secret `sentinel-flow-tls`, and writes the one certificate the
+agents present to `sentinel-flow-agent-tls`. Kept in a Secret, not in memory, so
+a restarted Sentinel does not leave every agent with a certificate nothing
+accepts.
+
+**A drop cause is a number, and the number is the node's.** The record carries
+`pkt_drop_latest_drop_cause`, the kernel's `enum skb_drop_reason`. The kernel
+renumbers it between builds: `OVS_DROP_EXPLICIT` was 0x20003 on RHEL CoreOS 9.8
+and 0x30003 on Ubuntu 6.8, and `NETFILTER_DROP` was 11 and 8 on two patch
+releases of the same Ubuntu kernel. The agent's own table of names fits one
+kernel and misnames the rest, which is why Sentinel does not use it. A second
+container in each agent pod runs this binary as `report-drop-causes`: it reads
+`/sys/kernel/btf/vmlinux` and `/sys/kernel/btf/openvswitch` with `internal/btf`
+(enough of the format to find an enum by name) and posts name-to-number to
+`/drop-causes` on the same port every fifteen seconds. `policyDropCauses` is the
+one list of names that make a flow `dropped`. Flows are not taken for the first
+20 seconds, nor from a node that has not reported: a drop that cannot be judged
+would be drawn as an allowed connection.
+
+**What a record lacks, and where it comes from** (`translate`):
+
+| | From |
+|---|---|
+| Pod names | `CachedClusterIPs`, read again at once when an address inside a pod network is unknown, so a new pod's first connections are named |
+| Node | the agent's address (`AGENT_IP`, the node's) through `CachedNodeIPMap` |
+| Request or reply | the TCP handshake, remembered per connection for ten minutes; without one, the lower port is the server |
+| DNS | carried on the answer, which is turned round and told as the lookup |
+| Which policy | not in the record. `AttributeFlowDenial` asks the destination's ingress policies and the source's egress policies, after quarantine |
+
+Records to or from a Service address are skipped (the same connection is
+reported again with the pod's), as are multicast, broadcast and IPv6 link-local.
+
+`ovnNodeAddresses` reads OVN-Kubernetes' node annotations for the pod subnets,
+which that CNI does not put in `node.Spec.PodCIDR`, and names two addresses of
+each node that pod traffic carries: the second of its subnet, and its address in
+the join network.
+
 ### 3.3 Ingestion health — knowing when we are blind
 
 The worst failure mode for a security console is looking like it is monitoring
@@ -409,6 +464,14 @@ Triggering is **manual only** (the button on Security Events). Automation is
 deliberately not built: the policy builder defaults to whitelist mode — everything
 *outside* the list fires — so one mis-scoped policy could quarantine an entire
 Deployment in seconds.
+
+Without Cilium the standing policy is an `AdminNetworkPolicy` with `Deny` in both
+directions, at priority 0. Which kind to write is asked of the cluster's API
+discovery each time (`serves` in `internal/k8s/quarantine.go`), never inferred from
+a version or a CNI's name. A NetworkPolicy is not used as a third choice: it cannot
+deny, so a pod another policy allows traffic to would stay reachable while the page
+called it contained. With neither kind the request is refused before the pod is
+labelled.
 
 ---
 
@@ -680,7 +743,7 @@ partial list would read as "that is all there is".
 
 **One Job per image, three at a time.** The pod runs as a non-root user on a
 read-only root filesystem with an `emptyDir` at `/tmp`, which is what the
-namespace's restricted Pod Security level admits. A run stops at 500 images and
+restricted Pod Security level admits. A run stops at 500 images and
 reports how many the filters matched, so the cap is never silent.
 
 **Results come back through the pod log.** Trivy's JSON report runs to megabytes

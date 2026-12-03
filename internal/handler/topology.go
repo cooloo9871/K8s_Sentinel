@@ -104,7 +104,7 @@ type TopologyResponse struct {
 	// and it explained how to install Cilium to people already running it.
 	FlowsEverSeen     bool   `json:"flowsEverSeen"`
 	PartialResolution bool   `json:"partialResolution"`
-	DataSource        string `json:"dataSource"` // "cilium" | "tetragon"
+	DataSource        string `json:"dataSource"` // "cilium" | "agent"
 }
 
 // getNetworkTopology serves the graph from Cilium/Hubble flows. There is no
@@ -121,7 +121,7 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, TopologyResponse{
 				Nodes:         []TopologyNode{},
 				Edges:         []TopologyEdge{},
-				DataSource:    "cilium",
+				DataSource:    flowDataSource(k8sStore),
 				FlowsEverSeen: k8sStore != nil && k8sStore.EverSawCiliumFlow(),
 			})
 			return
@@ -155,6 +155,15 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 		}
 		writeJSON(w, http.StatusOK, topo)
 	}
+}
+
+// flowDataSource names where the graph's flows come from: "cilium" for Hubble,
+// which also sees L7, and "agent" for Sentinel's flow agents, which do not.
+func flowDataSource(k8sStore *k8s.Store) string {
+	if k8sStore != nil && k8sStore.FlowSource() == "agent" {
+		return "agent"
+	}
+	return "cilium"
 }
 
 // buildCiliumTopology constructs a topology response from Cilium/Hubble flow data.
@@ -318,11 +327,7 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		if blocked && ev.deniedBy == "" {
 			ev.deniedBy = e.PolicyName
 			if ev.deniedBy == "" {
-				subjNs, subjPod := e.SrcNs, e.SrcPod
-				if e.Direction == "ingress" {
-					subjNs, subjPod = e.DstNs, e.DstPod
-				}
-				ev.deniedBy = k8sStore.AttributePolicyDenial(ctx, subjNs, subjPod, e.Direction)
+				ev.deniedBy = k8sStore.AttributeFlowDenial(ctx, e.SrcNs, e.SrcPod, e.DstNs, e.DstPod, e.Direction)
 			}
 		}
 		if e.Port != "" {
@@ -438,6 +443,6 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		HasNetworkEvents:  len(edges) > 0,
 		FlowsEverSeen:     k8sStore.EverSawCiliumFlow(),
 		PartialResolution: partialResolution,
-		DataSource:        "cilium",
+		DataSource:        flowDataSource(k8sStore),
 	}
 }

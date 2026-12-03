@@ -23,7 +23,7 @@ Each layer does what only it can do:
 - **Admission Policy** — a CEL builder covering fourteen rule types (labels, annotations, images, replicas, resource limits, security context, host access, hostPath volumes, environment variables, ConfigMap and Secret size, vulnerability limits, blocked CVEs and scanned images), plus bindings
 - **Quarantine** — cut a suspect pod off from the network without killing it, so the evidence survives; one click from a Security Event or from a pod on the Network Topology, one to release
 - **Behavior Discovery** — learns what each workload actually executes, and turns it into a policy prefill
-- **Network Topology** — live connection graph from Hubble flows: policy denials in red with the denying policy named, exposure paths traced hop by hop, quarantined pods and pods with critical vulnerabilities marked
+- **Network Topology** — live connection graph from Hubble flows, or from Sentinel's own flow agents on a cluster without Cilium: policy denials in red with the denying policy named, exposure paths traced hop by hop, quarantined pods and pods with critical vulnerabilities marked
 - **Workload vulnerabilities** — the known CVEs in the images of running workloads, read from Trivy Operator's reports, with workloads that are both critical and reachable from outside the cluster listed first. A workload nothing has scanned shows as not scanned, never as clean; filter by namespace, severity, exposure or fix available, expand for each CVE with its fixed version, export CSV
 - **Vulnerability limit at admission** — an Admission Policy rule that refuses, or only warns about, workloads whose image has more critical or high vulnerabilities than you allow, from the scan results Sentinel keeps supplied to it
 - **Registry scanning** — the same check for images that are not running yet: point Sentinel at Harbor, a Docker Registry or quay.io, choose what to scan with filters such as `library/*` or `team/app:v1.*`, and it scans every 1 to 30 days as you set, or on demand. A scan that failed is listed as failed with the reason
@@ -39,7 +39,7 @@ Each layer does what only it can do:
 
 ## Quick start
 
-Requires **Kubernetes 1.32+**, **Cilium** (kube-proxy replacement + Hubble Relay), and **Tetragon** with its gRPC server on the pod network — setup details in [docs/install.md](docs/install.md). **Trivy Operator** supplies the workload vulnerability results; the installer below sets it up alongside Sentinel in `sentinel-system`, and Sentinel runs without it.
+Requires **Kubernetes 1.32+**, **Cilium** (kube-proxy replacement + Hubble Relay), and **Tetragon** with its gRPC server on the pod network — setup details in [docs/install.md](docs/install.md). Without Cilium, including on OpenShift, the installer adds flow agents for the Network Topology and Quarantine uses `AdminNetworkPolicy`; Cilium network policies are not available there. **Trivy Operator** supplies the workload vulnerability results; the installer below sets it up alongside Sentinel in `sentinel-system`, and Sentinel runs without it.
 
 ```bash
 git clone https://github.com/cooloo9871/K8s_Sentinel.git && cd K8s_Sentinel

@@ -93,13 +93,27 @@ kubectl apply -f "${SCRIPT_DIR}/sentinel.yaml"
 echo "[sentinel] waiting for deployment to be ready..."
 kubectl rollout status deployment/sentinel -n sentinel-system --timeout=120s
 
+# ── Flow agents ───────────────────────────────────────────────────────────────
+
+# Network Topology and network denials are read from Hubble where the cluster
+# runs Cilium. Anywhere else Sentinel brings flow agents of its own. Asked on
+# its own line, so a kubectl that failed does not read as "no Cilium".
+cilium="$(kubectl get daemonset -A --field-selector metadata.name=cilium -o name)"
+if [ -n "$cilium" ]; then
+  echo "[flow-agent] Cilium found, flows come from Hubble"
+else
+  echo "[flow-agent] no Cilium, installing the flow agents..."
+  kubectl apply -f "${SCRIPT_DIR}/flow-agent.yaml"
+  kubectl rollout status daemonset/sentinel-flow-agent -n sentinel-system --timeout=300s
+fi
+
 # ── Trivy Operator ────────────────────────────────────────────────────────────
 
 # Scans the images of running workloads; the Vulnerabilities page reads its
 # reports. It lives in sentinel-system, which the step above created, and comes
 # last so a failure here leaves Sentinel itself installed. The values switch off
-# the scanners Sentinel does not read and fit the pods to that namespace's
-# restricted Pod Security level.
+# the scanners Sentinel does not read and keep the pods to the restricted Pod
+# Security level.
 # Asked on its own line: inside the condition, a kubectl that failed (no
 # permission to list across namespaces, say) read as "not installed" and a
 # second operator was installed beside the first.

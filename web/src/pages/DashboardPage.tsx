@@ -190,7 +190,7 @@ export function DashboardPage() {
           <ul className="mt-1.5 space-y-0.5 text-xs">
             {ingestProblems.map(s => (
               <li key={`${s.kind}:${s.name}`}>
-                {s.kind === 'hubble' ? 'Hubble' : `Tetragon ${s.name}`}: {s.lastError || 'stream down'}
+                {s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : `Tetragon ${s.name}`}: {s.lastError || 'stream down'}
               </li>
             ))}
           </ul>

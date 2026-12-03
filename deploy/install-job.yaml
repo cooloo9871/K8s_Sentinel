@@ -89,12 +89,24 @@ spec:
               kubectl rollout status deployment/sentinel \
                 -n sentinel-system --timeout=120s
 
+              # ── Flow agents ─────────────────────────────────────────
+              # Flows are read from Hubble where the cluster runs Cilium.
+              # Anywhere else Sentinel brings flow agents of its own.
+              cilium="$(kubectl get daemonset -A --field-selector metadata.name=cilium -o name)"
+              if [ -n "$cilium" ]; then
+                echo "  Cilium found, flows come from Hubble"
+              else
+                echo "  no Cilium, installing the flow agents..."
+                kubectl apply -f https://raw.githubusercontent.com/cooloo9871/K8s_Sentinel/main/deploy/flow-agent.yaml
+                kubectl rollout status daemonset/sentinel-flow-agent -n sentinel-system --timeout=300s
+              fi
+
               # ── Trivy Operator ──────────────────────────────────────
               # Scans the images of running workloads; the Vulnerabilities
               # page reads its reports. It lives in sentinel-system, which
               # step 2 created, and comes last so a failure here leaves
               # Sentinel itself installed. The values switch off the scanners
-              # Sentinel does not read and fit the pods to that namespace's
+              # Sentinel does not read and keep the pods to the
               # restricted Pod Security level.
               echo "[3/3] Trivy Operator"
               if kubectl get deployment -A -l app.kubernetes.io/name=trivy-operator -o name | grep -q .; then

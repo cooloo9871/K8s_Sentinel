@@ -115,6 +115,18 @@ echo "[sentinel] installing"
 kubectl apply -f "$WORK/sentinel.yaml"
 kubectl rollout status deployment/sentinel -n sentinel-system --timeout=300s
 
+# ── Flow agents ───────────────────────────────────────────────────────────────
+# Flows are read from Hubble where the cluster runs Cilium. Anywhere else
+# Sentinel brings flow agents of its own.
+cilium="$(kubectl get daemonset -A --field-selector metadata.name=cilium -o name)"
+if [ -n "$cilium" ]; then
+  echo "[flow-agent] Cilium found, flows come from Hubble"
+else
+  echo "[flow-agent] installing"
+  kubectl apply -f "$WORK/flow-agent.yaml"
+  kubectl rollout status daemonset/sentinel-flow-agent -n sentinel-system --timeout=300s
+fi
+
 # ── Trivy Operator ────────────────────────────────────────────────────────────
 existing_operator="$(kubectl get deployment -A -l app.kubernetes.io/name=trivy-operator -o name)"
 if [ -n "$existing_operator" ]; then

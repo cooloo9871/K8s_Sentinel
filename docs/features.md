@@ -108,6 +108,43 @@ egressDeny:
       - all
 ```
 
+On a cluster without Cilium the standing policy is an `AdminNetworkPolicy` of the
+same name, where the cluster serves that API (OVN-Kubernetes on OpenShift does).
+A Kubernetes NetworkPolicy would not do: its rules only add up, so a pod that
+another policy allows traffic to would stay reachable.
+
+```yaml
+priority: 0             # nothing overrides it
+ingress:
+  - name: deny-in
+    action: Deny
+    from:
+      - namespaces: {}  # every pod; a node is not one, so probes still arrive
+egress:
+  - name: deny-out
+    action: Deny
+    to:
+      - networks:
+          - 0.0.0.0/0
+          - ::/0
+```
+
+It denies every pod, the cluster's DNS and API server, and addresses outside the
+cluster, including for a pod a NetworkPolicy allows traffic to. Tested on
+OpenShift 4.22. Two things differ from Cilium's:
+
+- A process on **another node's host network** still reaches the pod, since the policy can name pods and namespaces but not nodes.
+- Another `AdminNetworkPolicy` at priority 0 that allows the same traffic leaves the outcome to the CNI. Keep priority 0 for this one.
+
+With neither Cilium nor `AdminNetworkPolicy`, Quarantine is refused and says so.
+
+Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `adminnetworkpolicies` in `policy.networking.k8s.io`.
+
+On OpenShift, a pod that an administrator created directly (not through a Deployment
+or another controller) may refuse the label: OpenShift checks a changed pod against
+the security context constraints its ServiceAccount and Sentinel may use, and such a
+pod runs under the administrator's.
+
 **Ingress from the node stays open on purpose.** Block it and the kubelet's probes
 fail, then readiness, then liveness — the container is restarted and the Deployment
 hands back a fresh, uncontained pod. The containment and the evidence would go in
@@ -155,7 +192,7 @@ the quarantine: the new pod is not the one that was contained.
 
 ## Network Topology
 
-Graphs live pod network connections from Cilium Hubble flows.
+Graphs live pod network connections from Cilium Hubble flows. On a cluster without Cilium the flows come from Sentinel's own flow agents, with some differences: see [Clusters without Cilium](install.md#clusters-without-cilium).
 
 - **A 15-minute window.** The graph shows what is happening now: a connection that stops falls off, and one that resumes reappears. Fifteen rather than five so a workload that only talks every few minutes does not make its edge flicker
 - **Node kinds** — Pod (neutral), Node (blue), Link-local (slate), External IP (amber). Distinct hues so a glance separates workloads from infrastructure from what is outside the cluster. The legend lists only the kinds actually on the canvas. Service ClusterIPs are not drawn: a VIP is an intermediate routing concept, not an endpoint, and under Cilium the destination is already rewritten to the backend pod before the flow is observed

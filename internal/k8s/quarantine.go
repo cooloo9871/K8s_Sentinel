@@ -3,11 +3,13 @@ package k8s
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 )
 
@@ -79,17 +81,93 @@ func quarantinePolicy() *unstructured.Unstructured {
 	}}
 }
 
+// anpGVR is the cluster-wide policy kind a CNI other than Cilium may serve.
+var anpGVR = schema.GroupVersionResource{
+	Group: "policy.networking.k8s.io", Version: "v1alpha1", Resource: "adminnetworkpolicies",
+}
+
+// adminQuarantinePolicy does the containing where there is no Cilium but the
+// cluster serves AdminNetworkPolicy. A NetworkPolicy would not do: its rules
+// only add up, so a pod another policy allows traffic to would stay reachable.
+// An AdminNetworkPolicy can deny, and at priority 0 nothing overrides it.
+//
+// Ingress is denied from every pod, and a node is not a pod, so the kubelet's
+// probes still arrive, for the reason given on quarantinePolicy.
+func adminQuarantinePolicy() *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]any{
+		"apiVersion": "policy.networking.k8s.io/v1alpha1",
+		"kind":       "AdminNetworkPolicy",
+		"metadata": map[string]any{
+			"name": quarantinePolicyName,
+			"annotations": map[string]any{
+				annotationCreatedBy: "sentinel-quarantine",
+			},
+		},
+		"spec": map[string]any{
+			"priority": int64(0),
+			"subject": map[string]any{
+				"pods": map[string]any{
+					"namespaceSelector": map[string]any{},
+					"podSelector": map[string]any{
+						"matchLabels": map[string]any{QuarantineLabel: "true"},
+					},
+				},
+			},
+			"ingress": []any{
+				map[string]any{
+					"name":   "deny-in",
+					"action": "Deny",
+					"from":   []any{map[string]any{"namespaces": map[string]any{}}},
+				},
+			},
+			"egress": []any{
+				map[string]any{
+					"name":   "deny-out",
+					"action": "Deny",
+					"to":     []any{map[string]any{"networks": []any{"0.0.0.0/0", "::/0"}}},
+				},
+			},
+		},
+	}}
+}
+
+// serves reports whether the cluster has the resource. Asked of the cluster
+// rather than inferred from its version or its CNI's name.
+func (s *Store) serves(gvr schema.GroupVersionResource) bool {
+	list, err := s.typed.Discovery().ServerResourcesForGroupVersion(gvr.GroupVersion().String())
+	if err != nil {
+		return false
+	}
+	for _, r := range list.APIResources {
+		if r.Name == gvr.Resource {
+			return true
+		}
+	}
+	return false
+}
+
 // ensureQuarantinePolicy creates the standing policy if it is not there yet, so
-// the first quarantine does not silently do nothing.
+// the first quarantine does not silently do nothing. Cilium's kind where the
+// cluster has it, as before; otherwise AdminNetworkPolicy.
 func (s *Store) ensureQuarantinePolicy(ctx context.Context) error {
-	_, err := s.client.Resource(ccnpGVR).Get(ctx, quarantinePolicyName, metav1.GetOptions{})
+	if s.typed == nil {
+		return fmt.Errorf("kubernetes client not initialised")
+	}
+	gvr, policy := ccnpGVR, quarantinePolicy
+	if !s.serves(ccnpGVR) {
+		if !s.serves(anpGVR) {
+			return fmt.Errorf("quarantine needs Cilium or the AdminNetworkPolicy API, and this cluster has neither")
+		}
+		gvr, policy = anpGVR, adminQuarantinePolicy
+	}
+	_, err := s.client.Resource(gvr).Get(ctx, quarantinePolicyName, metav1.GetOptions{})
 	if err == nil {
 		return nil
 	}
 	if !k8serrors.IsNotFound(err) {
 		return fmt.Errorf("check quarantine policy: %w", err)
 	}
-	if _, err := s.client.Resource(ccnpGVR).Create(ctx, quarantinePolicy(), metav1.CreateOptions{}); err != nil {
+	if _, err := s.client.Resource(gvr).Create(ctx, policy(), metav1.CreateOptions{}); err != nil {
 		if k8serrors.IsAlreadyExists(err) {
 			return nil // another request got there first
 		}
@@ -152,6 +230,13 @@ func (s *Store) patchPod(ctx context.Context, namespace, pod, patch string) erro
 		// so the button is still there on an event whose workload was replaced
 		// hours ago. "not found" alone reads like a bug in Sentinel.
 		return fmt.Errorf("pod %s/%s no longer exists; it was probably replaced since this event",
+			namespace, pod)
+	case k8serrors.IsForbidden(err) && strings.Contains(err.Error(), "security context constraint"):
+		// OpenShift checks a pod again when it is changed, against what the
+		// one changing it and the pod's own ServiceAccount may use. A pod an
+		// administrator made directly runs under the administrator's rights,
+		// which neither has.
+		return fmt.Errorf("OpenShift refused the label on pod %s/%s: it runs under a security context constraint that neither its ServiceAccount nor Sentinel may use, as a pod created directly by an administrator does",
 			namespace, pod)
 	case k8serrors.IsForbidden(err):
 		return fmt.Errorf("not allowed to label pod %s/%s; the ClusterRole needs pods/patch: %w",

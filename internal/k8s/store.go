@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -72,6 +73,11 @@ type Store struct {
 	// delivering events, so a source can be shown as blind rather than falsely
 	// healthy when its pod is merely Ready.
 	ingestion *IngestionHealth
+	// Without Cilium: the flow agents' records are translated here.
+	flowAgent *flowTranslator
+	// Which source the flows come from: "hubble", "agent", or "" while
+	// neither has been found.
+	flowSource atomic.Value
 
 	// Cilium/Hubble fan-out broadcast
 	ciliumMu   sync.RWMutex
@@ -146,6 +152,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
 		ipCacheTTL:   30 * time.Second,
 		ingestion:    NewIngestionHealth(),
+		flowAgent:    newFlowTranslator(),
 	}
 }
 
@@ -427,14 +434,39 @@ func (s *Store) EverSawCiliumFlow() bool {
 	return s.ciliumFlowSeen
 }
 
-// StartCiliumBroadcast streams Hubble flows from all cilium-agent pods and
-// fans out to all subscribers. No-op when Cilium is not detected.
+// FlowSource says where network flows come from: "hubble" on a cluster with
+// Cilium, "agent" where Sentinel's flow agents are installed instead, and
+// "none" while neither has been found.
+func (s *Store) FlowSource() string {
+	if v, _ := s.flowSource.Load().(string); v != "" {
+		return v
+	}
+	return "none"
+}
+
+// StartCiliumBroadcast streams network flows and fans them out to all
+// subscribers: from Hubble where the cluster runs Cilium, otherwise from the
+// flow agents where those are installed. Cilium is asked for first, so a
+// cluster that has it behaves as it always did.
 func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 	go func() {
-		// Looked for again every minute: Cilium may be installed after
+		// Looked for again every minute: either may be installed after
 		// Sentinel, and a lookup that failed once at startup used to switch flow
 		// collection off until the next restart.
-		for logged := false; !s.DetectCilium(ctx); {
+		stream := s.StreamCiliumFlows
+		for logged := false; ; {
+			if s.DetectCilium(ctx) {
+				s.flowSource.Store("hubble")
+				log.Printf("cilium-broadcast: Cilium detected, starting flow stream")
+				break
+			}
+			if s.detectFlowAgent(ctx) {
+				s.flowSource.Store("agent")
+				s.ingestion.SetFlowSource("agent")
+				stream = s.streamAgentFlows
+				log.Printf("cilium-broadcast: flow agents detected, starting the collector")
+				break
+			}
 			if !logged {
 				log.Printf("cilium-broadcast: Cilium not detected, will keep looking")
 				logged = true
@@ -448,7 +480,6 @@ func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 			case <-time.After(time.Minute):
 			}
 		}
-		log.Printf("cilium-broadcast: Cilium detected, starting flow stream")
 		for {
 			if ctx.Err() != nil {
 				return
@@ -456,7 +487,7 @@ func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 			flows := make(chan CiliumFlow, 512)
 			go func() {
 				defer close(flows)
-				if err := s.StreamCiliumFlows(ctx, flows); err != nil && ctx.Err() == nil {
+				if err := stream(ctx, flows); err != nil && ctx.Err() == nil {
 					log.Printf("cilium-broadcast: stream error: %v", err)
 				}
 			}()
@@ -796,6 +827,7 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 				result.PodCIDRs = append(result.PodCIDRs, node.Spec.PodCIDR)
 			}
 			result.PodCIDRs = append(result.PodCIDRs, node.Spec.PodCIDRs...)
+			ovnNodeAddresses(&result, node.Name, node.Annotations)
 		}
 	}
 
@@ -835,6 +867,46 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 		}
 	}
 	return result
+}
+
+// ovnNodeAddresses adds what OVN-Kubernetes says of a node, which like Cilium
+// does not fill node.Spec.PodCIDR: the node's pod subnets, and the two
+// addresses of the node itself that pod traffic carries.
+//
+// A node reaches its own pods (the kubelet's probes) from the second address
+// of its subnet, and reaches pods on other nodes from an address in OVN's join
+// network numbered after the node's id. Neither is in the node's status, and
+// without them every node shows up as a handful of unknown addresses. The join
+// network is OVN's default, 100.64.0.0/16; where a cluster changed it, those
+// addresses stay as they are, unnamed.
+func ovnNodeAddresses(result *NodeIPMap, node string, annotations map[string]string) {
+	var subnets map[string]json.RawMessage
+	if json.Unmarshal([]byte(annotations["k8s.ovn.org/node-subnets"]), &subnets) != nil {
+		return
+	}
+	for _, raw := range subnets {
+		var cidrs []string
+		if json.Unmarshal(raw, &cidrs) != nil {
+			var one string // older releases wrote one subnet, not a list
+			if json.Unmarshal(raw, &one) != nil {
+				continue
+			}
+			cidrs = []string{one}
+		}
+		for _, cidr := range cidrs {
+			ip, _, err := net.ParseCIDR(cidr)
+			if err != nil {
+				continue
+			}
+			result.PodCIDRs = append(result.PodCIDRs, cidr)
+			mgmt := append(net.IP(nil), ip...)
+			mgmt[len(mgmt)-1] += 2
+			result.IPToName[mgmt.String()] = node
+		}
+	}
+	if id, err := strconv.Atoi(annotations["k8s.ovn.org/node-id"]); err == nil && id > 0 && id < 65535 {
+		result.IPToName[net.IPv4(100, 64, byte(id>>8), byte(id)).String()] = node
+	}
 }
 
 // IsLinkLocal reports whether the address is link-local — 169.254.0.0/16 or

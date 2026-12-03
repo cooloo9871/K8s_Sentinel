@@ -1,0 +1,439 @@
+package k8s
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	appsv1 "k8s.io/api/apps/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
+	"google.golang.org/grpc"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/pbflow"
+)
+
+// Flows on a cluster without Cilium. A DaemonSet of flow agents (the NetObserv
+// eBPF agent) watches each node's packets and pushes records to the collector
+// port served here; each record becomes a CiliumFlow, and everything after
+// that is the code Hubble's flows already go through.
+
+const (
+	flowAgentDaemonSet = "sentinel-flow-agent"
+	// DropCausesPath is where a node reports how its kernel numbers the drop
+	// causes, on the collector port.
+	DropCausesPath = "/drop-causes"
+)
+
+// policyDropCauses are the kernel's drop causes that mean a network policy
+// dropped the packet. Everything else the kernel drops (a connection closing,
+// a checksum, a full queue) is not a denial, and drawing it as one would teach
+// people to ignore the colour. Only causes measured on a real cluster are
+// here: OVS_DROP_EXPLICIT is what OVN-Kubernetes and Antrea drop with.
+var policyDropCauses = map[string]bool{
+	"OVS_DROP_EXPLICIT": true,
+}
+
+// detectFlowAgent reports whether the flow agents are installed.
+func (s *Store) detectFlowAgent(ctx context.Context) bool {
+	if s.typed == nil {
+		return false
+	}
+	var ds *appsv1.DaemonSet
+	ds, err := s.typed.AppsV1().DaemonSets(OwnNamespace()).Get(ctx, flowAgentDaemonSet, metav1.GetOptions{})
+	return err == nil && ds != nil
+}
+
+// flowTranslator turns agent records into flows. It holds what a single
+// record does not say: how each node numbers its drop causes, and which end of
+// a connection opened it.
+type flowTranslator struct {
+	mu sync.Mutex
+	// Agent address → the cause numbers that are policy drops on that node,
+	// with their names. A kernel numbers its causes as it was built, so two
+	// nodes of one cluster can disagree, and do during an upgrade.
+	causes map[string]map[uint32]string
+	conns  map[connKey]connState
+	seen   int
+	// When the address map was last read again for an unknown pod address.
+	namesRead time.Time
+}
+
+type connKey struct {
+	a, b  string // "ip:port", a < b
+	proto uint32
+}
+
+type connState struct {
+	initiator string
+	at        time.Time
+}
+
+func newFlowTranslator() *flowTranslator {
+	return &flowTranslator{causes: map[string]map[uint32]string{}, conns: map[connKey]connState{}}
+}
+
+// setCauses records a node's numbering. all is every cause the node's kernel
+// defines, name to number; the ones that count are picked here, so the list of
+// those stays in one place.
+func (t *flowTranslator) setCauses(agentIP string, all map[string]uint32) {
+	picked := map[uint32]string{}
+	for name, n := range all {
+		if policyDropCauses[name] {
+			picked[n] = name
+		}
+	}
+	t.mu.Lock()
+	t.causes[agentIP] = picked
+	t.mu.Unlock()
+}
+
+// knows reports whether the node of that agent has said how it numbers its
+// drop causes.
+func (t *flowTranslator) knows(agentIP string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	_, ok := t.causes[agentIP]
+	return ok
+}
+
+const (
+	tcpSYN    = 0x02  // a bare SYN: the packet that opens a connection
+	tcpSYNACK = 0x100 // the agent's own bit for SYN+ACK, the answer to it
+
+	connMemory = 10 * time.Minute
+)
+
+// isReply says whether a record runs from the answering end to the opening
+// end. The topology draws the request and drops the reply, so getting this
+// wrong draws the arrow backwards.
+//
+// A TCP handshake says it outright and is remembered for the records that
+// follow. Without one (UDP, or a connection older than this process) the end
+// with the lower port is taken for the server, which is right for every
+// well-known service and for anything listening below the ephemeral range.
+func (t *flowTranslator) isReply(proto uint32, src, dst string, srcPort, dstPort, flags uint32, now time.Time) bool {
+	key := connKey{a: src, b: dst, proto: proto}
+	if key.a > key.b {
+		key.a, key.b = key.b, key.a
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+
+	t.seen++
+	if t.seen%5000 == 0 {
+		for k, c := range t.conns {
+			if now.Sub(c.at) > connMemory {
+				delete(t.conns, k)
+			}
+		}
+	}
+
+	if proto == 6 {
+		switch {
+		case flags&tcpSYN != 0:
+			t.conns[key] = connState{initiator: src, at: now}
+			return false
+		case flags&tcpSYNACK != 0:
+			t.conns[key] = connState{initiator: dst, at: now}
+			return true
+		}
+		if c, ok := t.conns[key]; ok {
+			t.conns[key] = connState{initiator: c.initiator, at: now}
+			return c.initiator != src
+		}
+	}
+	return srcPort != 0 && dstPort != 0 && srcPort < dstPort
+}
+
+// dueForNames reports whether the batch has an address inside a pod network
+// that is no known pod or node, and the address map has not just been read
+// again for the same reason.
+func (t *flowTranslator) dueForNames(recs *pbflow.Records, ips map[string]IPInfo, nodes NodeIPMap, now time.Time) bool {
+	t.mu.Lock()
+	recent := now.Sub(t.namesRead) < 5*time.Second
+	t.mu.Unlock()
+	if recent || len(nodes.PodCIDRs) == 0 {
+		return false
+	}
+	for _, r := range recs.GetEntries() {
+		for _, a := range []string{pbAddr(r.GetNetwork().GetSrcAddr()), pbAddr(r.GetNetwork().GetDstAddr())} {
+			if _, known := ips[a]; known || a == "" {
+				continue
+			}
+			if _, node := nodes.IPToName[a]; !node && IPInCIDRs(a, nodes.PodCIDRs) {
+				t.mu.Lock()
+				t.namesRead = now
+				t.mu.Unlock()
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func pbAddr(ip *pbflow.IP) string {
+	if ip == nil {
+		return ""
+	}
+	if v6 := ip.GetIpv6(); len(v6) == net.IPv6len {
+		return net.IP(v6).String()
+	}
+	if _, ok := ip.GetIpFamily().(*pbflow.IP_Ipv4); ok {
+		n := ip.GetIpv4()
+		return net.IPv4(byte(n>>24), byte(n>>16), byte(n>>8), byte(n)).String()
+	}
+	return ""
+}
+
+var dnsRcodes = map[uint32]string{
+	0: "NoError", 1: "FormErr", 2: "ServFail", 3: "NXDomain", 4: "NotImp", 5: "Refused",
+}
+
+// translate makes one flow from one record, or reports that the record is not
+// one to show. ips and nodes are the cluster's addresses as Sentinel knows
+// them; a record itself has addresses and nothing else.
+func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, nodes NodeIPMap, now time.Time) (CiliumFlow, bool) {
+	src := pbAddr(r.GetNetwork().GetSrcAddr())
+	dst := pbAddr(r.GetNetwork().GetDstAddr())
+	if src == "" || dst == "" {
+		return CiliumFlow{}, false // not IP: ARP and the like
+	}
+	// Neighbour discovery, router adverts, multicast and broadcast: the
+	// network talking to itself, never a workload's connection.
+	for _, a := range []string{src, dst} {
+		ip := net.ParseIP(a)
+		if ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+			(ip.To4() == nil && ip.IsLinkLocalUnicast()) {
+			return CiliumFlow{}, false
+		}
+	}
+	// A Service address is neither end of a connection. The same connection is
+	// reported again with the pod's address once the CNI has translated it,
+	// and that is the record to keep.
+	srcInfo, dstInfo := ips[src], ips[dst]
+	if srcInfo.Kind == "service" || dstInfo.Kind == "service" {
+		return CiliumFlow{}, false
+	}
+
+	agent := pbAddr(r.GetAgentIp())
+	f := CiliumFlow{
+		Verdict:  "allowed",
+		SrcIP:    src,
+		DstIP:    dst,
+		NodeName: nodes.IPToName[agent],
+	}
+	if ts := r.GetTimeFlowEnd(); ts != nil {
+		f.Time = ts.AsTime().UTC().Format(time.RFC3339Nano)
+	} else {
+		f.Time = now.UTC().Format(time.RFC3339Nano)
+	}
+	if srcInfo.Kind == "pod" {
+		f.SrcPod, f.SrcNs = srcInfo.Name, srcInfo.Namespace
+	}
+	if dstInfo.Kind == "pod" {
+		f.DstPod, f.DstNs = dstInfo.Name, dstInfo.Namespace
+	}
+
+	proto := r.GetTransport().GetProtocol()
+	switch proto {
+	case 6:
+		f.Protocol = "TCP"
+	case 17:
+		f.Protocol = "UDP"
+	case 1:
+		f.Protocol = "ICMPv4"
+	case 58:
+		f.Protocol = "ICMPv6"
+	case 132:
+		f.Protocol = "SCTP"
+	default:
+		return CiliumFlow{}, false
+	}
+	switch proto {
+	case 1, 58:
+		f.ICMPType = r.GetIcmpType()
+		// Echo reply (0, and 129 for v6) answers a ping; everything else is
+		// either the ping or an error, which IsICMPError sorts out later.
+		f.IsReply = (proto == 1 && f.ICMPType == 0) || (proto == 58 && f.ICMPType == 129)
+	default:
+		f.SrcPort = r.GetTransport().GetSrcPort()
+		f.DstPort = r.GetTransport().GetDstPort()
+		f.IsReply = t.isReply(proto,
+			fmt.Sprintf("%s:%d", src, f.SrcPort), fmt.Sprintf("%s:%d", dst, f.DstPort),
+			f.SrcPort, f.DstPort, r.GetFlags(), now)
+	}
+
+	if r.GetPktDropPackets() > 0 {
+		t.mu.Lock()
+		name, policy := t.causes[agent][r.GetPktDropLatestDropCause()]
+		t.mu.Unlock()
+		if policy {
+			f.Verdict = "dropped"
+			// The wording IsPolicyDenial looks for, then the kernel's own name.
+			f.DropReason = "POLICY_DENIED (" + name + ")"
+		}
+	}
+
+	if r.GetDnsId() != 0 || r.GetDnsFlags() != 0 || r.GetDnsName() != "" {
+		f.L7Type = "DNS"
+		f.DNSQuery = strings.TrimSuffix(r.GetDnsName(), ".")
+		if r.GetDnsFlags()&0x8000 != 0 { // a response; a query has no result yet
+			f.DNSRcode = dnsRcodes[r.GetDnsFlags()&0xf]
+		}
+		// The agent hangs what it learned of a lookup on the answer. The graph
+		// draws requests and drops replies, so the answer is turned round and
+		// told as the lookup it answers: who asked whom, for what, with what
+		// result.
+		if f.IsReply {
+			f.SrcIP, f.DstIP = f.DstIP, f.SrcIP
+			f.SrcPort, f.DstPort = f.DstPort, f.SrcPort
+			f.SrcPod, f.DstPod = f.DstPod, f.SrcPod
+			f.SrcNs, f.DstNs = f.DstNs, f.SrcNs
+			f.IsReply = false
+		}
+	}
+	return f, true
+}
+
+// flowCollector is the gRPC service the agents send to.
+type flowCollector struct {
+	pbflow.UnimplementedCollectorServer
+	s       *Store
+	ctx     context.Context
+	out     chan<- CiliumFlow
+	started time.Time
+}
+
+// A node says how it numbers its drop causes every fifteen seconds, and
+// Sentinel keeps the answer in memory. For that long after a start, a drop
+// cannot be told from a packet that got through, and a denied connection would
+// be drawn as an allowed one. Nothing is better than that, so nothing is taken
+// until every node has had the time to say.
+const dropCausesGrace = 20 * time.Second
+
+func (c *flowCollector) Send(ctx context.Context, recs *pbflow.Records) (*pbflow.CollectorReply, error) {
+	c.s.ingestion.MarkHubbleConnected()
+	if time.Since(c.started) < dropCausesGrace {
+		return &pbflow.CollectorReply{}, nil
+	}
+	// The same for one node that has not said yet: a node that just joined.
+	if len(recs.GetEntries()) > 0 && !c.s.flowAgent.knows(pbAddr(recs.GetEntries()[0].GetAgentIp())) {
+		return &pbflow.CollectorReply{}, nil
+	}
+	ips, err := c.s.CachedClusterIPs(ctx)
+	if err != nil {
+		ips = nil // flows keep their addresses; names are resolved when read
+	}
+	nodes := c.s.CachedNodeIPMap(ctx)
+	now := time.Now()
+	// A pod made a moment ago is not in the address map yet, which is kept for
+	// half a minute. Its first connections are the ones that matter most, and
+	// unnamed they are an unknown address on the graph and a denial blamed on
+	// the wrong pod. So an address that should be a pod's and is not known
+	// has the map read again, at most every few seconds.
+	if c.s.flowAgent.dueForNames(recs, ips, nodes, now) {
+		c.s.ipCacheMu.Lock()
+		c.s.ipCacheExpiry = time.Time{}
+		c.s.ipCacheMu.Unlock()
+		if fresh, err := c.s.CachedClusterIPs(ctx); err == nil {
+			ips = fresh
+		}
+	}
+	for _, r := range recs.GetEntries() {
+		c.s.ingestion.MarkHubbleEvent()
+		f, ok := c.s.flowAgent.translate(r, ips, nodes, now)
+		if !ok {
+			continue
+		}
+		select {
+		case c.out <- f:
+		case <-c.ctx.Done():
+			return &pbflow.CollectorReply{}, nil
+		case <-ctx.Done():
+			return &pbflow.CollectorReply{}, nil
+		}
+	}
+	return &pbflow.CollectorReply{}, nil
+}
+
+// DropCauses is what a node reports on DropCausesPath.
+type DropCauses struct {
+	// The address the node's agent gives as its own in every record.
+	AgentIP string `json:"agentIP"`
+	// Every drop cause the node's kernel defines, name to number.
+	Causes map[string]uint32 `json:"causes"`
+}
+
+func (s *Store) handleDropCauses(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodPost || r.URL.Path != DropCausesPath {
+		http.NotFound(w, r)
+		return
+	}
+	var body DropCauses
+	if err := json.NewDecoder(io.LimitReader(r.Body, 1<<20)).Decode(&body); err != nil || net.ParseIP(body.AgentIP) == nil {
+		http.Error(w, "agentIP and causes are required", http.StatusBadRequest)
+		return
+	}
+	s.flowAgent.setCauses(body.AgentIP, body.Causes)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// streamAgentFlows serves the collector port until the context ends or the
+// listener fails, sending every flow to out. It is the agent source's
+// counterpart of StreamCiliumFlows.
+func (s *Store) streamAgentFlows(ctx context.Context, out chan<- CiliumFlow) error {
+	tlsCfg, err := s.flowServerTLS(ctx, OwnNamespace())
+	if err != nil {
+		s.ingestion.MarkHubbleError(err)
+		return err
+	}
+	ln, err := net.Listen("tcp", envOr("FLOW_COLLECTOR_ADDR", ":9443"))
+	if err != nil {
+		s.ingestion.MarkHubbleError(err)
+		return err
+	}
+	// Until an agent sends, nothing is known to work. Said as an error so the
+	// status page does not show a stream that nobody is on the other end of.
+	s.ingestion.MarkHubbleError(fmt.Errorf("no flow agent has reported yet"))
+
+	g := grpc.NewServer()
+	pbflow.RegisterCollectorServer(g, &flowCollector{s: s, ctx: ctx, out: out, started: time.Now()})
+	srv := &http.Server{
+		TLSConfig:         tlsCfg,
+		ReadHeaderTimeout: 10 * time.Second,
+		// One port for both callers: the agents speak gRPC, the node reports
+		// are plain requests. Both have already shown the agents' certificate.
+		Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.ProtoMajor == 2 && strings.HasPrefix(r.Header.Get("Content-Type"), "application/grpc") {
+				g.ServeHTTP(w, r)
+				return
+			}
+			s.handleDropCauses(w, r)
+		}),
+	}
+	go func() {
+		<-ctx.Done()
+		_ = srv.Close()
+	}()
+	if err := srv.ServeTLS(ln, "", ""); err != nil && ctx.Err() == nil {
+		s.ingestion.MarkHubbleError(err)
+		return err
+	}
+	return nil
+}
+
+// OwnNamespace is the namespace Sentinel runs in.
+func OwnNamespace() string {
+	if b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil && len(b) > 0 {
+		return strings.TrimSpace(string(b))
+	}
+	return envOr("POD_NAMESPACE", "sentinel-system")
+}

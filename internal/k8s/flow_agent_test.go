@@ -1,0 +1,313 @@
+package k8s
+
+import (
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"net"
+	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8sfake "k8s.io/client-go/kubernetes/fake"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/pbflow"
+)
+
+func v4(a, b, c, d byte) *pbflow.IP {
+	return &pbflow.IP{IpFamily: &pbflow.IP_Ipv4{Ipv4: uint32(a)<<24 | uint32(b)<<16 | uint32(c)<<8 | uint32(d)}}
+}
+
+// A record between two pods, reported by the agent on node w1 (10.0.0.5).
+func tcpRecord(flags uint32) *pbflow.Record {
+	return &pbflow.Record{
+		Network:   &pbflow.Network{SrcAddr: v4(10, 1, 0, 7), DstAddr: v4(10, 1, 1, 9)},
+		Transport: &pbflow.Transport{SrcPort: 41000, DstPort: 80, Protocol: 6},
+		AgentIp:   v4(10, 0, 0, 5),
+		Flags:     flags,
+	}
+}
+
+var (
+	testIPs = map[string]IPInfo{
+		"10.1.0.7":  {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod"},
+		"10.1.1.9":  {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod"},
+		"10.96.0.8": {IP: "10.96.0.8", Name: "web", Namespace: "demo", Kind: "service"},
+	}
+	testNodes = NodeIPMap{IPToName: map[string]string{"10.0.0.5": "w1", "10.0.0.6": "w2"}}
+)
+
+func TestRecordBecomesANamedFlow(t *testing.T) {
+	f, ok := newFlowTranslator().translate(tcpRecord(tcpSYN), testIPs, testNodes, time.Now())
+	if !ok {
+		t.Fatal("the record was not translated")
+	}
+	if f.SrcPod != "client" || f.SrcNs != "demo" || f.DstPod != "web" || f.DstPort != 80 || f.Protocol != "TCP" {
+		t.Errorf("flow = %+v", f)
+	}
+	if f.NodeName != "w1" {
+		t.Errorf("node = %q, want the node of the agent that reported it", f.NodeName)
+	}
+	if f.Verdict != "allowed" || f.IsReply {
+		t.Errorf("verdict=%q reply=%v, want an allowed request", f.Verdict, f.IsReply)
+	}
+}
+
+// The same cause is one number on one kernel and another on the next, so a
+// drop is a policy's only by the reporting node's own numbering.
+func TestDropCountsOnlyByTheReportingNodesNumbering(t *testing.T) {
+	tr := newFlowTranslator()
+	tr.setCauses("10.0.0.5", map[string]uint32{"OVS_DROP_EXPLICIT": 0x20003, "SKB_DROP_REASON_TCP_FLAGS": 24})
+	tr.setCauses("10.0.0.6", map[string]uint32{"OVS_DROP_EXPLICIT": 0x30003, "SKB_DROP_REASON_TCP_FLAGS": 29})
+
+	dropped := func(agent *pbflow.IP, cause uint32) CiliumFlow {
+		r := tcpRecord(tcpSYN)
+		r.AgentIp, r.PktDropPackets, r.PktDropLatestDropCause = agent, 1, cause
+		f, _ := tr.translate(r, testIPs, testNodes, time.Now())
+		return f
+	}
+
+	if f := dropped(v4(10, 0, 0, 5), 0x20003); !f.IsPolicyDenial() {
+		t.Errorf("w1's policy drop was not one: %+v", f)
+	}
+	if f := dropped(v4(10, 0, 0, 6), 0x30003); !f.IsPolicyDenial() {
+		t.Errorf("w2's policy drop was not one: %+v", f)
+	}
+	// w2's number, reported by w1: on w1 that is some other cause.
+	if f := dropped(v4(10, 0, 0, 5), 0x30003); f.Verdict != "allowed" {
+		t.Errorf("another node's number was taken for a policy drop: %+v", f)
+	}
+	// A connection closing drops packets too. That is not a denial.
+	if f := dropped(v4(10, 0, 0, 5), 24); f.Verdict != "allowed" {
+		t.Errorf("an ordinary kernel drop was drawn as a denial: %+v", f)
+	}
+	// A node that has not said how it numbers its causes: nothing is assumed.
+	if f := dropped(v4(10, 0, 0, 9), 0x20003); f.Verdict != "allowed" {
+		t.Errorf("a drop was called a policy's with no numbering to go by: %+v", f)
+	}
+}
+
+// The handshake says who opened the connection, and later records of the
+// same connection, which carry no handshake, are read by it.
+func TestReplyIsToldFromTheHandshake(t *testing.T) {
+	tr := newFlowTranslator()
+	now := time.Now()
+	back := func(flags uint32) *pbflow.Record {
+		r := tcpRecord(flags)
+		r.Network.SrcAddr, r.Network.DstAddr = r.Network.DstAddr, r.Network.SrcAddr
+		r.Transport.SrcPort, r.Transport.DstPort = 80, 41000
+		return r
+	}
+	if f, _ := tr.translate(tcpRecord(tcpSYN), testIPs, testNodes, now); f.IsReply {
+		t.Error("the SYN was taken for a reply")
+	}
+	if f, _ := tr.translate(back(tcpSYNACK), testIPs, testNodes, now); !f.IsReply {
+		t.Error("the SYN-ACK was taken for a request")
+	}
+	if f, _ := tr.translate(tcpRecord(0x10), testIPs, testNodes, now); f.IsReply {
+		t.Error("a later packet from the opening end was taken for a reply")
+	}
+	if f, _ := tr.translate(back(0x10), testIPs, testNodes, now); !f.IsReply {
+		t.Error("a later packet from the answering end was taken for a request")
+	}
+
+	// A server on a high port, a client on a lower one: the handshake still wins.
+	tr = newFlowTranslator()
+	r := tcpRecord(tcpSYN)
+	r.Transport.SrcPort, r.Transport.DstPort = 30000, 50051
+	if f, _ := tr.translate(r, testIPs, testNodes, now); f.IsReply {
+		t.Error("a request to a high port was taken for a reply")
+	}
+}
+
+// With no handshake to go by, the end with the lower port is the server.
+func TestReplyWithoutAHandshakeGoesByThePort(t *testing.T) {
+	tr := newFlowTranslator()
+	r := tcpRecord(0)
+	r.Transport = &pbflow.Transport{SrcPort: 53, DstPort: 47000, Protocol: 17}
+	r.DnsId, r.DnsFlags, r.DnsName = 7, 0x8183, "nowhere.example."
+	f, ok := tr.translate(r, testIPs, testNodes, time.Now())
+	if !ok {
+		t.Fatal("the DNS answer was not translated")
+	}
+	if f.L7Type != "DNS" || f.DNSQuery != "nowhere.example" || f.DNSRcode != "NXDomain" {
+		t.Errorf("dns = %q %q %q", f.L7Type, f.DNSQuery, f.DNSRcode)
+	}
+	// What the agent learned of a lookup is on the answer, and the graph
+	// draws requests: the answer is told as the lookup, asker first.
+	if f.IsReply || f.SrcPod != "web" || f.DstPod != "client" || f.DstPort != 53 {
+		t.Errorf("the lookup was not told from the asker's side: %+v", f)
+	}
+
+	// The same without DNS in it stays a reply.
+	r = tcpRecord(0)
+	r.Transport = &pbflow.Transport{SrcPort: 53, DstPort: 47000, Protocol: 17}
+	if f, _ := tr.translate(r, testIPs, testNodes, time.Now()); !f.IsReply {
+		t.Errorf("an answer from the lower port was taken for a request: %+v", f)
+	}
+}
+
+// A Service address is neither end of a connection; the same connection is
+// reported again with the pod's.
+func TestServiceAddressRecordIsSkipped(t *testing.T) {
+	r := tcpRecord(tcpSYN)
+	r.Network.DstAddr = v4(10, 96, 0, 8)
+	if _, ok := newFlowTranslator().translate(r, testIPs, testNodes, time.Now()); ok {
+		t.Error("a record to a Service address became a flow")
+	}
+}
+
+func TestNonIPRecordIsSkipped(t *testing.T) {
+	r := tcpRecord(0)
+	r.Network = &pbflow.Network{}
+	if _, ok := newFlowTranslator().translate(r, testIPs, testNodes, time.Now()); ok {
+		t.Error("a record with no addresses became a flow")
+	}
+}
+
+// The collector accepts only the agents' certificate, and the agents get one
+// signed by the same authority as the collector's own.
+func TestFlowTLSGivesTheAgentsAMatchingCertificate(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset()
+	s := NewStore(emptyPolicyClient(), typed, nil, "")
+	ctx := context.Background()
+
+	cfg, err := s.flowServerTLS(ctx, "sentinel-system")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if cfg.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Error("the collector does not require a client certificate")
+	}
+	agent, err := typed.CoreV1().Secrets("sentinel-system").Get(ctx, FlowAgentTLSSecret, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the agents' secret was not written: %v", err)
+	}
+	if _, has := agent.Data["ca.key"]; has {
+		t.Error("the agents were handed the authority's key")
+	}
+	pair, err := tls.X509KeyPair(agent.Data["tls.crt"], agent.Data["tls.key"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	leaf, _ := x509.ParseCertificate(pair.Certificate[0])
+	if _, err := leaf.Verify(x509.VerifyOptions{Roots: cfg.ClientCAs, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth}}); err != nil {
+		t.Errorf("the collector would refuse the agents' certificate: %v", err)
+	}
+	// And the agents accept the collector, by the name they dial.
+	roots := x509.NewCertPool()
+	roots.AppendCertsFromPEM(agent.Data["ca.crt"])
+	server, _ := x509.ParseCertificate(cfg.Certificates[0].Certificate[0])
+	if _, err := server.Verify(x509.VerifyOptions{Roots: roots, DNSName: "sentinel-flows.sentinel-system.svc"}); err != nil {
+		t.Errorf("the agents would refuse the collector: %v", err)
+	}
+
+	// A restart keeps the authority: the agents' certificate is left alone.
+	before := agent.Data["tls.crt"]
+	if _, err := s.flowServerTLS(ctx, "sentinel-system"); err != nil {
+		t.Fatal(err)
+	}
+	agent, _ = typed.CoreV1().Secrets("sentinel-system").Get(ctx, FlowAgentTLSSecret, metav1.GetOptions{})
+	if string(agent.Data["tls.crt"]) != string(before) {
+		t.Error("the agents were given a new certificate although the authority had not changed")
+	}
+
+	// A secret left by another authority (a reinstalled Sentinel) is replaced.
+	agent.Data["ca.crt"] = []byte("someone else's")
+	_, _ = typed.CoreV1().Secrets("sentinel-system").Update(ctx, agent, metav1.UpdateOptions{})
+	if _, err := s.flowServerTLS(ctx, "sentinel-system"); err != nil {
+		t.Fatal(err)
+	}
+	agent, _ = typed.CoreV1().Secrets("sentinel-system").Get(ctx, FlowAgentTLSSecret, metav1.GetOptions{})
+	if string(agent.Data["ca.crt"]) == "someone else's" {
+		t.Error("the agents kept a certificate the collector does not accept")
+	}
+}
+
+// Routers and neighbours announcing themselves are not connections.
+func TestNetworkChatterIsSkipped(t *testing.T) {
+	v6 := func(s string) *pbflow.IP { return &pbflow.IP{IpFamily: &pbflow.IP_Ipv6{Ipv6: net.ParseIP(s)}} }
+	for name, addrs := range map[string][2]*pbflow.IP{
+		"neighbour discovery": {v6("fe80::858:aff:fe80:1c"), v6("ff02::2")},
+		"unspecified source":  {v6("::"), v6("ff02::1:ff82:198")},
+		"broadcast":           {v4(10, 1, 0, 7), v4(255, 255, 255, 255)},
+		"multicast":           {v4(10, 1, 0, 7), v4(224, 0, 0, 251)},
+	} {
+		r := tcpRecord(0)
+		r.Transport.Protocol = 17
+		r.Network.SrcAddr, r.Network.DstAddr = addrs[0], addrs[1]
+		if _, ok := newFlowTranslator().translate(r, testIPs, testNodes, time.Now()); ok {
+			t.Errorf("%s became a flow", name)
+		}
+	}
+	// The cloud metadata address is link-local too, and a pod reaching it matters.
+	r := tcpRecord(tcpSYN)
+	r.Network.DstAddr = v4(169, 254, 169, 254)
+	if _, ok := newFlowTranslator().translate(r, testIPs, testNodes, time.Now()); !ok {
+		t.Error("a connection to the metadata address was skipped")
+	}
+}
+
+// OVN-Kubernetes leaves node.Spec.PodCIDR empty and says the same in
+// annotations, with the node's own addresses on the pod network derived from
+// them.
+func TestOVNNodeAddresses(t *testing.T) {
+	m := NodeIPMap{IPToName: map[string]string{}}
+	ovnNodeAddresses(&m, "worker1", map[string]string{
+		"k8s.ovn.org/node-subnets": `{"default":["10.128.2.0/23"]}`,
+		"k8s.ovn.org/node-id":      "5",
+	})
+	if len(m.PodCIDRs) != 1 || m.PodCIDRs[0] != "10.128.2.0/23" {
+		t.Errorf("pod CIDRs = %v", m.PodCIDRs)
+	}
+	if m.IPToName["10.128.2.2"] != "worker1" {
+		t.Errorf("the address the kubelet probes from is not the node's: %v", m.IPToName)
+	}
+	if m.IPToName["100.64.0.5"] != "worker1" {
+		t.Errorf("the node's join address is not the node's: %v", m.IPToName)
+	}
+
+	// The form older releases wrote, and a node with no OVN annotations at all.
+	m = NodeIPMap{IPToName: map[string]string{}}
+	ovnNodeAddresses(&m, "n1", map[string]string{"k8s.ovn.org/node-subnets": `{"default":"10.244.1.0/24"}`})
+	if len(m.PodCIDRs) != 1 || m.IPToName["10.244.1.2"] != "n1" {
+		t.Errorf("single-subnet form: %+v", m)
+	}
+	m = NodeIPMap{IPToName: map[string]string{}}
+	ovnNodeAddresses(&m, "n2", map[string]string{"k8s.ovn.org/node-id": "5"})
+	if len(m.PodCIDRs) != 0 || len(m.IPToName) != 0 {
+		t.Errorf("a node that is not OVN's got addresses: %+v", m)
+	}
+}
+
+// A pod made a moment ago is not in the address map yet. An address inside a
+// pod network that nothing knows asks for the map to be read again, and not
+// again straight after.
+func TestUnknownPodAddressAsksForNamesOnce(t *testing.T) {
+	tr := newFlowTranslator()
+	nodes := NodeIPMap{IPToName: map[string]string{"10.1.0.2": "w1"}, PodCIDRs: []string{"10.1.0.0/16"}}
+	now := time.Now()
+	batch := func(src *pbflow.IP) *pbflow.Records {
+		r := tcpRecord(tcpSYN)
+		r.Network.SrcAddr = src
+		return &pbflow.Records{Entries: []*pbflow.Record{r}}
+	}
+	if tr.dueForNames(batch(v4(10, 1, 0, 7)), testIPs, nodes, now) {
+		t.Error("known pods asked for the map to be read again")
+	}
+	if tr.dueForNames(batch(v4(10, 1, 0, 2)), testIPs, nodes, now) {
+		t.Error("the node's own address asked for the map to be read again")
+	}
+	if tr.dueForNames(batch(v4(8, 8, 8, 8)), testIPs, nodes, now) {
+		t.Error("an address outside the pod networks asked for the map to be read again")
+	}
+	if !tr.dueForNames(batch(v4(10, 1, 9, 9)), testIPs, nodes, now) {
+		t.Fatal("an unknown pod address did not ask for the map to be read again")
+	}
+	if tr.dueForNames(batch(v4(10, 1, 9, 9)), testIPs, nodes, now.Add(time.Second)) {
+		t.Error("it asked again a second later")
+	}
+	if !tr.dueForNames(batch(v4(10, 1, 9, 9)), testIPs, nodes, now.Add(6*time.Second)) {
+		t.Error("it never asks again")
+	}
+}

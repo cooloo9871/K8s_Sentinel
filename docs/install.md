@@ -8,7 +8,7 @@ integration has [its own page](audit-webhook.md).
 
 - **Kubernetes 1.32+** and a configured `kubectl`. ValidatingAdmissionPolicy is GA from 1.30, and 1.32 is the floor this project is developed and tested against
 - **Cilium Tetragon** installed in the cluster (process, file and runtime security)
-- **Cilium CNI** with kube-proxy replacement and the Hubble agent (network policy management and Network Topology)
+- **Cilium CNI** with kube-proxy replacement and the Hubble agent (network policy management and Network Topology). Without Cilium, Sentinel brings flow agents of its own for the Network Topology: see [Clusters without Cilium](#clusters-without-cilium)
 
 Install Cilium with the settings this project relies on:
 
@@ -153,6 +153,12 @@ no kustomize. This does not install Trivy Operator; see the next section.
 kubectl apply -f deploy/sentinel.yaml
 ```
 
+On a cluster without Cilium, add the flow agents, which Options A and B apply for you:
+
+```bash
+kubectl apply -f deploy/flow-agent.yaml
+```
+
 ### Nodes on CRI-O
 
 Nothing extra to set up: install the same way, with Tetragon as the installers leave it.
@@ -187,11 +193,11 @@ Two things differ from other clusters, and both are taken care of:
 
 - **Pods in `sentinel-system` name their own user ID.** OpenShift gives each namespace a range of user IDs and refuses a pod that asks for one outside it. `deploy/sentinel.yaml` holds a RoleBinding, `sentinel-openshift-nonroot`, that gives the namespace's ServiceAccounts the `nonroot-v2` security context constraint: a pod may name its ID as long as it is not root, and gains nothing else. On a cluster that is not OpenShift the binding names a ClusterRole that does not exist and has no effect.
 
-What does not work on OpenShift yet, because it reads Cilium:
+**Quarantine** works without Cilium: it isolates the pod with an `AdminNetworkPolicy`, which OVN-Kubernetes serves. See [Quarantine](features.md#quarantine) for how it differs.
 
-- **Network Topology** and **network denial events** are empty: they come from Hubble.
-- **Quarantine** is refused: it isolates a pod with a Cilium policy.
-- The **Network Policy** page offers the Native kind only.
+**Network Topology** and **network denial events** come from the flow agents the installers add where there is no Cilium: see [Clusters without Cilium](#clusters-without-cilium). The flow agents run under the `privileged` security context constraint, granted to their ServiceAccount alone by a RoleBinding in `deploy/flow-agent.yaml`.
+
+What does not work on OpenShift, because it is Cilium's: the **Network Policy** page offers the Native kind only, and the topology has no HTTP detail.
 
 **Admission Events** need the API server's audit log sent to Sentinel, and [the page that says how](audit-webhook.md) does not cover OpenShift, where the API server's settings belong to the platform. Admission policies themselves are enforced.
 
@@ -200,6 +206,33 @@ To reach the UI from outside the cluster, the `sentinel` Service is a NodePort a
 ```bash
 oc -n sentinel-system create route edge sentinel --service=sentinel
 ```
+
+### Clusters without Cilium
+
+Sentinel reads network flows from Hubble where the cluster runs Cilium. Anywhere else the installers apply `deploy/flow-agent.yaml`, and a cluster with Cilium never gets it. Tested on OpenShift 4.22 with OVN-Kubernetes; other CNIs are not tested yet.
+
+What it adds, all in `sentinel-system`:
+
+- **A DaemonSet, `sentinel-flow-agent`**, one pod on every node with two containers:
+  - `agent` is the [NetObserv eBPF agent](https://github.com/netobserv/netobserv-ebpf-agent), the one underneath Red Hat's Network Observability Operator. It watches the node's packets and reports connections, DNS lookups and dropped packets. It observes and blocks nothing. It is privileged and on the host network, as every agent of this kind is.
+  - `drop-causes` is Sentinel's own image, unprivileged. The agent reports why a packet was dropped as a number, and each kernel numbers its causes as it was built: the same cause is one number on one node and another on the next, even between two patch releases of one kernel. This container reads the node's own numbering from `/sys/kernel/btf` and tells Sentinel, so that a connection a network policy dropped can be told from one that merely closed.
+- **A Service, `sentinel-flows`**, port 9443, where the agents send. Sentinel opens the port only when it finds the DaemonSet and no Cilium.
+- **Two Secrets**, made by Sentinel on first use. The port takes a caller only with a certificate signed by an authority Sentinel makes for itself: `sentinel-flow-tls` holds the authority and the port's certificate, and `sentinel-flow-agent-tls` holds the certificate the agents present, which is the one they mount. An agent on the host network cannot be singled out by a NetworkPolicy, so without this any pod in the cluster could send flows that never happened. The certificates last ten years and are not rotated. Delete both Secrets and restart Sentinel to have new ones made; the agents pick theirs up within five minutes.
+
+`sentinel-system` enforces the `privileged` Pod Security level, since the flow agents cannot run under a stricter one. Sentinel's own pod and Trivy Operator's still run as non-root with every capability dropped, by their own settings.
+
+What the Network Topology shows there, and what it does not:
+
+- **Connections, external destinations, and connections a network policy dropped**, in red with the policy named, and a Security Event for each. Only a drop the kernel reports as a policy's counts: on OVN-Kubernetes that is `OVS_DROP_EXPLICIT`. The packets a kernel drops for its own reasons are not drawn as denials.
+- **DNS lookups**, with the result code. The name asked for is reported for some lookups and not others, and on some kernels not at all (it was missing on RHEL CoreOS 9.4 and on Ubuntu 6.8).
+- **No HTTP detail.** Cilium sees requests because traffic passes its proxy. Nothing does here.
+- **Which side dropped a connection is not known.** The policies of the destination's ingress and of the source's egress are both named.
+- **Nothing for about 20 seconds after Sentinel starts.** Until every node has said how it numbers its drop causes, a dropped connection would look like an allowed one, so no flows are taken.
+- On OVN-Kubernetes, a node's own addresses on the pod network are named after the node. One of them comes from OVN's join network, 100.64.0.0/16 unless the cluster changed it; where it was changed, those addresses appear as plain external addresses.
+
+A cluster that already runs the Network Observability Operator has its own copy of the same agent. The two together were not tested.
+
+Upgrading a cluster without Cilium from a version before this one: apply `deploy/sentinel.yaml`, then `deploy/flow-agent.yaml`.
 
 ## Offline install
 
@@ -266,7 +299,7 @@ helm install trivy-operator aqua/trivy-operator \
 `deploy/trivy-operator-values.yaml` does four things:
 
 - **Turns off every scanner except the vulnerability scanner.** Sentinel reads `VulnerabilityReport` and nothing else, so configuration audit, RBAC and infrastructure assessment, compliance, exposed-secret scanning and SBOM generation would only add load. The infrastructure assessment also starts a `node-collector` pod with host access on every node
-- **Fits the pods to the namespace.** `sentinel-system` enforces the restricted Pod Security level, so the operator and its scan pods run as a non-root user with the default seccomp profile
+- **Keeps the pods unprivileged.** The operator and its scan pods run as a non-root user with the default seccomp profile, which is the restricted Pod Security level, although the namespace no longer enforces it (the [flow agents](#clusters-without-cilium) share it)
 - **Runs one Trivy server for all scans.** A `trivy-server` pod holds the vulnerability database and the scan cache, and the scan pods are its clients. Left to the chart's default, every scan pod downloads the database for itself, and the containers of one scan pod compete for a single cache lock: the ones that lose fail with `cache may be in use by another process`, and a workload with several images stays partly scanned or not scanned. The server keeps its database in an `emptyDir`, so it needs no StorageClass and downloads the database again after a restart
 - **Gives a scan 15 minutes instead of 5.** Pulling a large image over a slow link can take longer than the chart's default, and a scan that runs out of time is removed without an error in the operator's log: the workload just stays not scanned
 
@@ -361,7 +394,7 @@ bash deploy/uninstall.sh --dry-run   # shows what would be removed
 bash deploy/uninstall.sh             # asks, then removes
 ```
 
-It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left in `kube-system`. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way.
+It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left in `kube-system`. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way.
 
 | Option | Effect |
 |---|---|
@@ -428,6 +461,7 @@ volumes:
 | `CILIUM_NAMESPACE` | `kube-system` | Namespace where Cilium is installed |
 | `TETRAGON_GRPC_PORT` | `54321` | Port of the Tetragon agent's gRPC server |
 | `HUBBLE_RELAY_ADDRESS` | `hubble-relay.<ns>.svc:80` | Hubble Relay endpoint; the default resolves the namespace Cilium was found in |
+| `FLOW_COLLECTOR_ADDR` | `:9443` | Where Sentinel listens for the flow agents on a cluster without Cilium. The `sentinel-flows` Service and the agents' `TARGET_PORT` must agree with it |
 | `HUBBLE_RELAY_TLS` / `TETRAGON_GRPC_TLS` | *(unset)* | Set to `true` when the endpoint serves TLS; `*_CA` names a CA file when the certificate is not signed by a system root, and `*_SERVER_NAME` names the identity to verify against (required for the Tetragon agents, which are dialed by pod IP) |
 | `AUDIT_WEBHOOK_TOKEN` | *(unset)* | Token the [audit webhook](audit-webhook.md) requires when set, carried at the end of the webhook URL; unset leaves the endpoint open |
 | `JWT_SECRET` | *(unset)* | Session-token signing key, at least 32 characters. Inject it from a Kubernetes Secret and sessions survive Pod restarts without a PersistentVolume; unset, the key lives in `DATA_DIR/.jwt-secret` and on an `emptyDir` regenerates on every restart, logging everyone out |
@@ -480,6 +514,9 @@ quarantine label; everything else is read-only.
 | `apps` | `replicasets`, `deployments`, `daemonsets`, `statefulsets` | get, list |
 | `aquasecurity.github.io` | `vulnerabilityreports` | get, list |
 | `batch` | `jobs` | get, list |
+| `policy.networking.k8s.io` | `adminnetworkpolicies` | get, create |
+
+On a cluster without Cilium, `deploy/flow-agent.yaml` adds a Role in `sentinel-system` for the two Secrets that hold the flow agents' certificates: `get` on both, `update` on the agents', and `create`. These are the only Secrets Sentinel can read.
 
 ### Exec in the Tetragon namespace
 

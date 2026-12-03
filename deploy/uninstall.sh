@@ -103,18 +103,19 @@ fi
 # ── Quarantine ────────────────────────────────────────────────────────────────
 # The quarantine policy cuts labelled pods off the network. Left behind with no
 # Sentinel to release them, it would isolate those pods for good.
-if served ciliumclusterwidenetworkpolicies; then
-  echo "[quarantine] removing the quarantine policy and its pod labels"
-  del ciliumclusterwidenetworkpolicy sentinel-quarantine
-  if ! $DRY_RUN; then
-    kubectl get pods -A -l sentinel.io/quarantine -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null \
-      | while read -r ns pod; do
-          if [ -n "$pod" ]; then
-            kubectl label pod -n "$ns" "$pod" sentinel.io/quarantine- >/dev/null
-            kubectl annotate pod -n "$ns" "$pod" sentinel.io/quarantined-by- sentinel.io/quarantined-at- >/dev/null
-          fi
-        done || true
-  fi
+echo "[quarantine] removing the quarantine policy and its pod labels"
+# Whichever kind this cluster has: Cilium's, or AdminNetworkPolicy without it.
+for kind in ciliumclusterwidenetworkpolicies adminnetworkpolicies; do
+  if served "$kind"; then del "$kind" sentinel-quarantine; fi
+done
+if ! $DRY_RUN; then
+  kubectl get pods -A -l sentinel.io/quarantine -o jsonpath='{range .items[*]}{.metadata.namespace}{" "}{.metadata.name}{"\n"}{end}' 2>/dev/null \
+    | while read -r ns pod; do
+        if [ -n "$pod" ]; then
+          kubectl label pod -n "$ns" "$pod" sentinel.io/quarantine- >/dev/null
+          kubectl annotate pod -n "$ns" "$pod" sentinel.io/quarantined-by- sentinel.io/quarantined-at- >/dev/null
+        fi
+      done || true
 fi
 
 # ── Policies made in Sentinel (--purge) ───────────────────────────────────────

@@ -532,20 +532,16 @@ func (s *Store) SynthesizePolicyDenyEvent(ctx context.Context, f CiliumFlow) (Te
 	// a policy that does not exist.
 	policyName := f.PolicyName
 	if policyName == "" {
-		// Attribution looks at the pod the policy governs, which for an ingress
-		// denial is the destination — not necessarily the subject above.
-		ownerNs, ownerPod := f.SrcNs, f.SrcPod
-		if f.Direction == "ingress" {
-			ownerNs, ownerPod = f.DstNs, f.DstPod
-		}
-		policyName = s.AttributePolicyDenial(ctx, ownerNs, ownerPod, f.Direction)
+		policyName = s.AttributeFlowDenial(ctx, f.SrcNs, f.SrcPod, f.DstNs, f.DstPod, f.Direction)
 	}
 	if policyName == "" {
 		return TetragonEvent{}, false
 	}
 
 	function := "cilium-policy-deny"
-	if f.Direction != "" {
+	if s.FlowSource() == "agent" {
+		function = "network-policy-deny"
+	} else if f.Direction != "" {
 		function = "cilium-" + f.Direction + "-deny"
 	}
 
@@ -574,9 +570,13 @@ func (s *Store) SynthesizePolicyDenyEvent(ctx context.Context, f CiliumFlow) (Te
 		}
 	}
 
+	source := "cilium"
+	if s.FlowSource() == "agent" {
+		source = "flow-agent"
+	}
 	return TetragonEvent{
 		Type:       "policy-deny",
-		Source:     "cilium",
+		Source:     source,
 		Time:       f.Time,
 		NodeName:   f.NodeName,
 		Namespace:  ns,

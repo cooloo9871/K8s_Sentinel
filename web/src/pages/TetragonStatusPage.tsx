@@ -256,11 +256,11 @@ export function TetragonStatusPage() {
           per-node Tetragon agents rather than wedged between them. */}
       {!loading && (
         <>
-          <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">Hubble</h5>
+          <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">{hubble?.name === 'agent' ? 'Flow Agents' : 'Hubble'}</h5>
           <Card className={hb.down ? 'border-destructive/40 bg-destructive/5' : ''}>
             <CardHeader className="border-b pb-3">
               <div className="flex items-center justify-between">
-                <CardTitle className="text-sm font-semibold">Hubble Relay</CardTitle>
+                <CardTitle className="text-sm font-semibold">{hubble?.name === 'agent' ? 'Flow Collector' : 'Hubble Relay'}</CardTitle>
                 {hb.down ? (
                   <Badge variant="destructive" className="font-medium">Stream Down</Badge>
                 ) : hb.muted ? (

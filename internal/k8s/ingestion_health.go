@@ -21,6 +21,9 @@ type IngestionHealth struct {
 	mu       sync.Mutex
 	tetragon map[string]*sourceHealth
 	hubble   *sourceHealth
+	// What the flow entry is called: "hubble", or "agent" where the flows
+	// come from Sentinel's flow agents instead.
+	flowName string
 	now      func() time.Time
 }
 
@@ -51,6 +54,7 @@ func NewIngestionHealth() *IngestionHealth {
 	return &IngestionHealth{
 		tetragon: make(map[string]*sourceHealth),
 		hubble:   &sourceHealth{},
+		flowName: "hubble",
 		now:      time.Now,
 	}
 }
@@ -118,6 +122,16 @@ func (h *IngestionHealth) MarkTetragonEvent(node string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	markEvent(h.tetragonSource(node), h.now())
+}
+
+// SetFlowSource names the flow entry after the source in use.
+func (h *IngestionHealth) SetFlowSource(name string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	h.flowName = name
+	h.mu.Unlock()
 }
 
 func (h *IngestionHealth) MarkHubbleConnected() {
@@ -198,7 +212,7 @@ func (h *IngestionHealth) Snapshot() []SourceStatus {
 	for _, node := range nodes {
 		out = append(out, h.tetragon[node].snapshot("tetragon", node))
 	}
-	out = append(out, h.hubble.snapshot("hubble", "hubble"))
+	out = append(out, h.hubble.snapshot("hubble", h.flowName))
 	return out
 }
 

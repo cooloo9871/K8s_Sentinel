@@ -30,6 +30,13 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
+	// The same image runs beside each flow agent, where all it does is tell
+	// Sentinel how that node's kernel numbers its drop causes.
+	if len(os.Args) > 1 && os.Args[1] == "report-drop-causes" {
+		reportDropCauses(ctx)
+		return
+	}
+
 	dynClient, typedClient, restCfg, err := k8sclient.NewClients()
 	if err != nil {
 		log.Fatalf("k8s clients: %v", err)
@@ -239,12 +246,7 @@ func envOr(name, fallback string) string {
 
 // ownNamespace is the namespace Sentinel runs in, which is where it starts its
 // scan Jobs: the one place its Role lets it.
-func ownNamespace() string {
-	if b, err := os.ReadFile("/var/run/secrets/kubernetes.io/serviceaccount/namespace"); err == nil && len(b) > 0 {
-		return strings.TrimSpace(string(b))
-	}
-	return envOr("POD_NAMESPACE", "sentinel-system")
-}
+func ownNamespace() string { return k8sclient.OwnNamespace() }
 
 // spaHandler serves the built UI, compressed. The build puts a hash of the
 // content in the name of everything under /assets, so such a file never

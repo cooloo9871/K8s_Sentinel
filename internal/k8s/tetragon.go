@@ -49,7 +49,7 @@ type TetragonEvent struct {
 	// in how the trigger point is named, and Function carries that name in one
 	// string whichever kind it is.
 	Type       string  `json:"type"`
-	Source     string  `json:"source"` // "" (Tetragon) | "cilium"
+	Source     string  `json:"source"` // "" (Tetragon) | "cilium" | "flow-agent"
 	Time       string  `json:"time"`
 	NodeName   string  `json:"nodeName"`
 	Namespace  string  `json:"namespace"`

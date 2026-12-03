@@ -8,6 +8,10 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 )
 
@@ -18,8 +22,19 @@ func suspectPod() *corev1.Pod {
 	}
 }
 
+// serving makes the fake cluster answer discovery for these resources.
+func serving(typed *k8sfake.Clientset, gvrs ...schema.GroupVersionResource) {
+	for _, gvr := range gvrs {
+		typed.Resources = append(typed.Resources, &metav1.APIResourceList{
+			GroupVersion: gvr.GroupVersion().String(),
+			APIResources: []metav1.APIResource{{Name: gvr.Resource}},
+		})
+	}
+}
+
 func quarantineStore(objs ...*corev1.Pod) *Store {
 	typed := k8sfake.NewSimpleClientset()
+	serving(typed, ccnpGVR)
 	for _, p := range objs {
 		_, _ = typed.CoreV1().Pods(p.Namespace).Create(context.Background(), p, metav1.CreateOptions{})
 	}
@@ -207,5 +222,56 @@ func TestQuarantiningAGonePodSaysWhy(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no longer exists") {
 		t.Errorf("error = %q, want it to say the pod is gone", err)
+	}
+}
+
+// Without Cilium the same label is selected by an AdminNetworkPolicy, which
+// can deny where a NetworkPolicy can only allow.
+func TestQuarantineWithoutCiliumUsesAdminNetworkPolicy(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset(suspectPod())
+	serving(typed, anpGVR)
+	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		anpGVR: "AdminNetworkPolicyList",
+	})
+	s := NewStore(dyn, typed, nil, "")
+
+	if err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
+		t.Fatalf("Quarantine: %v", err)
+	}
+	got, err := dyn.Resource(anpGVR).Get(context.Background(), quarantinePolicyName, metav1.GetOptions{})
+	if err != nil {
+		t.Fatalf("the standing policy was not created: %v", err)
+	}
+	sel, _, _ := unstructured.NestedStringMap(got.Object, "spec", "subject", "pods", "podSelector", "matchLabels")
+	if sel[QuarantineLabel] != "true" {
+		t.Errorf("the policy selects %v, not the quarantine label", sel)
+	}
+	for _, dir := range []string{"ingress", "egress"} {
+		rules, _, _ := unstructured.NestedSlice(got.Object, "spec", dir)
+		if len(rules) != 1 || rules[0].(map[string]any)["action"] != "Deny" {
+			t.Errorf("%s = %v, want one Deny rule", dir, rules)
+		}
+	}
+	// Only pods are denied in: a node is not one, so the kubelet's probes pass.
+	from, _, _ := unstructured.NestedSlice(got.Object, "spec", "ingress")
+	peer := from[0].(map[string]any)["from"].([]any)[0].(map[string]any)
+	if _, ok := peer["namespaces"]; !ok || len(peer) != 1 {
+		t.Errorf("ingress peer = %v, want pods of every namespace and nothing else", peer)
+	}
+}
+
+// With neither kind to write, labelling the pod would report success and
+// contain nothing.
+func TestQuarantineRefusedWhereNothingCanIsolate(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset(suspectPod())
+	s := NewStore(emptyPolicyClient(), typed, nil, "")
+
+	err := s.Quarantine(context.Background(), "demo", "compromised", "andy")
+	if err == nil || !strings.Contains(err.Error(), "AdminNetworkPolicy") {
+		t.Fatalf("err = %v, want a refusal naming what is missing", err)
+	}
+	p, _ := typed.CoreV1().Pods("demo").Get(context.Background(), "compromised", metav1.GetOptions{})
+	if _, ok := p.Labels[QuarantineLabel]; ok {
+		t.Error("the pod was labelled although nothing selects the label")
 	}
 }

@@ -263,6 +263,39 @@ func (p policySelector) matches(podNs string, podLabels map[string]string) bool 
 	return true
 }
 
+// AttributeFlowDenial names the policies behind a denied connection.
+//
+// Hubble says which side dropped it, and the policies of that side's pod are
+// the answer. A flow from the flow agents does not say: the kernel reports
+// that a rule dropped the packet, not whose. Then both ends are asked, the
+// destination's ingress policies and the source's egress policies, and
+// whichever govern are named. A quarantined pod at either end is answered
+// first, since its policy is not among the ones users write.
+func (s *Store) AttributeFlowDenial(ctx context.Context, srcNs, srcPod, dstNs, dstPod, direction string) string {
+	switch direction {
+	case "ingress":
+		return s.AttributePolicyDenial(ctx, dstNs, dstPod, direction)
+	case "egress":
+		return s.AttributePolicyDenial(ctx, srcNs, srcPod, direction)
+	}
+	if s.FlowSource() != "agent" {
+		return s.AttributePolicyDenial(ctx, srcNs, srcPod, direction)
+	}
+	if s.IsQuarantined(ctx, dstNs, dstPod) || s.IsQuarantined(ctx, srcNs, srcPod) {
+		return QuarantinePolicyName
+	}
+	var names []string
+	for _, n := range []string{
+		s.AttributePolicyDenial(ctx, dstNs, dstPod, "ingress"),
+		s.AttributePolicyDenial(ctx, srcNs, srcPod, "egress"),
+	} {
+		if n != "" {
+			names = append(names, n)
+		}
+	}
+	return strings.Join(names, ", ")
+}
+
 // attributePolicyDenial names the policies that govern the denied pod in the
 // denied direction. Returns an empty string when none match, so the caller can
 // skip the event rather than report a policy that does not exist.

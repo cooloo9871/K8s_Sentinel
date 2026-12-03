@@ -15,11 +15,15 @@ kind: Namespace
 metadata:
   name: sentinel-system
   labels:
-    pod-security.kubernetes.io/enforce: restricted
+    # Privileged, because the flow agents (deploy/flow-agent.yaml) live here
+    # and have to be: they read every packet on the node. Sentinel's own pod
+    # still runs restricted by its own securityContext; the namespace no
+    # longer insists on it.
+    pod-security.kubernetes.io/enforce: privileged
     pod-security.kubernetes.io/enforce-version: latest
-    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/audit: privileged
     pod-security.kubernetes.io/audit-version: latest
-    pod-security.kubernetes.io/warn: restricted
+    pod-security.kubernetes.io/warn: privileged
     pod-security.kubernetes.io/warn-version: latest
 ---
 apiVersion: v1
@@ -139,6 +143,10 @@ rules:
   - apiGroups: ["networking.k8s.io"]
     resources: ["networkpolicies"]
     verbs: ["get", "list", "watch", "create", "update", "patch", "delete"]
+  # Quarantine on a cluster without Cilium: one standing policy, made once.
+  - apiGroups: ["policy.networking.k8s.io"]
+    resources: ["adminnetworkpolicies"]
+    verbs: ["get", "create"]
   - apiGroups: [""]
     resources: ["namespaces"]
     verbs: ["get", "list"]

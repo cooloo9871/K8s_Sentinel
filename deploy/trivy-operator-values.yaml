@@ -9,8 +9,7 @@
 operator:
   # Sentinel reads VulnerabilityReport and nothing else, so the other scanners
   # would only add load and reports nobody looks at. The infra assessment also
-  # runs a node-collector pod with host access on every node, which the
-  # restricted Pod Security level of sentinel-system does not admit.
+  # runs a node-collector pod with host access on every node.
   configAuditScannerEnabled: false
   rbacAssessmentScannerEnabled: false
   infraAssessmentScannerEnabled: false
@@ -54,7 +53,8 @@ trivy:
         drop:
           - ALL
 
-# sentinel-system enforces the restricted Pod Security level. The chart's
+# The pods are kept to the restricted Pod Security level, though the namespace
+# no longer enforces it (the flow agents share it). The chart's
 # defaults already drop capabilities and forbid privilege escalation; these add
 # the rest, for the operator and for the scan pods it starts.
 podSecurityContext:
