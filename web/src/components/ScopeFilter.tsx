@@ -1,6 +1,8 @@
+import { useState } from 'react'
 import { IconChevronDown } from '@tabler/icons-react'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
+import { Input } from '@/components/ui/input'
 import { Popover, PopoverContent, PopoverTrigger } from '@/components/ui/popover'
 import { useAuth } from '../layout/AuthContext'
 
@@ -37,6 +39,12 @@ function summarise(selected: string[]): string {
   return `${selected.length} selected`
 }
 
+/** The entries whose name holds what was typed, wherever in the name it is. */
+export function searchEntries<T extends { label: string }>(entries: T[], search: string): T[] {
+  const q = search.trim().toLowerCase()
+  return q ? entries.filter(e => e.label.toLowerCase().includes(q)) : entries
+}
+
 export function ScopeFilter({
   value, onChange, namespaces, includeCluster = true, className,
 }: {
@@ -52,24 +60,42 @@ export function ScopeFilter({
   const toggle = (key: string) =>
     onChange(value.includes(key) ? value.filter(v => v !== key) : [...value, key])
 
-  const entries = [
+  // A cluster can hold a hundred namespaces that start alike, so the list is
+  // searched rather than scrolled.
+  const [search, setSearch] = useState('')
+  const all = [
     ...(includeCluster && !limited ? [{ key: SCOPE_CLUSTER, label: 'Cluster-wide' }] : []),
     ...namespaces.map(ns => ({ key: ns, label: ns })),
   ]
+  const entries = searchEntries(all, search)
 
   return (
-    <Popover>
+    <Popover onOpenChange={open => { if (!open) setSearch('') }}>
       <PopoverTrigger asChild>
         <Button
           variant="outline"
           size="sm"
           className={className ?? 'h-8 w-52 justify-between text-sm font-normal'}
         >
-          <span className="truncate">{summarise(value)}</span>
+          <span className="truncate" title={summarise(value)}>{summarise(value)}</span>
           <IconChevronDown size={14} className="shrink-0 opacity-50" />
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-56 p-0">
+      {/* As wide as the longest name, which is shown whole: two namespaces that
+          differ only at the end are otherwise the same row twice. */}
+      <PopoverContent className="w-auto min-w-56 max-w-[min(36rem,calc(100vw-2rem))] p-0">
+        {all.length > 0 && (
+          <div className="border-b p-1">
+            <Input
+              autoFocus
+              aria-label="Search namespaces"
+              placeholder="Search"
+              value={search}
+              onChange={e => setSearch(e.target.value)}
+              className="h-7 text-sm"
+            />
+          </div>
+        )}
         <div className="max-h-72 overflow-y-auto p-1">
           {entries.length === 0 ? (
             <p className="px-2 py-3 text-center text-xs text-muted-foreground">
@@ -83,9 +109,9 @@ export function ScopeFilter({
               <Checkbox
                 checked={value.includes(e.key)}
                 onCheckedChange={() => toggle(e.key)}
-                className="size-3.5"
+                className="size-3.5 shrink-0"
               />
-              <span className="truncate">{e.label}</span>
+              <span className="break-all">{e.label}</span>
             </label>
           ))}
         </div>

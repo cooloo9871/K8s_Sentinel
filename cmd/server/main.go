@@ -68,6 +68,8 @@ func main() {
 	store.StartTetragonBroadcast(ctx)
 	// Cilium/Hubble flow broadcast — no-op if Cilium CNI is not detected.
 	store.StartCiliumBroadcast(ctx)
+	// Who opens connections from the host network, for naming those flows.
+	store.StartHostConnectionTracking(ctx)
 
 	users := auth.NewUserStore(data("users.json"))
 	secret, err := auth.LoadOrCreateSecret(data(".jwt-secret"))

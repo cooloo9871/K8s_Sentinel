@@ -62,6 +62,7 @@ type Store struct {
 	Templates  *TemplateStore
 	containers *containerResolver
 	lineage    *containerLineage
+	hostConns  *hostConns
 
 	policyLoads policyLoads
 
@@ -147,6 +148,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		Templates:    NewTemplateStore(templatesFile),
 		containers:   newContainerResolver(),
 		lineage:      newContainerLineage(),
+		hostConns:    newHostConns(),
 		tetragonSubs: make(map[chan TetragonEvent]struct{}),
 		ciliumSubs:   make(map[chan CiliumFlow]struct{}),
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
@@ -492,6 +494,7 @@ func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 				}
 			}()
 			for f := range flows {
+				s.nameHostSource(ctx, &f)
 				s.updateCiliumTopo(f)
 				// Only broadcast flows that pass the topology filter so SSE
 				// subscribers don't receive TRACED/TRANSLATED noise.
@@ -560,6 +563,11 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 		return nil, fmt.Errorf("list TracingPolicy: %w", err)
 	}
 	for _, item := range clusterList.Items {
+		// Sentinel's own, for telling the pods on the host network apart. It
+		// is not a rule anyone wrote, and is kept as it is.
+		if item.GetName() == hostConnPolicyName {
+			continue
+		}
 		r, err := toRecord(item, "cluster")
 		if err != nil {
 			return nil, err
@@ -777,6 +785,59 @@ type NodeIPMap struct {
 	// the node is truthful: the traffic did arrive through it.
 	IPToName map[string]string
 	PodCIDRs []string // all pod CIDRs across all nodes
+	// The pods on the host network, by the node and port each says it listens
+	// on. Such a pod has the node's address and no other, so the port is the
+	// one thing that tells its traffic from the node's own.
+	hostListeners map[string]IPInfo
+	// Every running pod on the host network, "namespace/name" to its node's
+	// address. They are in no map of pod addresses, having none of their own.
+	HostPods map[string]string
+}
+
+func hostListenerKey(node, protocol, port string) string {
+	return node + "/" + protocol + "/" + port
+}
+
+// HostListener is the pod on the host network that an address and port lead
+// to: the one pod on that node that declares the port. Where no pod declares
+// it, or more than one does, there is no saying, and the traffic stays the
+// node's.
+func (m NodeIPMap) HostListener(ip, protocol, port string) (IPInfo, bool) {
+	node, ok := m.IPToName[ip]
+	if !ok {
+		return IPInfo{}, false
+	}
+	info, ok := m.hostListeners[hostListenerKey(node, protocol, port)]
+	return info, ok
+}
+
+// hostListeners reads the ports the pods on the host network declare.
+func hostListeners(pods []corev1.Pod) map[string]IPInfo {
+	out := map[string]IPInfo{}
+	shared := map[string]bool{}
+	for _, p := range pods {
+		if !p.Spec.HostNetwork || p.Spec.NodeName == "" || p.Status.Phase != corev1.PodRunning {
+			continue
+		}
+		for _, c := range p.Spec.Containers {
+			for _, port := range c.Ports {
+				protocol := string(port.Protocol)
+				if protocol == "" {
+					protocol = "TCP"
+				}
+				key := hostListenerKey(p.Spec.NodeName, protocol, strconv.Itoa(int(port.ContainerPort)))
+				if prev, taken := out[key]; taken && (prev.Name != p.Name || prev.Namespace != p.Namespace) {
+					shared[key] = true
+					continue
+				}
+				out[key] = IPInfo{IP: p.Status.HostIP, Name: p.Name, Namespace: p.Namespace, Kind: "pod"}
+			}
+		}
+	}
+	for key := range shared {
+		delete(out, key)
+	}
+	return out
 }
 
 // CachedNodeIPMap returns the node address map, refreshed at most every 30
@@ -828,6 +889,15 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 			}
 			result.PodCIDRs = append(result.PodCIDRs, node.Spec.PodCIDRs...)
 			ovnNodeAddresses(&result, node.Name, node.Annotations)
+		}
+	}
+	if pods, err := s.typed.CoreV1().Pods("").List(ctx, fromCache); err == nil {
+		result.hostListeners = hostListeners(pods.Items)
+		result.HostPods = map[string]string{}
+		for _, p := range pods.Items {
+			if p.Spec.HostNetwork && p.Status.Phase == corev1.PodRunning {
+				result.HostPods[p.Namespace+"/"+p.Name] = p.Status.HostIP
+			}
 		}
 	}
 
@@ -1277,6 +1347,12 @@ func (s *Store) ListServicePodNames(ctx context.Context) (map[string][]string, e
 		}
 	}
 	return result, nil
+}
+
+// SeedHostListenersForTest sets the pods on the host network. Test-only, for
+// the packages that build on the map and cannot fill it themselves.
+func (m *NodeIPMap) SeedHostListenersForTest(pods []corev1.Pod) {
+	m.hostListeners = hostListeners(pods)
 }
 
 // SeedCiliumTopoForTest replaces the topology buffer. Test-only: the buffer is

@@ -356,6 +356,36 @@ node connection that can be neither explained nor hidden (fixed in v0.21.3).
 **Deliberately not hidden**: `kubectl port-forward` also arrives from the node, but
 that is a person reaching into a pod — a security console should show it.
 
+### 4.55 Pods on the host network
+
+A pod on the host network has its node's address and no other, so the address in a
+flow says "the node" for the kubelet, for every such pod, and for a shell on the
+node alike. Two things tell them apart.
+
+**By the port, for what arrives.** `NodeIPMap` carries the ports that running
+hostNetwork pods declare, by node. `buildCiliumTopology` gives a flow whose
+destination is a node address to the one pod on that node that declares the port
+(`HostListener`). No pod or more than one, and it stays the node's. This is decided
+after the node-to-node check, so the nodes' own traffic with each other stays off
+the graph.
+
+**By the process, for what is sent.** The source port is the kernel's choice and
+says nothing. Tetragon sees the process: Sentinel keeps a cluster-wide
+`TracingPolicy`, `sentinel-host-connections` (`host_conns.go`), on `tcp_connect`,
+limited in the kernel to the host network namespace and to processes of pods. The
+pod selector is one every pod matches; having a selector at all is what leaves out
+the node's own processes. Its events never reach the event bus: `streamFromPod`
+hands them to a table keyed by node and source port, and `nameHostSource` gives
+each flow leaving a node address the pod that dialled its destination. A connection
+dialled to a Service arrives at a pod behind it, and is the pod's only where the
+flow's destination is one of that Service's pods; the port alone would hand the pod
+whatever the node itself sent from that port next. An entry is forgotten five
+minutes after the last flow that matched it.
+
+The table is in memory. After a restart, a connection that is still open is the
+node's until it is opened again. On Hubble a flow can arrive before the event that
+names it, and is then the node's as well.
+
 ### 4.6 What cannot be told apart
 
 When the probe port and the service port are the same (say the app and the probe both

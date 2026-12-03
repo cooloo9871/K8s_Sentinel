@@ -7,6 +7,9 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -331,5 +334,73 @@ func TestPodsWithCriticalVulnerabilitiesAreMarked(t *testing.T) {
 	}
 	if got["demo/client"] != 0 {
 		t.Errorf("client criticalVulns = %d, want 0", got["demo/client"])
+	}
+}
+
+// An ingress router on the host network: what arrives at its node on a port
+// it declares is drawn to the router, and nothing else about the node changes.
+func TestTrafficToAHostNetworkPodsPortIsDrawnToThePod(t *testing.T) {
+	now := time.Now()
+	nodes := k8s.NodeIPMap{IPToName: map[string]string{"10.0.0.5": "worker1", "10.0.0.6": "worker2"}}
+	nodes.SeedHostListenersForTest([]corev1.Pod{{
+		ObjectMeta: metav1.ObjectMeta{Namespace: "ingress", Name: "router"},
+		Spec: corev1.PodSpec{HostNetwork: true, NodeName: "worker1", Containers: []corev1.Container{{
+			Ports: []corev1.ContainerPort{{ContainerPort: 443}},
+		}}},
+		Status: corev1.PodStatus{Phase: corev1.PodRunning, HostIP: "10.0.0.5"},
+	}})
+	store := k8s.NewStore(nil, nil, nil, "")
+	store.SeedCiliumTopoForTest([]k8s.CiliumTopoEntry{
+		{Key: "in", SrcIP: "203.0.113.9", DstIP: "10.0.0.5", Port: "443", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+		{Key: "ssh", SrcIP: "203.0.113.9", DstIP: "10.0.0.5", Port: "22", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+		{Key: "pod", SrcNs: "shop", SrcPod: "web", DstIP: "10.0.0.5", Port: "443", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+		// Between nodes: theirs, whichever pod it was for.
+		{Key: "nodes", SrcIP: "10.0.0.6", DstIP: "10.0.0.5", Port: "443", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+	})
+	resp := buildCiliumTopology(context.Background(), store, nil, nodes, nil, nil, false)
+
+	if findEdge(resp, "ext:203.0.113.9", "ingress/router") == nil {
+		t.Error("traffic from outside to the router's port is not drawn to the router")
+	}
+	if findEdge(resp, "shop/web", "ingress/router") == nil {
+		t.Error("a pod's traffic to the router's port is not drawn to the router")
+	}
+	if findEdge(resp, "ext:203.0.113.9", "node:10.0.0.5") == nil {
+		t.Error("a port no pod declares is no longer drawn to the node")
+	}
+	if len(resp.Edges) != 3 {
+		t.Errorf("got %d edges, want 3: traffic between nodes stays off the graph", len(resp.Edges))
+	}
+	for _, n := range resp.Nodes {
+		if n.ID == "ingress/router" && (n.Kind != "pod" || n.Namespace != "ingress" || n.IP != "10.0.0.5") {
+			t.Errorf("router node = %+v", n)
+		}
+	}
+}
+
+// A flow named for a pod on the host network is kept: such a pod is in no map
+// of pod addresses, and was taken for one that had been deleted.
+func TestAHostNetworkPodAsTheSourceIsNotPrunedAsGone(t *testing.T) {
+	now := time.Now()
+	nodes := k8s.NodeIPMap{HostPods: map[string]string{"ingress/router": "10.0.0.5"}}
+	ips := map[string]k8s.IPInfo{"10.128.0.7": {IP: "10.128.0.7", Name: "web", Namespace: "shop", Kind: "pod"}}
+	store := k8s.NewStore(nil, nil, nil, "")
+	store.SeedCiliumTopoForTest([]k8s.CiliumTopoEntry{
+		{Key: "out", SrcNs: "ingress", SrcPod: "router", SrcIP: "10.128.2.2", DstNs: "shop", DstPod: "web",
+			Port: "8080", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+		{Key: "gone", SrcNs: "ingress", SrcPod: "old-router", SrcIP: "10.128.2.2", DstNs: "shop", DstPod: "web",
+			Port: "8080", Protocol: "TCP", Verdict: "allowed", Count: 1, LastSeen: now},
+	})
+	resp := buildCiliumTopology(context.Background(), store, ips, nodes, nil, nil, false)
+	if findEdge(resp, "ingress/router", "shop/web") == nil {
+		t.Error("the router's connection to the pod is not drawn")
+	}
+	if len(resp.Edges) != 1 {
+		t.Errorf("got %d edges, want 1: a pod that no longer exists is still pruned", len(resp.Edges))
+	}
+	for _, n := range resp.Nodes {
+		if n.ID == "ingress/router" && n.IP != "10.0.0.5" {
+			t.Errorf("router IP = %q, want its node's", n.IP)
+		}
 	}
 }

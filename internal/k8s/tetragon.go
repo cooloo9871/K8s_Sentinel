@@ -237,6 +237,12 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, out chan<- T
 		if evt.isOwnExportWrite() {
 			continue
 		}
+		// Sentinel's own policy: who opened a connection from the host
+		// network, which is for naming flows and is nobody's security event.
+		if evt.PolicyName == hostConnPolicyName {
+			s.hostConns.record(evt, time.Now())
+			continue
+		}
 		own := runtimeContainerID(proc.GetBinary(), proc.GetArguments())
 		if evt.Pod == "" {
 			// Tetragon could not say which pod: the process tree can.

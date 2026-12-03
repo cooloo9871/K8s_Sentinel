@@ -401,7 +401,7 @@ bash deploy/uninstall.sh --dry-run   # shows what would be removed
 bash deploy/uninstall.sh             # asks, then removes
 ```
 
-It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way.
+It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way. So does `sentinel-host-connections`, the tracing policy Sentinel keeps for itself.
 
 | Option | Effect |
 |---|---|

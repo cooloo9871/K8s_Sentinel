@@ -196,6 +196,13 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 	// An empty ipMap means the lookup failed, not that the cluster has no pods.
 	// Pruning on that would wipe the whole graph, so only prune when it loaded.
 	canPrune := len(livePods) > 0
+	// The pods on the host network, which ipMap leaves out: an address there
+	// would be the node's. Added after the line above, so that they alone do
+	// not stand for a list of pods that loaded.
+	for id, ip := range nodeIPMap.HostPods {
+		livePods[id] = true
+		podIP[id] = ip
+	}
 	gone := func(ns, pod string) bool {
 		return canPrune && pod != "" && !livePods[ns+"/"+pod]
 	}
@@ -303,6 +310,20 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 			continue
 		}
 
+		// A pod on the host network answers at its node's address, so what
+		// reaches the node on a port that pod declares is the pod's: an
+		// ingress router is where traffic from outside lands. Decided after
+		// the check above, which keeps the nodes' own traffic with each other
+		// off the graph whichever of their pods it is for.
+		dstPod, dstNs := e.DstPod, e.DstNs
+		if dstNode.Kind == "node" {
+			if l, ok := nodeIPMap.HostListener(e.DstIP, e.Protocol, e.Port); ok {
+				dstPod, dstNs = l.Name, l.Namespace
+				dstID = l.Namespace + "/" + l.Name
+				dstNode = TopologyNode{ID: dstID, Label: l.Name, Pod: l.Name, Namespace: l.Namespace, Kind: "pod", IP: l.IP}
+			}
+		}
+
 		if _, ok := nodeSet[srcID]; !ok {
 			nodeSet[srcID] = srcNode
 		}
@@ -332,8 +353,8 @@ func buildCiliumTopology(ctx context.Context, k8sStore *k8s.Store, ipMap map[str
 		}
 		if e.Port != "" {
 			ev.ports[normalizePort(e.Port)] += e.Count
-			if srcNode.Kind == "node" && e.DstPod != "" &&
-				k8sStore.IsHealthProbe(ctx, srcNode.Label, e.DstNs, e.DstPod, e.Port) {
+			if srcNode.Kind == "node" && dstPod != "" &&
+				k8sStore.IsHealthProbe(ctx, srcNode.Label, dstNs, dstPod, e.Port) {
 				ev.healthProbe = true
 			}
 		}

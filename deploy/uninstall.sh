@@ -187,6 +187,16 @@ if served vulnerabilitygates.sentinel.io; then
   del vulnerabilitygates.sentinel.io sentinel-vulnerability-gate
 fi
 
+# ── Host connections ──────────────────────────────────────────────────────────
+# Sentinel's own tracing policy, which tells it which pod on the host network
+# opened a connection. Nothing reads it once Sentinel is gone, and a Tetragon
+# that stays would go on reporting to no one. Removed only now, for the same
+# reason as the counts above.
+if served tracingpolicies.cilium.io; then
+  echo "[host connections] removing"
+  del tracingpolicies.cilium.io sentinel-host-connections
+fi
+
 # What deploy/install-job.yaml leaves. In kube-system from a version before
 # v0.90.0; since then it is in the namespace removed above.
 del job -n kube-system sentinel-installer

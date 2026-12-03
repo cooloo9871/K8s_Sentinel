@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { matchesScopeFilter, SCOPE_CLUSTER } from './ScopeFilter'
+import { matchesScopeFilter, searchEntries, SCOPE_CLUSTER } from './ScopeFilter'
 
 describe('matchesScopeFilter', () => {
   // An empty selection is "All namespaces" — the absence of a filter, not a
@@ -52,5 +52,20 @@ describe('matchesScopeFilter', () => {
 
   it('excludes a cluster-scoped record when only namespaces are picked', () => {
     expect(matchesScopeFilter('cluster', undefined, ['demo'])).toBe(false)
+  })
+})
+
+describe('searchEntries', () => {
+  const entries = ['openshift-cluster-storage-operator', 'openshift-cluster-version', 'shop'].map(label => ({ label }))
+
+  it('keeps everything when nothing is typed', () => {
+    expect(searchEntries(entries, '  ')).toEqual(entries)
+  })
+
+  // Names that start alike are told apart by their ends, so the match is
+  // anywhere in the name and ignores case.
+  it('matches anywhere in the name, whatever the case', () => {
+    expect(searchEntries(entries, 'Version').map(e => e.label)).toEqual(['openshift-cluster-version'])
+    expect(searchEntries(entries, 'nothing')).toEqual([])
   })
 })
