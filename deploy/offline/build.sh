@@ -28,12 +28,12 @@ mkdir -p "$B/manifests"
 
 # The same settings deploy/install.sh installs them with.
 helm template tetragon tetragon --repo https://helm.cilium.io --version "$TETRAGON_CHART_VERSION" \
-  --namespace kube-system --include-crds \
+  --namespace sentinel-system --include-crds \
   --set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321 \
   > "$B/manifests/tetragon.yaml"
 # For OpenShift, where the agent has to run privileged. install.sh picks one.
 helm template tetragon tetragon --repo https://helm.cilium.io --version "$TETRAGON_CHART_VERSION" \
-  --namespace kube-system --include-crds \
+  --namespace sentinel-system --include-crds \
   --set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321 \
   --set tetragon.securityContext.privileged=true \
   > "$B/manifests/tetragon-openshift.yaml"

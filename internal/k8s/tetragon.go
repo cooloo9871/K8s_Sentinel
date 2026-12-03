@@ -446,6 +446,11 @@ func (s *Store) findAllTetragonPods(ctx context.Context) ([]podEndpoint, error) 
 			return pods, nil
 		}
 	}
+	// Not where it was expected: a Tetragon installed before Sentinel, or by a
+	// version that put it in kube-system. Found once and remembered.
+	if s.locateTetragon(ctx) {
+		return s.findAllTetragonPods(ctx)
+	}
 	return nil, fmt.Errorf("no Tetragon pods found in namespace %q (set TETRAGON_NAMESPACE if installed elsewhere)", tetragonNamespace())
 }
 

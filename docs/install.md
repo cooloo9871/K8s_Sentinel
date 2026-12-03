@@ -72,30 +72,34 @@ cilium install --version <version> \
 
 Behind an **Ingress or Gateway API**, the client IP is not available at L3/L4 at all: the proxy terminates the connection and opens its own to the backend, so the flow reaching the pod comes from the ingress controller. The client address survives only in `X-Forwarded-For`.
 
-Install Tetragon separately:
+The installers put Tetragon in `sentinel-system`, with everything else Sentinel installs. Before v0.89.0 they put it in `kube-system`. A Tetragon that is already installed is left where it is, whichever namespace that is, and Sentinel finds it there by itself; set `TETRAGON_NAMESPACE` only to overrule what it finds. Upgrading a cluster installed before v0.89.0 therefore moves nothing: its Tetragon, the NetworkPolicy on its gRPC port and Sentinel's Role there all stay in `kube-system`. Moving it means removing Tetragon and installing it again, and nothing is enforced in between; do that only when you choose to.
+
+To install Tetragon yourself, after `deploy/sentinel.yaml` has made the namespace:
 
 ```bash
 helm repo add cilium https://helm.cilium.io/
-helm install tetragon cilium/tetragon -n kube-system \
+helm install tetragon cilium/tetragon -n sentinel-system \
   --set hostNetwork=false \
   --set tetragon.grpc.address=0.0.0.0:54321
-kubectl apply -f deploy/tetragon-grpc-policy.yaml
+kubectl apply -n sentinel-system -f deploy/tetragon-grpc-policy.yaml
 ```
 
+`deploy/tetragon-grpc-policy.yaml` names no namespace: apply it into the one Tetragon is in.
+
 - **`tetragon.grpc.address=0.0.0.0:54321`** is required. Sentinel collects runtime events over the Tetragon gRPC API, and by default the agent does not listen anywhere Sentinel can reach from another pod
-- **`hostNetwork=false` and the NetworkPolicy** are what keep that API to Sentinel. Tetragon's gRPC server has no authentication and no TLS: whoever can connect reads every process started on the node, command line included, and can list, disable or delete tracing policies. On the host network, which is the chart's default, the port is open on every node's address to every pod in the cluster, and a NetworkPolicy does not apply to it. Off the host network it is an ordinary pod port, and `deploy/tetragon-grpc-policy.yaml` admits only the Sentinel pod. Edit the namespaces in that file if Tetragon or Sentinel is installed elsewhere A NetworkPolicy governs traffic between pods: a process on the node itself, or a pod on the host network of that node, can still reach the port
+- **`hostNetwork=false` and the NetworkPolicy** are what keep that API to Sentinel. Tetragon's gRPC server has no authentication and no TLS: whoever can connect reads every process started on the node, command line included, and can list, disable or delete tracing policies. On the host network, which is the chart's default, the port is open on every node's address to every pod in the cluster, and a NetworkPolicy does not apply to it. Off the host network it is an ordinary pod port, and `deploy/tetragon-grpc-policy.yaml` admits only the Sentinel pod. Apply it into Tetragon's namespace, and edit the namespace it admits from if Sentinel is installed elsewhere. A NetworkPolicy governs traffic between pods: a process on the node itself, or a pod on the host network of that node, can still reach the port
 
 `deploy/install-job.yaml` and `deploy/install.sh` do all of this for you.
 
 Off the host network Tetragon starts once the node's CNI is up, so the first seconds of a node's boot are not observed.
 
-> **Moving an existing Tetragon off the host network.** The installers skip Tetragon when its DaemonSet is already present, so one installed earlier is still on the host network with its gRPC port open to the cluster. Installed as a Helm release (`helm list -n kube-system` shows `tetragon`):
+> **Moving an existing Tetragon off the host network.** The installers skip Tetragon when its DaemonSet is already present, so one installed earlier is still on the host network with its gRPC port open to the cluster. Installed as a Helm release (`helm list -A` shows `tetragon` and its namespace):
 >
 > ```bash
-> helm upgrade tetragon cilium/tetragon -n kube-system --reset-then-reuse-values \
+> helm upgrade tetragon cilium/tetragon -n <tetragon namespace> --reset-then-reuse-values \
 >   --set hostNetwork=false \
 >   --set tetragon.grpc.address=0.0.0.0:54321
-> kubectl apply -f deploy/tetragon-grpc-policy.yaml
+> kubectl apply -n <tetragon namespace> -f deploy/tetragon-grpc-policy.yaml
 > ```
 >
 > Installed by an earlier `deploy/install.sh`, which applied rendered templates and left no release:
@@ -104,7 +108,7 @@ Off the host network Tetragon starts once the node's CNI is up, so the first sec
 > helm template tetragon cilium/tetragon -n kube-system \
 >   --set hostNetwork=false \
 >   --set tetragon.grpc.address=0.0.0.0:54321 | kubectl apply -f -
-> kubectl apply -f deploy/tetragon-grpc-policy.yaml
+> kubectl apply -n kube-system -f deploy/tetragon-grpc-policy.yaml
 > ```
 >
 > Sentinel finds the agents at their new addresses by itself within half a minute. To check, from any other pod: `nc -zv <tetragon pod IP> 54321` must time out.
@@ -118,7 +122,8 @@ field that Security Events read for namespace, pod and container.
 > network-event enrichment; K8s Sentinel does not use it. Pod IPs are resolved
 > from the Kubernetes API directly, and network observation comes from Hubble.
 > The Tetragon manifest bundled in `deploy/tetragon.yaml` runs with
-> `enable-pod-info: "false"`.
+> `enable-pod-info: "false"`. It is an older rendering, for `kube-system`, that
+> no installer applies.
 
 ## Install
 
@@ -146,11 +151,12 @@ The Job always installs what is on the `main` branch: it fetches `deploy/sentine
 bash deploy/install.sh
 ```
 
-**Option C — manifests only** — when Tetragon is already installed. One file,
-no kustomize. This does not install Trivy Operator; see the next section.
+**Option C — manifests only** — when Tetragon is already installed. No
+kustomize. This does not install Trivy Operator; see the next section.
 
 ```bash
 kubectl apply -f deploy/sentinel.yaml
+kubectl apply -n <tetragon namespace> -f deploy/tetragon-grpc-policy.yaml
 ```
 
 On a cluster without Cilium, add the flow agents, which Options A and B apply for you:
@@ -165,14 +171,14 @@ Nothing extra to set up: install the same way, with Tetragon as the installers l
 
 On CRI-O with crun, the processes of a container sit in a cgroup one level below the one named after the container, and Tetragon, which reads the pod from that name, reports every event without one. K8s Sentinel places those processes itself, from the container ID on the command line of what started them (see [architecture.md](architecture.md#31-tetragon--runtime-events)). Tracing Policies are enforced as on any other runtime, and Behavior Discovery and Security Events name the pod.
 
-**Leave Tetragon's `tetragon.cri.enabled` and `tetragon.cgidmap.enabled` off.** They are Tetragon's own answer to this, and with Tetragon 1.8.0 they place only some processes while stopping namespaced Tracing Policies from being enforced at all: nothing a policy says to kill is killed. The v0.77.0 installers switched them on for CRI-O clusters. If yours was installed with that release, or you set them by hand, switch them back, with the version of the chart that is installed (`helm -n kube-system list`):
+**Leave Tetragon's `tetragon.cri.enabled` and `tetragon.cgidmap.enabled` off.** They are Tetragon's own answer to this, and with Tetragon 1.8.0 they place only some processes while stopping namespaced Tracing Policies from being enforced at all: nothing a policy says to kill is killed. The v0.77.0 installers switched them on for CRI-O clusters. If yours was installed with that release, or you set them by hand, switch them back, with the version of the chart that is installed (`helm list -A`), in the namespace Tetragon is in:
 
 ```bash
 helm repo update cilium
-helm -n kube-system upgrade tetragon cilium/tetragon --version <installed version> --reuse-values \
+helm -n <tetragon namespace> upgrade tetragon cilium/tetragon --version <installed version> --reuse-values \
   --set tetragon.cri.enabled=false \
   --set tetragon.cgidmap.enabled=false
-kubectl -n kube-system rollout status daemonset/tetragon
+kubectl -n <tetragon namespace> rollout status daemonset/tetragon
 kubectl -n sentinel-system rollout restart deployment/sentinel
 ```
 
@@ -184,10 +190,10 @@ Install the same way, with any of the options above or the [offline bundle](#off
 
 Two things differ from other clusters, and both are taken care of:
 
-- **Tetragon runs privileged.** The installers see that the cluster is OpenShift and install it with `tetragon.securityContext.privileged=true`. Unprivileged, SELinux keeps the agent from the directories it holds on the node and it never becomes ready. For a Tetragon that was installed before Sentinel, set the value yourself with the version of the chart that is installed:
+- **Tetragon runs privileged.** The installers see that the cluster is OpenShift and install it with `tetragon.securityContext.privileged=true`, and `deploy/sentinel.yaml` gives its ServiceAccount the `privileged` security context constraint in `sentinel-system` (OpenShift did not ask for one in `kube-system`). Unprivileged, SELinux keeps the agent from the directories it holds on the node and it never becomes ready. For a Tetragon that was installed before Sentinel, set the value yourself with the version of the chart that is installed:
 
   ```bash
-  helm -n kube-system upgrade tetragon cilium/tetragon --version <installed version> --reuse-values \
+  helm -n <tetragon namespace> upgrade tetragon cilium/tetragon --version <installed version> --reuse-values \
     --set tetragon.securityContext.privileged=true
   ```
 
@@ -219,7 +225,7 @@ What it adds, all in `sentinel-system`:
 - **A Service, `sentinel-flows`**, port 9443, where the agents send. Sentinel opens the port only when it finds the DaemonSet and no Cilium.
 - **Two Secrets**, made by Sentinel on first use. The port takes a caller only with a certificate signed by an authority Sentinel makes for itself: `sentinel-flow-tls` holds the authority and the port's certificate, and `sentinel-flow-agent-tls` holds the certificate the agents present, which is the one they mount. An agent on the host network cannot be singled out by a NetworkPolicy, so without this any pod in the cluster could send flows that never happened. The certificates last ten years and are not rotated. Delete both Secrets and restart Sentinel to have new ones made; the agents pick theirs up within five minutes.
 
-`sentinel-system` enforces the `privileged` Pod Security level, since the flow agents cannot run under a stricter one. Sentinel's own pod and Trivy Operator's still run as non-root with every capability dropped, by their own settings.
+`sentinel-system` enforces the `privileged` Pod Security level, since Tetragon and the flow agents cannot run under a stricter one. Sentinel's own pod and Trivy Operator's still run as non-root with every capability dropped, by their own settings.
 
 What the Network Topology shows there, and what it does not:
 
@@ -403,7 +409,7 @@ It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts
 | `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs |
 | `--yes` | Does not ask |
 
-Without `--purge` the policies stay and go on being enforced: network policies by Cilium or whichever CNI enforces them, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Set `TETRAGON_NAMESPACE` if Tetragon is not in `kube-system`. A Trivy Operator outside `sentinel-system`, or a Tetragon outside `kube-system` (or `TETRAGON_NAMESPACE`), was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
+Without `--purge` the policies stay and go on being enforced: network policies by Cilium or whichever CNI enforces them, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Tetragon is removed from the namespace it is found in; set `TETRAGON_NAMESPACE` to name another. With `--keep-tetragon` and Tetragon in `sentinel-system`, the namespace stays and everything in it that is not Tetragon's is removed. A Trivy Operator outside `sentinel-system` was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
 
 ## Container image
 
@@ -457,7 +463,7 @@ volumes:
 | Variable | Default | Description |
 |---|---|---|
 | `DATA_DIR` | `/data/sentinel` | Data directory; a warning is logged at startup if it is not writable |
-| `TETRAGON_NAMESPACE` | `kube-system` | Namespace where Tetragon is installed |
+| `TETRAGON_NAMESPACE` | *(found)* | Namespace where Tetragon is installed. Unset, Sentinel looks in its own namespace and then for the Tetragon DaemonSet in any other |
 | `CILIUM_NAMESPACE` | `kube-system` | Namespace where Cilium is installed |
 | `TETRAGON_GRPC_PORT` | `54321` | Port of the Tetragon agent's gRPC server |
 | `HUBBLE_RELAY_ADDRESS` | `hubble-relay.<ns>.svc:80` | Hubble Relay endpoint; the default resolves the namespace Cilium was found in |
@@ -529,7 +535,7 @@ time the pod starts. Tetragon's API does not carry the started-by path, so
 Sentinel reads it on the node, by running one fixed script in the `tetragon`
 container that takes process IDs and nothing else.
 
-That needs a **Role in `kube-system`**:
+That needs a **Role in Tetragon's namespace**, which `deploy/tetragon-grpc-policy.yaml` holds beside the NetworkPolicy:
 
 | API Group | Resources | Verbs |
 |---|---|---|
@@ -541,7 +547,7 @@ Sentinel can get onto the nodes with it. To do without, delete the Role and its
 binding:
 
 ```bash
-kubectl -n kube-system delete rolebinding,role sentinel-tetragon-exec
+kubectl -n sentinel-system delete rolebinding,role sentinel-tetragon-exec
 ```
 
 Everything else keeps working. Processes that were running before Tetragon are

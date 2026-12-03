@@ -41,14 +41,34 @@ ensure_helm() {
   HELM="${HELM_TMP}/${os}-${arch}/helm"
 }
 
+# ── Sentinel ──────────────────────────────────────────────────────────────────
+
+# First, because the namespace is the first document in the manifest and
+# Tetragon is installed into it. Sentinel looks for Tetragon until it is there.
+echo "[sentinel] applying manifests..."
+kubectl apply -f "${SCRIPT_DIR}/sentinel.yaml"
+
+# What Sentinel needs of Tetragon, in Tetragon's namespace, and before the
+# agents start: Sentinel reads the processes already running from each agent
+# the moment it appears, and needs its leave to by then.
+tetragon_ns="$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | head -1)"
+tetragon_installed="${tetragon_ns}"
+tetragon_ns="${tetragon_ns:-sentinel-system}"
+kubectl apply -n "${tetragon_ns}" -f "${SCRIPT_DIR}/tetragon-grpc-policy.yaml"
+
+echo "[sentinel] waiting for deployment to be ready..."
+kubectl rollout status deployment/sentinel -n sentinel-system --timeout=120s
+
 # ── Tetragon ──────────────────────────────────────────────────────────────────
 
 # Looked for in every namespace, and asked on its own line: a Tetragon that
-# lives outside kube-system has cluster-wide objects a second install collides
-# with, and a kubectl that failed must not read as "not installed".
-existing_tetragon="$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon -o name)"
-if [ -n "$existing_tetragon" ]; then
-  echo "[tetragon] already installed, skipping"
+# lives elsewhere has cluster-wide objects a second install collides with, and
+# a kubectl that failed must not read as "not installed".
+#
+# Tetragon goes in sentinel-system with everything else Sentinel installs. One
+# that is already there stays where it is.
+if [ -n "$tetragon_installed" ]; then
+  echo "[tetragon] already installed in ${tetragon_ns}, skipping"
 else
   echo "[tetragon] not found, installing latest version..."
 
@@ -72,26 +92,12 @@ else
     echo "[tetragon] OpenShift detected, the agent is installed privileged"
     tetragon_args+=(--set tetragon.securityContext.privileged=true)
   fi
-  "${HELM}" install tetragon cilium/tetragon -n kube-system "${tetragon_args[@]}"
+  "${HELM}" install tetragon cilium/tetragon -n "${tetragon_ns}" "${tetragon_args[@]}"
 
   echo "[tetragon] waiting for DaemonSet to be ready..."
-  kubectl rollout status daemonset/tetragon -n kube-system --timeout=120s
+  kubectl rollout status daemonset/tetragon -n "${tetragon_ns}" --timeout=120s
   echo "[tetragon] ready"
 fi
-
-# Applied whether or not Tetragon was installed just now. It has no effect on a
-# Tetragon that is still on the host network; docs/install.md says how to move one.
-kubectl apply -f "${SCRIPT_DIR}/tetragon-grpc-policy.yaml"
-
-# ── Sentinel ──────────────────────────────────────────────────────────────────
-
-# The namespace is the first document in the manifest, so there is nothing to
-# create up front.
-echo "[sentinel] applying manifests..."
-kubectl apply -f "${SCRIPT_DIR}/sentinel.yaml"
-
-echo "[sentinel] waiting for deployment to be ready..."
-kubectl rollout status deployment/sentinel -n sentinel-system --timeout=120s
 
 # ── Flow agents ───────────────────────────────────────────────────────────────
 

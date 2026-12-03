@@ -9,6 +9,7 @@ the RBAC in deploy/sentinel.yaml is what the instance runs with, and the
 installed Sentinel's permissions are not touched. Everything carries the label
 sentinel.io/verify=true, which is what cleanup deletes by.
 """
+import os
 import pathlib
 import sys
 
@@ -53,6 +54,22 @@ for doc in yaml.safe_load_all((repo / "deploy/sentinel.yaml").read_text()):
     meta.setdefault("labels", {})["sentinel.io/verify"] = "true"
     out.append(doc)
 
+# Sentinel's leave to exec in the Tetragon pods is in a file of its own, with
+# no namespace: it goes where Tetragon is.
+TETRAGON_NS = os.environ.get("VERIFY_TETRAGON_NS", "kube-system")
+for doc in yaml.safe_load_all((repo / "deploy/tetragon-grpc-policy.yaml").read_text()):
+    if not doc or doc["kind"] not in RBAC:
+        continue
+    meta = doc["metadata"]
+    meta["name"] += SUFFIX
+    meta["namespace"] = TETRAGON_NS
+    for s in doc.get("subjects", []):
+        s["name"] += SUFFIX
+    if "roleRef" in doc:
+        doc["roleRef"]["name"] += SUFFIX
+    meta.setdefault("labels", {})["sentinel.io/verify"] = "true"
+    out.append(doc)
+
 # Tetragon's gRPC API admits only the installed Sentinel's pods. NetworkPolicies
 # add up, so a second one lets the verify instance in without loosening the first.
 out.append({
@@ -60,7 +77,7 @@ out.append({
     "kind": "NetworkPolicy",
     "metadata": {
         "name": "tetragon-grpc" + SUFFIX,
-        "namespace": "kube-system",
+        "namespace": TETRAGON_NS,
         "labels": {"sentinel.io/verify": "true"},
     },
     "spec": {

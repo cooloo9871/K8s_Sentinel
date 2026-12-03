@@ -17,7 +17,7 @@
 # the CRDs stay too.
 #
 # A Trivy Operator or a Tetragon that is not where Sentinel's installers put it
-# (sentinel-system, and kube-system or $TETRAGON_NAMESPACE) is left alone.
+# (sentinel-system, or $TETRAGON_NAMESPACE for Tetragon) is left alone.
 set -euo pipefail
 
 DRY_RUN=false
@@ -36,7 +36,10 @@ for arg in "$@"; do
 done
 
 SENTINEL_NS="sentinel-system"
-TETRAGON_NS="${TETRAGON_NAMESPACE:-kube-system}"
+# Tetragon is where it is found: sentinel-system for an install of this
+# version, kube-system for one made by an earlier version.
+TETRAGON_NS="${TETRAGON_NAMESPACE:-$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' 2>/dev/null | head -1)}"
+TETRAGON_NS="${TETRAGON_NS:-$SENTINEL_NS}"
 
 # kubectl delete that never fails the script on "not there", and only reports
 # under --dry-run.
@@ -140,28 +143,9 @@ remove_release trivy-operator "$SENTINEL_NS" || TRIVY_REMOVED=false
 # Scan Jobs the operator or a registry scan left running.
 del job -n "$SENTINEL_NS" --all
 
-# ── Sentinel ──────────────────────────────────────────────────────────────────
-echo "[sentinel] removing"
-del clusterrolebinding sentinel
-del clusterrole sentinel
-del namespace "$SENTINEL_NS"
-
-# ── Vulnerability counts ──────────────────────────────────────────────────────
-# Admission policies made with the Vulnerability Limit and Blocked CVEs rules
-# read these. Left behind, the policies would go on refusing images from counts
-# nobody updates; without them they admit everything. Removed only now, with
-# Sentinel gone: while it runs it writes them straight back.
-if served vulnerabilitygates.sentinel.io; then
-  echo "[vulnerability counts] removing"
-  del vulnerabilitygates.sentinel.io sentinel-vulnerability-gate
-fi
-
-# What deploy/install-job.yaml leaves in kube-system.
-del job -n kube-system sentinel-installer
-del clusterrolebinding sentinel-installer
-del serviceaccount -n kube-system sentinel-installer
-
 # ── Tetragon ──────────────────────────────────────────────────────────────────
+# Before the namespace goes: the release has cluster-wide objects of its own,
+# which deleting the namespace it lives in would leave behind.
 # The NetworkPolicy is Sentinel's and lets only Sentinel in: left on a Tetragon
 # that stays, it would shut everyone out of its gRPC API for good.
 del networkpolicy -n "$TETRAGON_NS" tetragon-grpc
@@ -178,6 +162,35 @@ else
   echo "[tetragon] removing"
   if remove_release tetragon "$TETRAGON_NS"; then TETRAGON_REMOVED=true; fi
 fi
+
+# ── Sentinel ──────────────────────────────────────────────────────────────────
+echo "[sentinel] removing"
+del clusterrolebinding sentinel
+del clusterrole sentinel
+if $KEEP_TETRAGON && [ "$TETRAGON_NS" = "$SENTINEL_NS" ]; then
+  # The Tetragon that is kept lives in this namespace, so the namespace stays
+  # and everything in it that is not Tetragon's goes.
+  echo "[sentinel] $SENTINEL_NS is kept for Tetragon; removing the rest of it"
+  del deployment,daemonset,statefulset,job,service,networkpolicy,configmap,secret,serviceaccount,role,rolebinding \
+    -n "$SENTINEL_NS" -l 'app.kubernetes.io/instance!=tetragon,name!=tetragon'
+else
+  del namespace "$SENTINEL_NS"
+fi
+
+# ── Vulnerability counts ──────────────────────────────────────────────────────
+# Admission policies made with the Vulnerability Limit and Blocked CVEs rules
+# read these. Left behind, the policies would go on refusing images from counts
+# nobody updates; without them they admit everything. Removed only now, with
+# Sentinel gone: while it runs it writes them straight back.
+if served vulnerabilitygates.sentinel.io; then
+  echo "[vulnerability counts] removing"
+  del vulnerabilitygates.sentinel.io sentinel-vulnerability-gate
+fi
+
+# What deploy/install-job.yaml leaves in kube-system.
+del job -n kube-system sentinel-installer
+del clusterrolebinding sentinel-installer
+del serviceaccount -n kube-system sentinel-installer
 
 # ── Reports and CRDs (--purge) ────────────────────────────────────────────────
 if $PURGE; then

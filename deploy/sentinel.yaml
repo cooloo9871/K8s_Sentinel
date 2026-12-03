@@ -7,7 +7,8 @@
 #   kubectl apply -f deploy/sentinel.yaml
 #
 # Tetragon is a separate prerequisite — see deploy/install-job.yaml for a
-# one-shot installer that does both.
+# one-shot installer that does both. It goes in this namespace too, and what
+# Sentinel needs of it is in deploy/tetragon-grpc-policy.yaml.
 
 ---
 apiVersion: v1
@@ -15,8 +16,8 @@ kind: Namespace
 metadata:
   name: sentinel-system
   labels:
-    # Privileged, because the flow agents (deploy/flow-agent.yaml) live here
-    # and have to be: they read every packet on the node. Sentinel's own pod
+    # Privileged, because Tetragon and the flow agents (deploy/flow-agent.yaml)
+    # live here and have to be: they watch the node's kernel and its packets. Sentinel's own pod
     # still runs restricted by its own securityContext; the namespace no
     # longer insists on it.
     pod-security.kubernetes.io/enforce: privileged
@@ -51,6 +52,24 @@ subjects:
   - apiGroup: rbac.authorization.k8s.io
     kind: Group
     name: system:serviceaccounts:sentinel-system
+---
+# Tetragon's agent is privileged, and OpenShift admits a privileged pod only
+# for an account that may use the privileged security context constraint. In
+# kube-system, where earlier versions installed it, OpenShift does not ask.
+# Inert on other clusters, like the binding above.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-openshift-tetragon
+  namespace: sentinel-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: system:openshift:scc:privileged
+subjects:
+  - kind: ServiceAccount
+    name: tetragon
+    namespace: sentinel-system
 ---
 # The kind Sentinel keeps its scan counts in: how many critical and high
 # vulnerabilities each scanned image has. Admission policies made with the
@@ -225,42 +244,6 @@ roleRef:
   apiGroup: rbac.authorization.k8s.io
   kind: ClusterRole
   name: sentinel
-subjects:
-  - kind: ServiceAccount
-    name: sentinel
-    namespace: sentinel-system
----
-# Behavior Discovery names a process that was running before Tetragon started
-# by the path it was started by, which Tetragon does not keep and its API does
-# not carry. Sentinel reads it on the node, by running a fixed script in the
-# Tetragon container. Kubernetes cannot grant exec for one pod template only,
-# so this is exec in every pod of this namespace: a Sentinel that is taken over
-# is a way onto the nodes. Delete this Role and its binding to do without, and
-# those processes are listed by the file the kernel loaded for them (a "sleep"
-# that is a link to "coreutils" as "coreutils"). Where Tetragon is installed in
-# another namespace, create both there and delete these: here they would give
-# exec in kube-system for nothing.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: Role
-metadata:
-  name: sentinel-tetragon-exec
-  namespace: kube-system
-rules:
-  - apiGroups: [""]
-    resources: ["pods/exec"]
-    # An exec over WebSocket is authorized as get by some API server versions
-    # and as create by others.
-    verbs: ["get", "create"]
----
-apiVersion: rbac.authorization.k8s.io/v1
-kind: RoleBinding
-metadata:
-  name: sentinel-tetragon-exec
-  namespace: kube-system
-roleRef:
-  apiGroup: rbac.authorization.k8s.io
-  kind: Role
-  name: sentinel-tetragon-exec
 subjects:
   - kind: ServiceAccount
     name: sentinel

@@ -90,11 +90,25 @@ if [ -n "$RENDER_ONLY" ]; then
   exit 0
 fi
 
+# ── Sentinel ──────────────────────────────────────────────────────────────────
+# First: Tetragon is installed into the namespace this makes.
+echo "[sentinel] installing"
+kubectl apply -f "$WORK/sentinel.yaml"
+# What Sentinel needs of Tetragon, in Tetragon's namespace, and before the
+# agents start: Sentinel reads the processes already running from each agent
+# the moment it appears.
+tetragon_ns="$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon -o jsonpath='{range .items[*]}{.metadata.namespace}{"\n"}{end}' | head -1)"
+tetragon_installed="$tetragon_ns"
+tetragon_ns="${tetragon_ns:-sentinel-system}"
+kubectl apply -n "$tetragon_ns" -f "$WORK/tetragon-grpc-policy.yaml"
+kubectl rollout status deployment/sentinel -n sentinel-system --timeout=300s
+
 # ── Tetragon ──────────────────────────────────────────────────────────────────
 # Asked on its own line: a kubectl that failed must not read as "not installed".
-existing_tetragon="$(kubectl get daemonset -A -l app.kubernetes.io/name=tetragon -o name)"
-if [ -n "$existing_tetragon" ]; then
-  echo "[tetragon] already installed, skipping"
+# Tetragon goes in sentinel-system with everything else; one that is already
+# installed stays where it is.
+if [ -n "$tetragon_installed" ]; then
+  echo "[tetragon] already installed in $tetragon_ns, skipping"
 else
   # On OpenShift the agent runs privileged: SELinux keeps a container that is
   # not from the directories Tetragon keeps on the node, and it does not start.
@@ -106,14 +120,8 @@ else
   fi
   echo "[tetragon] installing"
   kubectl apply -f "$tetragon_manifest"
-  kubectl rollout status daemonset/tetragon -n kube-system --timeout=300s
+  kubectl rollout status daemonset/tetragon -n sentinel-system --timeout=300s
 fi
-kubectl apply -f "$WORK/tetragon-grpc-policy.yaml"
-
-# ── Sentinel ──────────────────────────────────────────────────────────────────
-echo "[sentinel] installing"
-kubectl apply -f "$WORK/sentinel.yaml"
-kubectl rollout status deployment/sentinel -n sentinel-system --timeout=300s
 
 # ── Flow agents ───────────────────────────────────────────────────────────────
 # Flows are read from Hubble where the cluster runs Cilium. Anywhere else
