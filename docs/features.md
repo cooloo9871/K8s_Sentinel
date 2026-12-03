@@ -213,6 +213,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
   | `gateway` | Gateway API `HTTPRoute` / `GRPCRoute` / `TCPRoute` / `TLSRoute` / `UDPRoute` `backendRefs`, including cross-namespace ones |
 | `traefik` | Traefik `IngressRoute` / `IngressRouteTCP` / `IngressRouteUDP` (both API groups), hosts read from the rule matches |
 | `contour` | Contour `HTTPProxy`: the virtualhost FQDN, route services and tcpproxy services; delegated child proxies show as `*` |
+  | `route` | OpenShift `Route`: the host each router serves it on and the path, how TLS ends, and the Service with its `alternateBackends`. A Route no router has admitted is left out, and one OpenShift made from an Ingress is shown as the Ingress |
   | `istio` | `VirtualService` destinations, met with the hosts and ports its **Gateway** publishes — only where a real Gateway is attached, since `mesh` alone is sidecar traffic and exposes nothing |
   | `hostnetwork` / `hostport` | pod and container spec |
 

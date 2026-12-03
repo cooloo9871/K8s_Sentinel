@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -39,6 +40,10 @@ var (
 	contourProxyGVR = schema.GroupVersionResource{
 		Group: "projectcontour.io", Version: "v1", Resource: "httpproxies",
 	}
+	// OpenShift's own way out of the cluster, served by its router.
+	openshiftRouteGVR = schema.GroupVersionResource{
+		Group: "route.openshift.io", Version: "v1", Resource: "routes",
+	}
 	gatewayGVR = schema.GroupVersionResource{
 		Group: "gateway.networking.k8s.io", Version: "v1", Resource: "gateways",
 	}
@@ -70,7 +75,7 @@ type ExposureHop struct {
 // there, because those are what they would edit to close it.
 type Exposure struct {
 	// "nodeport" | "loadbalancer" | "externalip" | "ingress" | "gateway" |
-	// "istio" | "hostnetwork" | "hostport"
+	// "istio" | "traefik" | "contour" | "route" | "hostnetwork" | "hostport"
 	Type string `json:"type"`
 	// What reaches the pod from outside — a port, an address, a hostname.
 	Address string `json:"address"`
@@ -276,6 +281,7 @@ func (s *Store) listPodExposures(ctx context.Context) map[string][]Exposure {
 		s.addIstioExposures(ctx, addForService)
 		s.addTraefikExposures(ctx, addForService)
 		s.addContourExposures(ctx, addForService)
+		s.addOpenShiftRouteExposures(ctx, addForService)
 	}
 
 	return result
@@ -848,6 +854,100 @@ func (s *Store) addContourExposures(ctx context.Context, add func(ns, svc string
 	}
 }
 
+// addOpenShiftRouteExposures resolves OpenShift's Route: the host and path a
+// router serves, and the Services it sends to, the weighted alternates among
+// them. Only a Route a router has admitted is a way in: one that lost its host
+// to another Route, or that no router's shard selects, is served by nothing.
+// A Route OpenShift made from an Ingress is left to the Ingress, which is the
+// object to edit.
+func (s *Store) addOpenShiftRouteExposures(ctx context.Context, add func(ns, svc string, e Exposure)) {
+	list, err := s.client.Resource(openshiftRouteGVR).Namespace("").List(ctx, fromCache)
+	if err != nil {
+		return // not OpenShift, or no permission
+	}
+	for _, route := range list.Items {
+		if fromIngress(route) {
+			continue
+		}
+		hosts := admittedHosts(route)
+		ns := route.GetNamespace()
+		routeHop := ExposureHop{Kind: "Route", Name: qualified(ns, route.GetName())}
+		path, _, _ := unstructured.NestedString(route.Object, "spec", "path")
+		detail := "HTTP · 80"
+		if termination, _, _ := unstructured.NestedString(route.Object, "spec", "tls", "termination"); termination != "" {
+			detail = "HTTPS · 443 · " + termination
+		}
+		// The Service port the Route picks, by number or by name. Without one
+		// the Service has a single port and the hop says no more.
+		port := ""
+		if n, found, _ := unstructured.NestedInt64(route.Object, "spec", "port", "targetPort"); found {
+			port = strconv.FormatInt(n, 10)
+		} else {
+			port, _, _ = unstructured.NestedString(route.Object, "spec", "port", "targetPort")
+		}
+
+		backends, _, _ := unstructured.NestedSlice(route.Object, "spec", "alternateBackends")
+		if to, found, _ := unstructured.NestedMap(route.Object, "spec", "to"); found {
+			backends = append([]interface{}{to}, backends...)
+		}
+		for _, b := range backends {
+			backend, ok := b.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			name, _, _ := unstructured.NestedString(backend, "name")
+			// A weight of zero is written to take a backend out of rotation.
+			if weight, found, _ := unstructured.NestedInt64(backend, "weight"); name == "" || (found && weight == 0) {
+				continue
+			}
+			hop := servicePort(ns, name, 0)
+			if port != "" {
+				hop.Name += ":" + port
+			}
+			for _, host := range hosts {
+				add(ns, name, Exposure{
+					Type:    "route",
+					Address: host + path,
+					Detail:  detail,
+					Hops:    []ExposureHop{routeHop, hop},
+				})
+			}
+		}
+	}
+}
+
+func fromIngress(route unstructured.Unstructured) bool {
+	for _, owner := range route.GetOwnerReferences() {
+		if owner.Kind == "Ingress" {
+			return true
+		}
+	}
+	return false
+}
+
+// admittedHosts are the hosts routers serve the Route on. Read from the status
+// rather than the spec: a Route may ask for a subdomain and leave the host to
+// each router, and one no router admitted has none.
+func admittedHosts(route unstructured.Unstructured) []string {
+	var hosts []string
+	ingresses, _, _ := unstructured.NestedSlice(route.Object, "status", "ingress")
+	for _, i := range ingresses {
+		ingress, ok := i.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		host, _ := ingress["host"].(string)
+		conditions, _, _ := unstructured.NestedSlice(ingress, "conditions")
+		for _, c := range conditions {
+			condition, ok := c.(map[string]interface{})
+			if ok && condition["type"] == "Admitted" && condition["status"] == "True" && !slices.Contains(hosts, host) {
+				hosts = append(hosts, host)
+			}
+		}
+	}
+	return hosts
+}
+
 // intOrStringPort reads a port field that manifests write as either a number
 // or a numeric string.
 func intOrStringPort(obj map[string]interface{}, field string) int32 {
@@ -864,7 +964,7 @@ func intOrStringPort(obj map[string]interface{}, field string) int32 {
 
 func exposureReach(kind string) int {
 	switch kind {
-	case "loadbalancer", "gateway", "istio", "ingress", "traefik", "contour":
+	case "loadbalancer", "gateway", "istio", "ingress", "traefik", "contour", "route":
 		return 0 // routed from wherever the address resolves
 	case "externalip":
 		return 1 // an address the cluster claims on its own network

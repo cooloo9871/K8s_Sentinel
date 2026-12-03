@@ -59,6 +59,7 @@ func routeClient(objs ...runtime.Object) *dynfake.FakeDynamicClient {
 			tlsRouteGVR:                "TLSRouteList",
 			udpRouteGVR:                "UDPRouteList",
 			contourProxyGVR:            "HTTPProxyList",
+			openshiftRouteGVR:          "RouteList",
 			{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutes"}:             "IngressRouteList",
 			{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressroutetcps"}:          "IngressRouteTCPList",
 			{Group: "traefik.io", Version: "v1alpha1", Resource: "ingressrouteudps"}:          "IngressRouteUDPList",
@@ -557,5 +558,95 @@ func TestContourHTTPProxyExposesItsServices(t *testing.T) {
 		if e.Type != "contour" || e.Address != "shop.example.com" || e.Detail != "HTTPS" {
 			t.Errorf("exposure = %+v, want contour/shop.example.com/HTTPS", e)
 		}
+	}
+}
+
+func openshiftRoute(name string, admitted string, spec map[string]interface{}) *unstructured.Unstructured {
+	return &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "route.openshift.io/v1",
+		"kind":       "Route",
+		"metadata":   map[string]interface{}{"name": name, "namespace": "shop"},
+		"spec":       spec,
+		"status": map[string]interface{}{"ingress": []interface{}{map[string]interface{}{
+			"routerName": "default",
+			"host":       spec["host"],
+			"conditions": []interface{}{map[string]interface{}{"type": "Admitted", "status": admitted}},
+		}}},
+	}}
+}
+
+// An OpenShift Route: the host, how TLS ends, and every Service it sends to.
+func TestOpenShiftRouteExposesItsServices(t *testing.T) {
+	route := openshiftRoute("web", "True", map[string]interface{}{
+		"host": "shop.apps.example.com",
+		"path": "/api",
+		"to":   map[string]interface{}{"kind": "Service", "name": "web", "weight": int64(90)},
+		"alternateBackends": []interface{}{
+			map[string]interface{}{"kind": "Service", "name": "canary", "weight": int64(10)},
+			map[string]interface{}{"kind": "Service", "name": "parked", "weight": int64(0)},
+		},
+		"port": map[string]interface{}{"targetPort": "http"},
+		"tls":  map[string]interface{}{"termination": "edge"},
+	})
+	objs := append(servedPod("shop", "web", "web-1"), servedPod("shop", "canary", "canary-1")...)
+	objs = append(objs, servedPod("shop", "parked", "parked-1")...)
+	s := &Store{typed: k8sfake.NewSimpleClientset(objs...), client: routeClient(route)}
+	all := s.listPodExposures(context.Background())
+
+	for pod, svc := range map[string]string{"shop/web-1": "web", "shop/canary-1": "canary"} {
+		exps := all[pod]
+		if len(exps) != 1 {
+			t.Fatalf("%s: got %v, want one route", pod, exposureTypes(exps))
+		}
+		e := exps[0]
+		if e.Type != "route" || e.Address != "shop.apps.example.com/api" || e.Detail != "HTTPS · 443 · edge" {
+			t.Errorf("%s: exposure = %+v", pod, e)
+		}
+		want := []ExposureHop{{Kind: "Route", Name: "shop/web"}, {Kind: "Backend", Name: "shop/" + svc + ":http"}}
+		if len(e.Hops) != 2 || e.Hops[0] != want[0] || e.Hops[1] != want[1] {
+			t.Errorf("%s: hops = %+v, want %+v", pod, e.Hops, want)
+		}
+	}
+	if exps := all["shop/parked-1"]; len(exps) != 0 {
+		t.Errorf("a backend with weight 0 takes no traffic, got %v", exposureTypes(exps))
+	}
+}
+
+// A Route no router admitted is served by nothing, and one made from an
+// Ingress is already told as the Ingress.
+func TestOpenShiftRouteNotServedOrFromAnIngressAddsNothing(t *testing.T) {
+	spec := func() map[string]interface{} {
+		return map[string]interface{}{
+			"host": "shop.apps.example.com",
+			"to":   map[string]interface{}{"kind": "Service", "name": "web"},
+		}
+	}
+	rejected := openshiftRoute("rejected", "False", spec())
+	unclaimed := openshiftRoute("unclaimed", "True", spec())
+	unstructured.RemoveNestedField(unclaimed.Object, "status")
+	generated := openshiftRoute("generated", "True", spec())
+	generated.SetOwnerReferences([]metav1.OwnerReference{{APIVersion: "networking.k8s.io/v1", Kind: "Ingress", Name: "web"}})
+
+	s := &Store{
+		typed:  k8sfake.NewSimpleClientset(servedPod("shop", "web", "web-1")...),
+		client: routeClient(rejected, unclaimed, generated),
+	}
+	if exps := s.listPodExposures(context.Background())["shop/web-1"]; len(exps) != 0 {
+		t.Errorf("got %v, want none", exposureTypes(exps))
+	}
+
+	// Asked for by subdomain: the host is the one the router gave it.
+	plain := openshiftRoute("plain", "True", map[string]interface{}{
+		"subdomain": "shop",
+		"to":        map[string]interface{}{"kind": "Service", "name": "web"},
+	})
+	plain.Object["status"] = map[string]interface{}{"ingress": []interface{}{map[string]interface{}{
+		"host":       "shop.apps.example.com",
+		"conditions": []interface{}{map[string]interface{}{"type": "Admitted", "status": "True"}},
+	}}}
+	s.client = routeClient(plain)
+	exps := s.listPodExposures(context.Background())["shop/web-1"]
+	if len(exps) != 1 || exps[0].Address != "shop.apps.example.com" || exps[0].Detail != "HTTP · 80" || exps[0].Hops[1].Name != "shop/web" {
+		t.Errorf("plain route = %+v", exps)
 	}
 }
