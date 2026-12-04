@@ -77,6 +77,7 @@ func main() {
 	store.StartCiliumBroadcast(ctx)
 	// Every connection by the hour, so the topology can be drawn for the past.
 	store.StartTopologyHistory(ctx, data("topology-history"))
+	store.LoadInternalNetworks(data("internal-networks.json"))
 	// Who opens connections from the host network, for naming those flows.
 	store.StartHostConnectionTracking(ctx)
 

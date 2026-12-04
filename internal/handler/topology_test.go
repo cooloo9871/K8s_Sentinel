@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"sort"
 	"testing"
 	"time"
@@ -490,5 +491,34 @@ func TestADenialEndsWhenTheSameConnectionIsAnswered(t *testing.T) {
 	}
 	if len(e.Ports) != 1 || e.Ports[0].Port != "9999" {
 		t.Errorf("ports = %+v, want only the one still refused", e.Ports)
+	}
+}
+
+// To whoever runs the network, the office reaching a pod is not the internet
+// reaching it. The address a node put in place of a client's says nothing of
+// where the client is, and is left unnamed.
+func TestAnOutsideAddressIsNamedByItsInternalNetwork(t *testing.T) {
+	store := k8s.NewStore(nil, nil, nil, "")
+	if _, err := store.SetInternalNetworks([]k8s.InternalNetwork{{Name: "Office", CIDR: "192.168.0.0/16"}}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	from := func(key, ip string, world bool) k8s.CiliumTopoEntry {
+		return k8s.CiliumTopoEntry{Key: key, SrcIP: ip, SrcIsWorld: world, DstNs: "demo", DstPod: "server", Port: "80", Verdict: "allowed", Count: 1, LastSeen: now}
+	}
+	out := entry("d", "allowed", now)
+	out.DstPod, out.DstNs, out.DstIP = "", "", "192.168.9.9"
+	store.SeedCiliumTopoForTest([]k8s.CiliumTopoEntry{
+		from("a", "192.168.1.7", true), from("b", "8.8.8.8", true), from("c", "192.168.0.5", true), out,
+	})
+	nodes := k8s.NodeIPMap{IPToName: map[string]string{"192.168.0.5": "w1"}}
+	resp := buildCiliumTopology(context.Background(), store, nil, nodes, nil, nil, false)
+	got := map[string]string{}
+	for _, n := range resp.Nodes {
+		got[n.ID] = n.Network
+	}
+	want := map[string]string{"ext:192.168.1.7": "Office", "ext:192.168.9.9": "Office", "ext:8.8.8.8": "", "ext:192.168.0.5": "", "demo/server": "", "demo/client": ""}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("networks = %v, want %v", got, want)
 	}
 }

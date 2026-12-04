@@ -501,6 +501,7 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | `users.json` | Accounts and session settings |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
+| `internal-networks.json` | The internal networks of **Settings → Internal Networks** |
 | `topology-history/` | Every connection the Network Topology saw, one compressed file an hour, for the days the retention says. Tens of kilobytes an hour on a small cluster; it grows with the number of pods that talk to each other, and with pods that come and go |
 | `alerts.json` | Webhook alert rules |
 | `rsyslog.json` | Syslog forwarding settings |

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"sort"
@@ -31,6 +32,9 @@ type TopologyNode struct {
 	CriticalVulns int `json:"criticalVulns,omitempty"`
 	// A pod in the history that no longer exists.
 	Gone bool `json:"gone,omitempty"`
+	// On an address outside the cluster: the internal network it is in, by
+	// the list in the settings. Without one it is taken for the internet's.
+	Network string `json:"network,omitempty"`
 }
 
 // PortStat is one destination port's share of an aggregated edge.
@@ -188,6 +192,34 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 			}
 		}
 		writeJSON(w, http.StatusOK, topo)
+	}
+}
+
+func getInternalNetworks(k8sStore *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]any{"networks": k8sStore.InternalNetworks()})
+	}
+}
+
+func setInternalNetworks(k8sStore *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			Networks []k8s.InternalNetwork `json:"networks"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			http.Error(w, "invalid JSON", http.StatusBadRequest)
+			return
+		}
+		saved, err := k8sStore.SetInternalNetworks(body.Networks)
+		if errors.Is(err, k8s.ErrInvalidInternalNetworks) {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{"networks": saved})
 	}
 }
 
@@ -498,6 +530,11 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 			}
 			n.Quarantined = k8sStore.IsQuarantined(ctx, n.Namespace, n.Pod)
 			n.CriticalVulns = podVulns[n.ID].Critical
+		}
+		// Not an address a node put in place of the client's: whose network
+		// the client is in is not known from it.
+		if n.Kind == "external" && n.ViaNode == "" {
+			n.Network = k8sStore.InternalNetworkOf(n.IP)
 		}
 		nodes = append(nodes, n)
 	}

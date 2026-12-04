@@ -69,6 +69,7 @@ const GROUPS: NavGroup[] = [
       { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true },
       { to: '/security/rsyslog', label: 'Syslog', area: 'notifications', clusterOnly: true },
       { to: '/settings/retention', label: 'Event Retention', area: 'system', clusterOnly: true },
+      { to: '/settings/networks', label: 'Internal Networks', area: 'system', clusterOnly: true },
     ],
   },
 ]

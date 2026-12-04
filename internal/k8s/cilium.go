@@ -396,7 +396,7 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 			}
 		} else if f.L7.DNS != nil {
 			flow.L7Type = "DNS"
-			flow.DNSQuery = f.L7.DNS.Query
+			flow.DNSQuery = strings.TrimSuffix(f.L7.DNS.Query, ".")
 			flow.DNSRcode = f.L7.DNS.Rcode
 		} else if f.L7.Grpc != nil {
 			flow.L7Type = "gRPC"

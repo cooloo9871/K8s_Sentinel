@@ -18,7 +18,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { formatTWTime } from '../utils/time'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
-import { hideQuietDeleted, hideSystemNamespace } from '../utils/topologyScope'
+import { filterByTraffic, hideQuietDeleted, hideSystemNamespace, TRAFFIC_FILTERS, type TrafficFilter } from '../utils/topologyScope'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -43,6 +43,10 @@ interface TopologyNode {
   criticalVulns?: number
   // Derived client-side: this pod receives traffic from an ext: source
   extInbound?: boolean
+  // Derived client-side: all of that traffic is from internal networks
+  extInboundInternal?: boolean
+  // On an address outside the cluster: the internal network it is in
+  network?: string
   // In the history: a pod that no longer exists
   gone?: boolean
 }
@@ -93,7 +97,7 @@ interface TopologyResponse {
 // What to call an endpoint. An external node's label is its address, so naming
 // it twice says nothing; the kind is the useful half.
 function endpointName(node: TopologyNode | undefined, fallback: string): string {
-  if (node?.kind === 'external' && node.label === node.ip) return 'External'
+  if (node?.kind === 'external' && node.label === node.ip) return node.network ?? 'External'
   return node?.label ?? fallback
 }
 
@@ -150,14 +154,20 @@ function NodeHostNode({ data }: { data: TopologyNode }) {
 
 // ── Custom node: external IP ───────────────────────────────────────────────
 
+// An address in one of the organisation's own networks is outside the cluster
+// and is not the internet. It carries the network's name, in a colour of its
+// own, so the two are told apart at a glance.
 function ExternalNode({ data }: { data: TopologyNode }) {
+  const c = data.network
+    ? { card: 'border-teal-400 bg-teal-50', handle: '!bg-teal-500', kind: 'text-teal-700' }
+    : { card: 'border-amber-400 bg-amber-50', handle: '!bg-amber-500', kind: 'text-amber-600' }
   return (
-    <div className="rounded-lg border border-amber-400 bg-amber-50 px-3 py-2 shadow-sm min-w-[110px] text-center">
+    <div className={`rounded-lg border ${c.card} px-3 py-2 shadow-sm min-w-[110px] text-center`}>
       {/* External can be both a connection target (pod→ext) and a source (ext→pod inbound) */}
-      <Handle type="target" position={Position.Left} className="!bg-amber-500" />
-      <div className="text-[10px] text-amber-600 mb-0.5">External</div>
+      <Handle type="target" position={Position.Left} className={c.handle} />
+      <div className={`text-[10px] ${c.kind} mb-0.5`}>{data.network ?? 'External'}</div>
       <div className="text-xs font-medium font-mono">{data.label}</div>
-      <Handle type="source" position={Position.Right} className="!bg-amber-500" />
+      <Handle type="source" position={Position.Right} className={c.handle} />
     </div>
   )
 }
@@ -198,6 +208,9 @@ const KIND_LABEL: Record<TopologyNode['kind'], { title: string; badge: string }>
   linklocal: { title: 'Link-local Detail', badge: 'Link-local' },
   external: { title: 'External IP', badge: 'External IP' },
 }
+
+// Where an edge to an internal network's address is going.
+const INTERNAL_COLOUR = '#14b8a6'
 
 // Minimap swatches, following the node cards rather than the edge colours.
 const MINIMAP_COLOUR: Record<TopologyNode['kind'], string> = {
@@ -295,11 +308,12 @@ function edgeVisuals(e: Edge, focusId: string | null, hoverEdgeId: string | null
 
 function layoutEdges(apiEdges: TopologyEdge[], nodeMap: Record<string, TopologyNode>): Edge[] {
   return apiEdges.map(e => {
-    const targetKind = nodeMap[e.target]?.kind ?? 'external'
+    const target = nodeMap[e.target]
+    const targetKind = target?.kind ?? 'external'
     // Pod and node destinations share a colour: both are inside the cluster, and
     // telling them apart on the line said nothing the node cards do not already.
     // What the colour is for is the boundary — where the traffic is going.
-    const color = targetKind === 'external' ? '#f59e0b'
+    const color = targetKind === 'external' ? (target?.network ? INTERNAL_COLOUR : '#f59e0b')
       : targetKind === 'linklocal' ? '#64748b'
       : '#6366f1'
     const base: Edge = {
@@ -397,6 +411,8 @@ export function NetworkTopologyPage() {
   // A week holds every pod a Job ever made, each a node of its own. The ones
   // that were refused something stay; the rest are a click away.
   const [showDeleted, setShowDeleted] = useState(false)
+  // Which way across the cluster's edge: in, out, or neither.
+  const [traffic, setTraffic] = useState<TrafficFilter>('all')
   // Shared by the graph and the detail panel, so the panel never lists a
   // connection the graph is not drawing.
   const isVisibleEdge = useCallback((e: TopologyEdge) =>
@@ -458,6 +474,10 @@ export function NetworkTopologyPage() {
     [...new Set(rawNodes.filter(n => n.kind === 'pod').map(n => n.namespace).filter(Boolean))].sort()
   , [rawNodes])
 
+  // Telling the internet from the internal networks is offered where some
+  // address on the graph is in one.
+  const hasInternal = useMemo(() => rawNodes.some(n => n.network), [rawNodes])
+
   // Apply search filters and re-layout
   useEffect(() => {
     const podQ = podSearch.trim().toLowerCase()
@@ -501,7 +521,7 @@ export function NetworkTopologyPage() {
     // Include ALL edges where at least one end is a primary node.
     // This expands the view to show the complete connection path,
     // even if the other end is in a different namespace.
-    const filteredEdges = scopedEdges.filter(e =>
+    const filteredEdges = filterByTraffic(scopedNodes, scopedEdges, traffic).filter(e =>
       primaryIds.has(e.source) || primaryIds.has(e.target)
     )
 
@@ -515,12 +535,17 @@ export function NetworkTopologyPage() {
     // that got through: a blocked attempt never reached the pod — that is the
     // policy working, already drawn red — so warning "receiving external
     // traffic" on it would report the defence as the intrusion.
-    const extInboundTargets = new Set(
-      filteredEdges.filter(e => e.source.startsWith('ext:') && !e.blocked).map(e => e.target)
-    )
+    const extInbound = filteredEdges.filter(e => e.source.startsWith('ext:') && !e.blocked)
+    const extInboundTargets = new Set(extInbound.map(e => e.target))
+    const internal = new Set(scopedNodes.filter(n => n.network).map(n => n.id))
+    const fromInternet = new Set(extInbound.filter(e => !internal.has(e.source)).map(e => e.target))
     const visibleNodes = scopedNodes
       .filter(n => connectedIds.has(n.id))
-      .map(n => n.kind === 'pod' ? { ...n, extInbound: extInboundTargets.has(n.id) } : n)
+      .map(n => n.kind === 'pod' ? {
+        ...n,
+        extInbound: extInboundTargets.has(n.id),
+        extInboundInternal: extInboundTargets.has(n.id) && !fromInternet.has(n.id),
+      } : n)
 
     // Adjacency map for hover-focus dimming
     const adj: Record<string, Set<string>> = {}
@@ -556,7 +581,7 @@ export function NetworkTopologyPage() {
         ?? filteredEdges.find(e => e.source === prev.source && e.target === prev.target)
         ?? null
     })
-  }, [rawNodes, rawEdges, nsFilter, podSearch, hideSystem, showDeleted, isVisibleEdge, exposedOnly, setNodes, setEdges])
+  }, [rawNodes, rawEdges, nsFilter, podSearch, hideSystem, showDeleted, traffic, isVisibleEdge, exposedOnly, setNodes, setEdges])
 
   // The legend describes the canvas, so an entry appears only when something it
   // describes is on it. A fixed list put "Link-local" in front of a graph that
@@ -564,7 +589,12 @@ export function NetworkTopologyPage() {
   // at a node unexplained. Reading the rendered nodes and edges keeps both
   // honest without a list to remember to update.
   const legend = useMemo(() => {
-    const kinds = new Set(nodes.map(n => (n.data as TopologyNode).kind))
+    const shown = nodes.map(n => n.data as TopologyNode)
+    const kinds = new Set<string>(shown.map(n => n.kind))
+    // An address outside the cluster is one of two things in the legend.
+    kinds.delete('external')
+    if (shown.some(n => n.kind === 'external' && !n.network)) kinds.add('external')
+    if (shown.some(n => n.network)) kinds.add('internal')
     const colours = new Set(
       edges.filter(e => !(e.data as EdgeVisualData | undefined)?.blocked)
         .map(e => (e.data as EdgeVisualData | undefined)?.color)
@@ -575,6 +605,7 @@ export function NetworkTopologyPage() {
         { kind: 'node', label: 'Node', swatch: 'border-blue-400 bg-blue-50' },
         { kind: 'linklocal', label: 'Link-local', swatch: 'border-slate-400 bg-slate-100' },
         { kind: 'external', label: 'External', swatch: 'border-amber-400 bg-amber-50' },
+        { kind: 'internal', label: 'Internal network', swatch: 'border-teal-400 bg-teal-50' },
       ] as const).filter(c => kinds.has(c.kind)),
       // An edge takes the colour of what it points at, so the label names the
       // destination — otherwise it reads as a second entry for the same thing.
@@ -582,7 +613,8 @@ export function NetworkTopologyPage() {
         { colour: '#6366f1', label: 'to Pod / Node' },
         { colour: '#64748b', label: 'to Link-local' },
         { colour: '#f59e0b', label: 'to External' },
-      ] as const).filter(a => colours.has(a.colour)),
+        { colour: INTERNAL_COLOUR, label: 'to Internal network' },
+      ]).filter(a => colours.has(a.colour)),
       exposed: nodes.some(n => ((n.data as TopologyNode).exposures?.length ?? 0) > 0),
       quarantined: nodes.some(n => (n.data as TopologyNode).quarantined),
       vulnerable: nodes.some(n => ((n.data as TopologyNode).criticalVulns ?? 0) > 0),
@@ -663,6 +695,15 @@ export function NetworkTopologyPage() {
           <SelectContent>
             <SelectGroup>
               {RANGES.map(r => <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>)}
+            </SelectGroup>
+          </SelectContent>
+        </Select>
+        <Select value={traffic} onValueChange={v => setTraffic(v as TrafficFilter)}>
+          <SelectTrigger className="h-8 w-56 text-sm" aria-label="Traffic"><SelectValue /></SelectTrigger>
+          <SelectContent>
+            <SelectGroup>
+              {TRAFFIC_FILTERS.filter(f => !f.split || hasInternal || f.value === traffic).map(f =>
+                <SelectItem key={f.value} value={f.value}>{f.label}</SelectItem>)}
             </SelectGroup>
           </SelectContent>
         </Select>
@@ -882,7 +923,7 @@ export function NetworkTopologyPage() {
             >
               <Background gap={16} size={1} />
               <Controls />
-              <MiniMap nodeColor={n => MINIMAP_COLOUR[n.type as TopologyNode['kind']] ?? MINIMAP_COLOUR.pod} />
+              <MiniMap nodeColor={n => (n.data as { network?: string }).network ? INTERNAL_COLOUR : MINIMAP_COLOUR[n.type as TopologyNode['kind']] ?? MINIMAP_COLOUR.pod} />
             </ReactFlow>
           )}
         </div>
@@ -1010,7 +1051,7 @@ export function NetworkTopologyPage() {
                         )}
                         {selectedNode.extInbound && !(selectedNode.exposures?.length) && (
                           <div className="mt-1 rounded bg-red-50 px-2 py-1.5 text-[11px] font-medium text-red-600">
-                            ⚠ Receiving external traffic without any declared exposure path
+                            ⚠ Receiving {selectedNode.extInboundInternal ? 'traffic from an internal network' : 'external traffic'} without any declared exposure path
                           </div>
                         )}
                       </>
@@ -1031,6 +1072,12 @@ export function NetworkTopologyPage() {
                       <div>
                         <span className="text-muted-foreground">IP Address</span>
                         <div className="mt-0.5 font-mono font-medium">{selectedNode.label}</div>
+                      </div>
+                    )}
+                    {selectedNode.network && (
+                      <div>
+                        <span className="text-muted-foreground">Internal Network</span>
+                        <div className="mt-0.5 font-medium">{selectedNode.network}</div>
                       </div>
                     )}
                     {selectedNode.kind === 'linklocal' && (

@@ -7,6 +7,9 @@ export interface PolicyTemplate {
   custom?: boolean  // user-created templates
   // Which kind of policy it makes. The ones built in are all tracing policies.
   category?: 'tracing' | 'network' | 'admission'
+  // The kind of network policy a cluster must have for this one to be of any
+  // use there. A template the cluster cannot create is not offered on it.
+  needs?: 'cilium' | 'kubernetes'
 }
 
 
@@ -213,6 +216,38 @@ spec:
         - "/var/log"
         - "/dev/log"
         - "/root/.ssh"
+`,
+  },
+  {
+    id: 'dns-visibility',
+    name: 'DNS Visibility',
+    description: 'Show what every pod looks up on the Network Topology. Blocks nothing.',
+    tags: ['cluster-wide', 'dns', 'monitoring'],
+    category: 'network',
+    // Hubble knows a lookup only where Cilium's DNS proxy handles it, and the
+    // proxy handles it only for pods a policy with a DNS rule selects. A
+    // cluster on the flow agents reads lookups off the wire and needs none.
+    needs: 'cilium',
+    yaml: `apiVersion: cilium.io/v2
+kind: CiliumClusterwideNetworkPolicy
+metadata:
+  name: dns-visibility
+spec:
+  endpointSelector: {}
+  enableDefaultDeny:
+    egress: false
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - port: "53"
+              protocol: ANY
+          rules:
+            dns:
+              - matchPattern: "*"
 `,
   },
 ]

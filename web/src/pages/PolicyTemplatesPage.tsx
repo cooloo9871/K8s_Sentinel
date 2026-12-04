@@ -14,7 +14,7 @@ import {
 import { YamlEditor } from '../components/YamlEditor'
 import { useNavigate } from 'react-router-dom'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
-import { policyApi, templateApi, clusterApi, type CustomTemplatePayload, type TemplateCategory } from '../api/client'
+import { policyApi, templateApi, cnpApi, clusterApi, type CustomTemplatePayload, type TemplateCategory } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { POLICY_TEMPLATES, type PolicyTemplate } from '../data/policyTemplates'
@@ -81,7 +81,17 @@ export function PolicyTemplatesPage() {
 
   useEffect(() => { loadCustom() }, [loadCustom])
 
-  const allTemplates = [...POLICY_TEMPLATES, ...customTemplates]
+  // Which kinds of network policy this cluster has, for the built-in
+  // templates that are of one kind only. Unknown until asked, and a template
+  // that needs one is not shown before then.
+  const [networkKinds, setNetworkKinds] = useState<Partial<Record<string, boolean>>>({})
+  const seesNetwork = can('network', 'view')
+  useEffect(() => {
+    if (!seesNetwork) return
+    cnpApi.list().then(res => setNetworkKinds(res.kinds ?? {})).catch(() => {})
+  }, [seesNetwork])
+
+  const allTemplates = [...POLICY_TEMPLATES.filter(t => !t.needs || networkKinds[t.needs]), ...customTemplates]
     .filter(t => (t.category ?? 'tracing') === category)
 
   // Search & filter

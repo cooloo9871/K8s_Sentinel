@@ -132,6 +132,7 @@ var actionLabels = map[string]string{
 	"POST /api/registries/test":                "Test registry filters",
 	"PUT /api/admission-events/retention":      "Set admission event retention",
 	"PUT /api/network-topology/retention":      "Set topology history retention",
+	"PUT /api/settings/internal-networks":      "Set internal networks",
 }
 
 // auditTarget names what was acted on: the URL params when the route carries

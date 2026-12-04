@@ -55,3 +55,41 @@ export function hideQuietDeleted<
     edges: edges.filter(e => !hidden.has(e.source) && !hidden.has(e.target)),
   }
 }
+
+// Which way a connection crosses the cluster's edge. An address outside the
+// cluster is the internet's unless it is in one of the internal networks the
+// settings list, and the two are asked for apart where that matters.
+export type TrafficFilter =
+  | 'all' | 'inbound' | 'inbound-internet' | 'inbound-internal'
+  | 'outbound' | 'outbound-internet' | 'outbound-internal' | 'cluster'
+
+// split: an entry that tells the internet from the internal networks.
+export const TRAFFIC_FILTERS: { value: TrafficFilter; label: string; split?: boolean }[] = [
+  { value: 'all', label: 'All traffic' },
+  { value: 'inbound', label: 'Inbound' },
+  { value: 'inbound-internet', label: 'Inbound from internet', split: true },
+  { value: 'inbound-internal', label: 'Inbound from internal networks', split: true },
+  { value: 'outbound', label: 'Outbound' },
+  { value: 'outbound-internet', label: 'Outbound to internet', split: true },
+  { value: 'outbound-internal', label: 'Outbound to internal networks', split: true },
+  { value: 'cluster', label: 'Within the cluster' },
+]
+
+export function filterByTraffic<
+  N extends { id: string; kind: string; network?: string },
+  E extends { source: string; target: string },
+>(nodes: N[], edges: E[], filter: TrafficFilter): E[] {
+  if (filter === 'all') return edges
+  const byId = new Map(nodes.map(n => [n.id, n]))
+  const outside = (id: string) => byId.get(id)?.kind === 'external'
+  const [direction, where] = filter.split('-')
+  return edges.filter(e => {
+    const from = outside(e.source), to = outside(e.target)
+    if (direction === 'cluster') return !from && !to
+    // The end that is outside the cluster, for a connection the right way.
+    const far = direction === 'inbound' ? (from && !to && e.source) : (to && !from && e.target)
+    if (!far) return false
+    if (!where) return true
+    return (where === 'internal') === !!byId.get(far)?.network
+  })
+}

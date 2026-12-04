@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { hideQuietDeleted, hideSystemNamespace } from './topologyScope'
+import { filterByTraffic, hideQuietDeleted, hideSystemNamespace, type TrafficFilter } from './topologyScope'
 
 const pod = (namespace: string, name: string) => ({ id: `${namespace}/${name}`, kind: 'pod', namespace })
 const node = (ip: string) => ({ id: `node:${ip}`, kind: 'node', namespace: '' })
@@ -68,5 +68,35 @@ describe('hideQuietDeleted', () => {
   it('leaves a graph with no deleted pods as it is', () => {
     const liveNodes = nodes.filter(n => !n.gone)
     expect(hideQuietDeleted(liveNodes, [edges[3]])).toEqual({ nodes: liveNodes, edges: [edges[3]] })
+  })
+})
+
+describe('filterByTraffic', () => {
+  const nodes = [
+    { id: 'shop/web', kind: 'pod' }, { id: 'shop/api', kind: 'pod' }, { id: 'node:10.0.0.5', kind: 'node' },
+    { id: 'ext:8.8.8.8', kind: 'external' }, { id: 'ext:192.168.1.7', kind: 'external', network: 'Office' },
+  ]
+  const edges = [
+    { source: 'ext:8.8.8.8', target: 'shop/web' },
+    { source: 'ext:192.168.1.7', target: 'shop/web' },
+    { source: 'shop/web', target: 'shop/api' },
+    { source: 'node:10.0.0.5', target: 'shop/api' },
+    { source: 'shop/api', target: 'ext:8.8.8.8' },
+    { source: 'shop/api', target: 'ext:192.168.1.7' },
+  ]
+  const kept = (f: TrafficFilter) => filterByTraffic(nodes, edges, f).map(e => edges.indexOf(e))
+
+  it('tells in from out from neither', () => {
+    expect(kept('all')).toEqual([0, 1, 2, 3, 4, 5])
+    expect(kept('inbound')).toEqual([0, 1])
+    expect(kept('outbound')).toEqual([4, 5])
+    expect(kept('cluster')).toEqual([2, 3])
+  })
+
+  it('tells the internet from the internal networks', () => {
+    expect(kept('inbound-internet')).toEqual([0])
+    expect(kept('inbound-internal')).toEqual([1])
+    expect(kept('outbound-internet')).toEqual([4])
+    expect(kept('outbound-internal')).toEqual([5])
   })
 })

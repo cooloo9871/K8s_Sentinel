@@ -252,6 +252,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/users", listUsersHandler(cfg.Users))
 			r.Get("/api/roles", listRolesHandler(cfg.Roles, cfg.Users))
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
+			r.Get("/api/settings/internal-networks", getInternalNetworks(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaSystem, manage), audited)
 				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles))
@@ -265,6 +266,7 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
 				r.Put("/api/network-topology/retention", setTopologyHistoryConfig(cfg.Store))
+				r.Put("/api/settings/internal-networks", setInternalNetworks(cfg.Store))
 			})
 		})
 	})

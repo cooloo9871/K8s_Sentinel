@@ -27,6 +27,7 @@ import { QuarantinePage } from './pages/QuarantinePage'
 import { CNPPage } from './pages/CNPPage'
 import { RsyslogPage } from './pages/RsyslogPage'
 import { SecurityRetentionPage } from './pages/SecurityRetentionPage'
+import { InternalNetworksPage } from './pages/InternalNetworksPage'
 import { AuditLogPage } from './pages/AuditLogPage'
 import { NetworkTopologyPage } from './pages/NetworkTopologyPage'
 import { VulnerabilitiesPage } from './pages/VulnerabilitiesPage'
@@ -97,6 +98,7 @@ function AppRoutes() {
           <Route path="/security/rsyslog/new" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/:id/edit" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/settings/retention" element={page('system', <SecurityRetentionPage />, true)} />
+          <Route path="/settings/networks" element={page('system', <InternalNetworksPage />, true)} />
           <Route path="/settings/audit" element={page('system', <AuditLogPage />, true)} />
           <Route path="/security/admission" element={page('events', <AdmissionEventsPage />)} />
           <Route path="/policies/admission" element={page('admission', <VAPPage />)} />

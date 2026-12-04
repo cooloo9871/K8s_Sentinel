@@ -67,6 +67,8 @@ type Store struct {
 	// Every connection by the hour, on disk; see topo_history.go. Unset until
 	// StartTopologyHistory, and then a *topoHistory.
 	topoHistory atomic.Value
+	// Address ranges outside the cluster that are the organisation's own.
+	internalNets internalNetworks
 	// What the flow agents report, on its way to the flow stream.
 	agentFlows chan CiliumFlow
 	// What takes the audit forwarders' posts; see SetAuditHandler.

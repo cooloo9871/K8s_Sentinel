@@ -363,6 +363,15 @@ export const topologyRetentionApi = {
     api.put('/network-topology/retention', cfg).then((r) => r.data),
 }
 
+export interface InternalNetwork { name: string; cidr: string }
+
+export const internalNetworksApi = {
+  get: (): Promise<{ networks: InternalNetwork[] }> =>
+    api.get('/settings/internal-networks').then((r) => r.data),
+  set: (networks: InternalNetwork[]): Promise<{ networks: InternalNetwork[] }> =>
+    api.put('/settings/internal-networks', { networks }).then((r) => r.data),
+}
+
 export const templateApi = {
   list: (): Promise<{ templates: CustomTemplatePayload[] }> =>
     api.get('/templates').then((r) => r.data),
