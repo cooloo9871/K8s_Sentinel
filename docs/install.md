@@ -580,6 +580,8 @@ quarantine label; everything else is read-only.
 | `traefik.io`, `traefik.containo.us` | `ingressroutes`, `ingressroutetcps`, `ingressrouteudps` | get, list |
 | `projectcontour.io` | `httpproxies` | get, list |
 | `route.openshift.io` | `routes` | get, list |
+| `config.openshift.io` | `networks` | get |
+| `networking.k8s.io` | `servicecidrs` | get, list |
 | `networking.istio.io` | `virtualservices`, `gateways` | get, list |
 | `apps` | `replicasets`, `deployments`, `daemonsets`, `statefulsets` | get, list |
 | `aquasecurity.github.io` | `vulnerabilityreports` | get, list |

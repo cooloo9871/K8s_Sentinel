@@ -48,6 +48,10 @@ type CiliumFlow struct {
 	// Metadata
 	NodeName string `json:"nodeName"`
 	IsReply  bool   `json:"isReply"`
+	// The answer to a connection request, let through: the SYN+ACK of a TCP
+	// handshake. It is the proof that the request before it was not dropped
+	// anywhere on the way.
+	Answered bool `json:"-"`
 	// Whether Cilium identified the source as outside the cluster. Kept because
 	// the address cannot be trusted to say so: inbound NodePort traffic forwarded
 	// across nodes is SNATed to the ingress node's cilium_host, so the IP looks
@@ -256,6 +260,10 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 				TCP *struct {
 					SrcPort uint32 `json:"source_port"`
 					DstPort uint32 `json:"destination_port"`
+					Flags   struct {
+						SYN bool `json:"SYN"`
+						ACK bool `json:"ACK"`
+					} `json:"flags"`
 				} `json:"TCP"`
 				UDP *struct {
 					SrcPort uint32 `json:"source_port"`
@@ -364,6 +372,7 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 		flow.Protocol = "TCP"
 		flow.SrcPort = f.L4.TCP.SrcPort
 		flow.DstPort = f.L4.TCP.DstPort
+		flow.Answered = flow.IsReply && flow.Verdict == "allowed" && f.L4.TCP.Flags.SYN && f.L4.TCP.Flags.ACK
 	} else if f.L4.UDP != nil {
 		flow.Protocol = "UDP"
 		flow.SrcPort = f.L4.UDP.SrcPort
@@ -487,6 +496,10 @@ type CiliumTopoEntry struct {
 	// The kubelet's probe of the destination. Worked out for the history
 	// while the pod still exists; the live graph works it out when it is read.
 	HealthProbe bool
+	// On a denial: when a connection the same way, to the same port, was last
+	// answered. Later than LastSeen, the denial is over. Not kept in the
+	// history, where a denial stays what it was.
+	Answered time.Time `json:"-"`
 }
 
 // SynthesizePolicyDenyEvent converts a Cilium network policy denial into a

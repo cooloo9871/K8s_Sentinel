@@ -221,6 +221,15 @@ rules:
   - apiGroups: ["route.openshift.io"]
     resources: ["routes"]
     verbs: ["get", "list"]
+  # Where the pod and Service address ranges are read from: OpenShift's network
+  # configuration, and the API server's ServiceCIDR objects where it has them.
+  # They fill ${PODCIDR} and ${SVCCIDR} in a network policy.
+  - apiGroups: ["config.openshift.io"]
+    resources: ["networks"]
+    verbs: ["get"]
+  - apiGroups: ["networking.k8s.io"]
+    resources: ["servicecidrs"]
+    verbs: ["get", "list"]
   - apiGroups: ["networking.istio.io"]
     resources: ["virtualservices", "gateways"]
     verbs: ["get", "list"]

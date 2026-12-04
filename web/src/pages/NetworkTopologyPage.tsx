@@ -18,7 +18,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { formatTWTime } from '../utils/time'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
-import { hideSystemNamespace } from '../utils/topologyScope'
+import { hideQuietDeleted, hideSystemNamespace } from '../utils/topologyScope'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -394,6 +394,9 @@ export function NetworkTopologyPage() {
   // The live graph, or a stretch of the past read from what was kept.
   const [range, setRange] = useState<string>('live')
   const live = range === 'live'
+  // A week holds every pod a Job ever made, each a node of its own. The ones
+  // that were refused something stay; the rest are a click away.
+  const [showDeleted, setShowDeleted] = useState(false)
   // Shared by the graph and the detail panel, so the panel never lists a
   // connection the graph is not drawing.
   const isVisibleEdge = useCallback((e: TopologyEdge) =>
@@ -464,9 +467,12 @@ export function NetworkTopologyPage() {
     // Hide kube-system unless the user explicitly filters to it. A workload's
     // DNS lookups stay, with the DNS pod they went to.
     const effectiveHide = hideSystem && !nsFilter.includes('kube-system')
-    const { nodes: scopedNodes, edges: scopedEdges } = effectiveHide
+    const { nodes: sysNodes, edges: sysEdges } = effectiveHide
       ? hideSystemNamespace(rawNodes, visibleEdges)
       : { nodes: rawNodes, edges: visibleEdges }
+    const { nodes: scopedNodes, edges: scopedEdges } = showDeleted
+      ? { nodes: sysNodes, edges: sysEdges }
+      : hideQuietDeleted(sysNodes, sysEdges)
 
     // "Primary" nodes: pods matching the filter criteria.
     // Every other kind is pulled in by a connection to a primary node rather
@@ -550,7 +556,7 @@ export function NetworkTopologyPage() {
         ?? filteredEdges.find(e => e.source === prev.source && e.target === prev.target)
         ?? null
     })
-  }, [rawNodes, rawEdges, nsFilter, podSearch, hideSystem, isVisibleEdge, exposedOnly, setNodes, setEdges])
+  }, [rawNodes, rawEdges, nsFilter, podSearch, hideSystem, showDeleted, isVisibleEdge, exposedOnly, setNodes, setEdges])
 
   // The legend describes the canvas, so an entry appears only when something it
   // describes is on it. A fixed list put "Link-local" in front of a graph that
@@ -687,7 +693,7 @@ export function NetworkTopologyPage() {
             <Button variant="outline" size="sm" className="h-8 text-sm font-normal">
               <IconAdjustmentsHorizontal size={14} className="mr-1.5" />
               View
-              {(hideSystem || hideProbes || exposedOnly) && (
+              {(hideSystem || hideProbes || exposedOnly || (!live && !showDeleted)) && (
                 <span className="ml-1.5 size-1.5 rounded-full bg-primary" />
               )}
             </Button>
@@ -698,7 +704,8 @@ export function NetworkTopologyPage() {
               { label: 'Hide health probes', checked: hideProbes, set: setHideProbes },
               { label: 'Exposed only', checked: exposedOnly, set: setExposedOnly },
               { label: 'Auto refresh', checked: autoRefresh, set: setAutoRefresh },
-            ] as const).map(o => (
+              ...(live ? [] : [{ label: 'Show deleted pods', checked: showDeleted, set: setShowDeleted }]),
+            ]).map(o => (
               <label
                 key={o.label}
                 className="flex cursor-pointer select-none items-center gap-2 rounded-sm px-2 py-1.5 text-sm hover:bg-accent"

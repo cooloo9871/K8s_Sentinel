@@ -44,7 +44,9 @@ func sameViolation(a, b Event) bool {
 		a.Name == b.Name &&
 		a.InvolvedName == b.InvolvedName &&
 		a.Operation == b.Operation &&
-		a.Source == b.Source
+		a.Source == b.Source &&
+		// A request refused and one let through with a warning are two outcomes.
+		a.Severity == b.Severity
 }
 
 func parseTime(s string) (time.Time, error) {

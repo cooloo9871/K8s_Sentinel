@@ -25,3 +25,25 @@ func TestCiliumPoolIsThePodRangeOnlyWhenCiliumAllocates(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenShiftNetworkRanges(t *testing.T) {
+	network := func(section string) map[string]interface{} {
+		return map[string]interface{}{section: map[string]interface{}{
+			"clusterNetwork": []interface{}{
+				map[string]interface{}{"cidr": "10.128.0.0/14", "hostPrefix": int64(23)},
+				map[string]interface{}{"cidr": "fd01::/48", "hostPrefix": int64(64)},
+			},
+			"serviceNetwork": []interface{}{"172.30.0.0/16"},
+		}}
+	}
+	// From status, and from spec while there is no status yet.
+	for _, section := range []string{"status", "spec"} {
+		pods, services := openshiftNetworkCIDRs(network(section))
+		if strings.Join(pods, ",") != "10.128.0.0/14,fd01::/48" || strings.Join(services, ",") != "172.30.0.0/16" {
+			t.Errorf("%s: pods %v services %v", section, pods, services)
+		}
+	}
+	if pods, services := openshiftNetworkCIDRs(map[string]interface{}{}); len(pods)+len(services) != 0 {
+		t.Errorf("an empty object gave %v %v", pods, services)
+	}
+}

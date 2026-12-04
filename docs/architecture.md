@@ -265,6 +265,21 @@ handshake is still noted, so those later records are read the right way round.
 What goes with it is every attempt nobody answered: a closed port, a host that
 is not there. Hubble's flows do not pass through here.
 
+**A denial ends when the same connection is answered.** On the live graph a pair
+stays red for two minutes after its last drop, because a refused request (L7)
+rides a connection that is allowed all along. For a denied connection that wait
+is not needed once there is proof the policy has stopped refusing: the SYN+ACK
+of a handshake, coming back from the destination on the same port. That reply
+draws nothing; it is noted on the denial (`markAnswered`), and a denial answered
+later than it was last seen is left out of the live graph. A request seen
+leaving the pod is no such proof, since it is seen whether or not it is dropped
+further on. Refused requests, UDP and the history keep the rules they had.
+
+**The network's own chatter is not drawn.** Flows to or from an unspecified,
+multicast, broadcast or IPv6 link-local address (neighbour discovery, router
+adverts) are left out of the topology on both paths. On Cilium they arrived as
+drops and stood on the graph as red edges no policy had made.
+
 ### 3.27 Audit forwarders: admission events without a webhook
 
 Admission Events are complete only with the API server's audit log

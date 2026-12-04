@@ -371,6 +371,12 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 			staleKeys = append(staleKeys, e.Key)
 			continue
 		}
+		// A denial is over the moment the same connection is answered: the
+		// policy that refused it no longer does. Not a refused request, which
+		// is refused on a connection that is answered all along.
+		if !history && e.Verdict == "dropped" && e.L7Type == "" && e.Answered.After(e.LastSeen) {
+			continue
+		}
 		srcID, srcNode := resolveID(e.SrcPod, e.SrcNs, e.SrcIP, e.SrcIsWorld)
 		if srcID == "" {
 			continue // skip: node-internal IP (cilium_host etc.)

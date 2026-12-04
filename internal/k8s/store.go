@@ -262,6 +262,40 @@ func (s *Store) broadcastCilium(f CiliumFlow) {
 const ciliumTopoWindow = 15 * time.Minute
 
 // updateCiliumTopo merges a flow into the topology buffer.
+func topoEndID(ns, pod, ip string) string {
+	if pod == "" {
+		return "ext:" + ip
+	}
+	return ns + "/" + pod
+}
+
+func topoPort(p uint32) string {
+	if p == 0 {
+		return ""
+	}
+	// Collapse ephemeral client-side ports (Linux default range starts at
+	// 32768) into one bucket so the buffer doesn't grow per connection — but
+	// not the ports Sentinel itself dials to collect events, which are real
+	// server ports that happen to sit in that range.
+	port := fmt.Sprintf("%d", p)
+	if p >= 32768 && !IsMonitoringPort(port) {
+		return "dynamic"
+	}
+	return port
+}
+
+// markAnswered notes, on the denial of the connection this flow answers, that
+// the same connection has since got through. f runs from the answering end.
+func (s *Store) markAnswered(f CiliumFlow) {
+	key := topoEndID(f.DstNs, f.DstPod, f.DstIP) + "|" + topoEndID(f.SrcNs, f.SrcPod, f.SrcIP) + "|" + topoPort(f.SrcPort) + "|dropped"
+	s.ciliumTopoMu.Lock()
+	defer s.ciliumTopoMu.Unlock()
+	if entry, ok := s.ciliumTopo[key]; ok {
+		entry.Answered = time.Now()
+		s.ciliumTopo[key] = entry
+	}
+}
+
 func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	// Only store flows that are actually forwarded or dropped — skip TRACED,
 	// TRANSLATED, ERROR and other intermediate observation-point verdicts.
@@ -275,6 +309,14 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	// external traffic, falsely triggering the undeclared-exposure warning.
 	// Genuine inbound requests (world→pod) carry is_reply=false and are kept.
 	if f.IsReply {
+		if f.Answered {
+			s.markAnswered(f)
+		}
+		return
+	}
+	// Neighbour discovery, router adverts, multicast and broadcast: the
+	// network talking to itself, never a workload's connection.
+	if networkChatter(f.SrcIP) || networkChatter(f.DstIP) {
 		return
 	}
 	// An ICMP error names the reporter as the source, so an edge built from one
@@ -290,25 +332,9 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	if f.DstPod == "" && f.DstIP == "" {
 		return
 	}
-	srcID := f.SrcNs + "/" + f.SrcPod
-	if f.SrcPod == "" {
-		srcID = "ext:" + f.SrcIP
-	}
-	dstID := f.DstNs + "/" + f.DstPod
-	if f.DstPod == "" {
-		dstID = "ext:" + f.DstIP
-	}
-	port := ""
-	if f.DstPort > 0 {
-		// Collapse ephemeral client-side ports (Linux default range starts at
-		// 32768) into one bucket so the buffer doesn't grow per connection — but
-		// not the ports Sentinel itself dials to collect events, which are real
-		// server ports that happen to sit in that range.
-		port = fmt.Sprintf("%d", f.DstPort)
-		if f.DstPort >= 32768 && !IsMonitoringPort(port) {
-			port = "dynamic"
-		}
-	}
+	srcID := topoEndID(f.SrcNs, f.SrcPod, f.SrcIP)
+	dstID := topoEndID(f.DstNs, f.DstPod, f.DstIP)
+	port := topoPort(f.DstPort)
 	// The verdict is part of the identity. Leaving it out let a later allowed
 	// flow overwrite a denial in place, turning a blocked edge green on the
 	// graph while the policy was still denying — and it made the handler's

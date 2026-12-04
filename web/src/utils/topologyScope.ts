@@ -38,3 +38,20 @@ export function hideSystemNamespace<N extends ScopedNode, E extends ScopedEdge>(
     edges: keptEdges,
   }
 }
+
+// What the history shows of pods that no longer exist, until asked for all of
+// them: those a connection was refused to or from. Looking back for a refusal
+// is what the history is for, and every other deleted pod, one per run of
+// every Job, is what makes a week too much to draw.
+export function hideQuietDeleted<
+  N extends { id: string; gone?: boolean },
+  E extends { source: string; target: string; blocked?: boolean },
+>(nodes: N[], edges: E[]): { nodes: N[]; edges: E[] } {
+  const refused = new Set(edges.filter(e => e.blocked).flatMap(e => [e.source, e.target]))
+  const hidden = new Set(nodes.filter(n => n.gone && !refused.has(n.id)).map(n => n.id))
+  if (hidden.size === 0) return { nodes, edges }
+  return {
+    nodes: nodes.filter(n => !hidden.has(n.id)),
+    edges: edges.filter(e => !hidden.has(e.source) && !hidden.has(e.target)),
+  }
+}

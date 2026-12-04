@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { hideSystemNamespace } from './topologyScope'
+import { hideQuietDeleted, hideSystemNamespace } from './topologyScope'
 
 const pod = (namespace: string, name: string) => ({ id: `${namespace}/${name}`, kind: 'pod', namespace })
 const node = (ip: string) => ({ id: `node:${ip}`, kind: 'node', namespace: '' })
@@ -43,5 +43,30 @@ describe('hideSystemNamespace', () => {
   it('knows a lookup by its protocol as well as its port', () => {
     const out = hideSystemNamespace(nodes, [edge('shop/web', 'kube-system/coredns-2', 'dynamic', 'DNS')])
     expect(pairs(out.edges)).toEqual(['shop/web>kube-system/coredns-2'])
+  })
+})
+
+describe('hideQuietDeleted', () => {
+  const nodes = [
+    { id: 'shop/web' },
+    { id: 'jobs/scan-1', gone: true }, { id: 'jobs/scan-2', gone: true }, { id: 'jobs/scan-3', gone: true },
+    { id: 'ext:1.1.1.1' },
+  ]
+  const edges = [
+    { source: 'jobs/scan-1', target: 'ext:1.1.1.1' },
+    { source: 'jobs/scan-2', target: 'shop/web', blocked: true },
+    { source: 'shop/web', target: 'jobs/scan-3', blocked: true },
+    { source: 'shop/web', target: 'ext:1.1.1.1' },
+  ]
+
+  it('keeps a deleted pod only where a connection was refused', () => {
+    const out = hideQuietDeleted(nodes, edges)
+    expect(out.nodes.map(n => n.id)).toEqual(['shop/web', 'jobs/scan-2', 'jobs/scan-3', 'ext:1.1.1.1'])
+    expect(out.edges).toEqual(edges.slice(1))
+  })
+
+  it('leaves a graph with no deleted pods as it is', () => {
+    const liveNodes = nodes.filter(n => !n.gone)
+    expect(hideQuietDeleted(liveNodes, [edges[3]])).toEqual({ nodes: liveNodes, edges: [edges[3]] })
   })
 })

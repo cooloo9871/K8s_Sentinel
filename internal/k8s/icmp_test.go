@@ -1,6 +1,10 @@
 package k8s
 
-import "testing"
+import (
+	"fmt"
+	"testing"
+	"time"
+)
 
 // The payload Cilium produced for the flow this fix exists for:
 //
@@ -99,5 +103,64 @@ func TestTCPIsNeverAnICMPError(t *testing.T) {
 	}
 	if (CiliumFlow{Protocol: "UDP"}).IsICMPError() {
 		t.Error("a UDP flow was classified as an ICMP error")
+	}
+}
+
+func hubbleTCP(verdict, srcPod, srcIP, dstPod, dstIP string, sport, dport int, reply bool, flags string) CiliumFlow {
+	f, _ := parseCiliumFlow(fmt.Sprintf(`{"flow":{"verdict":%q,
+	"IP":{"source":%q,"destination":%q},
+	"l4":{"TCP":{"source_port":%d,"destination_port":%d,"flags":{%s}}},
+	"source":{"namespace":"demo","pod_name":%q},
+	"destination":{"namespace":"demo","pod_name":%q},
+	"is_reply":%v},"node_name":"w1"}`, verdict, srcIP, dstIP, sport, dport, flags, srcPod, dstPod, reply))
+	return f
+}
+
+// The answer to a handshake is the proof that a denied connection now gets
+// through. Nothing less is: a request is seen leaving the pod whether or not
+// it is dropped further on.
+func TestAnAnsweredHandshakeIsNotedOnTheDenial(t *testing.T) {
+	store := NewStore(nil, nil, nil, "")
+	answered := func() bool {
+		for _, e := range store.ListCiliumTopoEntries() {
+			if e.Verdict == "dropped" {
+				return e.Answered.After(e.LastSeen)
+			}
+		}
+		t.Fatal("no denial in the buffer")
+		return false
+	}
+	store.updateCiliumTopo(hubbleTCP("DROPPED", "client", "10.0.1.5", "web", "10.0.1.9", 41000, 80, false, `"SYN":true`))
+	// The request seen leaving, and a reply that is no handshake.
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "client", "10.0.1.5", "web", "10.0.1.9", 41000, 80, false, `"SYN":true`))
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "web", "10.0.1.9", "client", "10.0.1.5", 80, 41000, true, `"ACK":true`))
+	// A handshake answered on another port.
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "web", "10.0.1.9", "client", "10.0.1.5", 8080, 41000, true, `"SYN":true,"ACK":true`))
+	if answered() {
+		t.Fatal("the denial was taken for answered by something that is no answer to it")
+	}
+	time.Sleep(time.Millisecond)
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "web", "10.0.1.9", "client", "10.0.1.5", 80, 41000, true, `"SYN":true,"ACK":true`))
+	if !answered() {
+		t.Error("the answered handshake was not noted on the denial")
+	}
+	if n := len(store.ListCiliumTopoEntries()); n != 2 {
+		t.Errorf("%d entries, want the denial and the request: a reply draws nothing", n)
+	}
+}
+
+// Seen on a Cilium cluster as some twenty red edges nobody's policy made.
+func TestNeighbourDiscoveryIsNotDrawn(t *testing.T) {
+	store := NewStore(nil, nil, nil, "")
+	for _, pair := range [][2]string{{"::", "ff02::16"}, {"fe80::1", "ff02::2"}, {"10.0.1.5", "224.0.0.251"}, {"10.0.1.5", "255.255.255.255"}} {
+		store.updateCiliumTopo(CiliumFlow{Verdict: "dropped", SrcIP: pair[0], DstIP: pair[1], Protocol: "ICMPv6"})
+	}
+	if entries := store.ListCiliumTopoEntries(); len(entries) != 0 {
+		t.Errorf("drawn: %+v", entries)
+	}
+	// The cloud metadata address is link-local and is a workload's connection.
+	store.updateCiliumTopo(CiliumFlow{Verdict: "allowed", SrcNs: "demo", SrcPod: "client", DstIP: "169.254.169.254", DstPort: 80, Protocol: "TCP"})
+	if len(store.ListCiliumTopoEntries()) != 1 {
+		t.Error("the metadata address was dropped with the chatter")
 	}
 }

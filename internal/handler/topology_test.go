@@ -452,3 +452,43 @@ func TestHistoryKeepsDeletedPodsAndPastDenials(t *testing.T) {
 		t.Errorf("live graph has %d edges, want the deleted pod dropped", len(got.Edges))
 	}
 }
+
+// A pod released from quarantine connects again at once. The denial is seconds
+// old, and without this it stayed on the graph for two more minutes.
+func TestADenialEndsWhenTheSameConnectionIsAnswered(t *testing.T) {
+	now := time.Now()
+	denied := entry("b", "dropped", now.Add(-10*time.Second))
+	denied.Answered = now.Add(-2 * time.Second)
+	resp := build(t, []k8s.CiliumTopoEntry{entry("a", "allowed", now.Add(-2*time.Second)), denied})
+	if e := findEdge(resp, "demo/client", "demo/server"); e == nil || e.Blocked {
+		t.Errorf("edge = %+v, want the answered connection", e)
+	}
+	requireOneEdge(t, resp)
+
+	// Dropped again after the answer: the denial is back.
+	denied.LastSeen = now.Add(-1 * time.Second)
+	resp = build(t, []k8s.CiliumTopoEntry{entry("a", "allowed", now.Add(-2*time.Second)), denied})
+	if e := findEdge(resp, "demo/client", "demo/server"); e == nil || !e.Blocked {
+		t.Errorf("edge = %+v, want the denial that came after the answer", e)
+	}
+
+	// A refused request rides a connection that is answered all along.
+	denied.LastSeen, denied.L7Type = now.Add(-10*time.Second), "HTTP"
+	resp = build(t, []k8s.CiliumTopoEntry{entry("a", "allowed", now.Add(-2*time.Second)), denied})
+	if e := findEdge(resp, "demo/client", "demo/server"); e == nil || !e.Blocked {
+		t.Errorf("edge = %+v, want the refused request", e)
+	}
+
+	// Another port of the same pair, still refused, keeps the pair red.
+	denied.L7Type = ""
+	other := entry("c", "dropped", now.Add(-5*time.Second))
+	other.Port = "9999"
+	resp = build(t, []k8s.CiliumTopoEntry{entry("a", "allowed", now.Add(-2*time.Second)), denied, other})
+	e := findEdge(resp, "demo/client", "demo/server")
+	if e == nil || !e.Blocked {
+		t.Fatalf("edge = %+v, want the port still refused", e)
+	}
+	if len(e.Ports) != 1 || e.Ports[0].Port != "9999" {
+		t.Errorf("ports = %+v, want only the one still refused", e.Ports)
+	}
+}

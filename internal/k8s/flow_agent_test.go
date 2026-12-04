@@ -354,3 +354,16 @@ func TestAnUnansweredSYNIsNoConnection(t *testing.T) {
 		t.Error("a UDP record was not kept")
 	}
 }
+
+func TestTheAgentsHandshakeAnswerIsMarked(t *testing.T) {
+	tr, now := newFlowTranslator(), time.Now()
+	r := tcpRecord(tcpSYNACK | tcpACK)
+	r.Network.SrcAddr, r.Network.DstAddr = r.Network.DstAddr, r.Network.SrcAddr
+	r.Transport.SrcPort, r.Transport.DstPort = 80, 41000
+	if f, ok := tr.translate(r, testIPs, testNodes, now); !ok || !f.IsReply || !f.Answered {
+		t.Errorf("the answer to a handshake = %+v %v, want a reply marked answered", f, ok)
+	}
+	if f, _ := tr.translate(tcpRecord(tcpACK|0x08), testIPs, testNodes, now); f.Answered {
+		t.Error("packets from the opening end were taken for an answer")
+	}
+}

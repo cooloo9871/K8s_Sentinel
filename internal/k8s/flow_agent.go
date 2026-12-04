@@ -157,6 +157,14 @@ func (t *flowTranslator) isReply(proto uint32, src, dst string, srcPort, dstPort
 	return srcPort != 0 && dstPort != 0 && srcPort < dstPort
 }
 
+// networkChatter reports whether an address is one only the network's own
+// housekeeping uses: unspecified, multicast, broadcast, or IPv6 link-local.
+func networkChatter(addr string) bool {
+	ip := net.ParseIP(addr)
+	return ip != nil && (ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
+		(ip.To4() == nil && ip.IsLinkLocalUnicast()))
+}
+
 // unansweredSYN reports whether the flags of a record are those of a SYN and
 // nothing after it.
 func unansweredSYN(flags uint32) bool {
@@ -218,12 +226,8 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	}
 	// Neighbour discovery, router adverts, multicast and broadcast: the
 	// network talking to itself, never a workload's connection.
-	for _, a := range []string{src, dst} {
-		ip := net.ParseIP(a)
-		if ip.IsUnspecified() || ip.IsMulticast() || ip.Equal(net.IPv4bcast) ||
-			(ip.To4() == nil && ip.IsLinkLocalUnicast()) {
-			return CiliumFlow{}, false
-		}
+	if networkChatter(src) || networkChatter(dst) {
+		return CiliumFlow{}, false
 	}
 	// A Service address is neither end of a connection. The same connection is
 	// reported again with the pod's address once the CNI has translated it,
@@ -302,6 +306,7 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	if proto == 6 && f.Verdict == "allowed" && unansweredSYN(r.GetFlags()) {
 		return CiliumFlow{}, false
 	}
+	f.Answered = proto == 6 && f.Verdict == "allowed" && r.GetFlags()&tcpSYNACK != 0
 
 	if r.GetDnsId() != 0 || r.GetDnsFlags() != 0 || r.GetDnsName() != "" {
 		f.L7Type = "DNS"

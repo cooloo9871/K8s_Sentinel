@@ -229,7 +229,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
 
 - **A 15-minute window.** The graph shows what is happening now: a connection that stops falls off, and one that resumes reappears. Fifteen rather than five so a workload that only talks every few minutes does not make its edge flicker
 - **The past.** The first control on the page chooses between **Live** and a stretch of the past: the last hour, 6 hours, 24 hours, 3 or 7 days. Every connection is kept by the hour, allowed and denied alike, for as many days as **Settings → Event Retention → Network Topology** says (7 by default and at most, 1 at least). The past differs from the live graph in three ways:
-  - A pod that no longer exists is still drawn, dashed and faded, with the address it had
+  - A pod that no longer exists is still drawn, dashed and faded, with the address it had. At first only those a connection was refused to or from: every run of a Job leaves a pod of its own, and a week of them is more than a graph can show. **View → Show deleted pods** draws them all, each as itself
   - A pair that was denied at any time in the period is drawn as denied, with the policy that denied it as it was worked out at the time. Finding a refusal nobody was watching for is what looking back is for
   - It is not refreshed on its own, and a connection's detail says when it was last seen
 
@@ -392,7 +392,7 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 - ValidatingAdmissionPolicy violations, with several namespaces selectable at once and one panel for **Severity** and **Source**. The audit log alone is the default view
 - **Critical** for `Deny` (request blocked) and **Warning** for `Audit` (request allowed but recorded)
 - Sourced from Kubernetes Warning Events (no setup) or the **kube-apiserver audit webhook** (full coverage, [setup required](audit-webhook.md)). On OpenShift, where the API server cannot be given a webhook, the installers add [audit forwarders](audit-webhook.md#openshift) that read its audit log instead
-- 30-second deduplication, persisted; default 500 events with a 30-day TTL
+- 30-second deduplication, persisted; a refusal and a warning for the same object are kept apart; default 500 events with a 30-day TTL
 
 ### Audit Log
 

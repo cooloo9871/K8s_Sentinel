@@ -6,6 +6,8 @@ import (
 	"strings"
 
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 )
 
 // ClusterCIDR holds detected pod and service CIDRs and node IPs for the cluster.
@@ -89,6 +91,31 @@ func (s *Store) GetClusterCIDR(ctx context.Context) ClusterCIDR {
 		}
 	}
 
+	// ── 3a. OpenShift's network configuration ────────────────────────────────
+	// Its control plane does not run as pods with flags to read.
+	if len(result.PodCIDRs) == 0 || len(result.ServiceCIDRs) == 0 {
+		if cfg, err := s.client.Resource(openshiftNetworkGVR).Get(ctx, "cluster", metav1.GetOptions{}); err == nil {
+			pods, services := openshiftNetworkCIDRs(cfg.Object)
+			if len(result.PodCIDRs) == 0 {
+				result.PodCIDRs = appendUniq(result.PodCIDRs, pods...)
+			}
+			if len(result.ServiceCIDRs) == 0 {
+				result.ServiceCIDRs = appendUniq(result.ServiceCIDRs, services...)
+			}
+		}
+	}
+
+	// ── 3b. ServiceCIDR objects ──────────────────────────────────────────────
+	// What the API server allocates Service addresses from, where it says so.
+	if len(result.ServiceCIDRs) == 0 {
+		if list, err := s.client.Resource(serviceCIDRGVR).List(ctx, metav1.ListOptions{}); err == nil {
+			for _, item := range list.Items {
+				cidrs, _, _ := unstructured.NestedStringSlice(item.Object, "spec", "cidrs")
+				result.ServiceCIDRs = appendUniq(result.ServiceCIDRs, cidrs...)
+			}
+		}
+	}
+
 	// ── 4. Node IPs + pod CIDR fallback ──────────────────────────────────────
 	nodes, err := s.typed.CoreV1().Nodes().List(ctx, fromCache)
 	if err == nil {
@@ -111,6 +138,32 @@ func (s *Store) GetClusterCIDR(ctx context.Context) ClusterCIDR {
 	}
 
 	return result
+}
+
+var (
+	openshiftNetworkGVR = schema.GroupVersionResource{Group: "config.openshift.io", Version: "v1", Resource: "networks"}
+	serviceCIDRGVR      = schema.GroupVersionResource{Group: "networking.k8s.io", Version: "v1", Resource: "servicecidrs"}
+)
+
+// openshiftNetworkCIDRs reads the pod and Service ranges from OpenShift's
+// Network object: the ranges in use from status, or those asked for from spec
+// while the cluster has not reported yet.
+func openshiftNetworkCIDRs(obj map[string]interface{}) (pods, services []string) {
+	for _, from := range []string{"status", "spec"} {
+		nets, _, _ := unstructured.NestedSlice(obj, from, "clusterNetwork")
+		for _, n := range nets {
+			if m, ok := n.(map[string]interface{}); ok {
+				if cidr, _ := m["cidr"].(string); cidr != "" {
+					pods = append(pods, cidr)
+				}
+			}
+		}
+		services, _, _ = unstructured.NestedStringSlice(obj, from, "serviceNetwork")
+		if len(pods) > 0 || len(services) > 0 {
+			break
+		}
+	}
+	return pods, services
 }
 
 // ciliumPoolCIDRs is the pod address range when Cilium allocates from a pool of
