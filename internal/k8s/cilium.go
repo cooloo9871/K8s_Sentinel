@@ -500,6 +500,9 @@ type CiliumTopoEntry struct {
 	// answered. Later than LastSeen, the denial is over. Not kept in the
 	// history, where a denial stays what it was.
 	Answered time.Time `json:"-"`
+	// When the live buffer first held it, which is what Count counts from.
+	// Not kept in the history, where a count is for the hours asked for.
+	FirstSeen time.Time `json:"-"`
 }
 
 // SynthesizePolicyDenyEvent converts a Cilium network policy denial into a

@@ -63,6 +63,13 @@ type TopologyEdge struct {
 	// it is the traffic a whitelist ingress policy silently blocks.
 	HealthProbe bool       `json:"healthProbe,omitempty"`
 	Ports       []PortStat `json:"ports,omitempty"` // per-port breakdown, count-desc
+	// On a denied edge: the ports of the same pair that went through. An edge
+	// is one verdict, and without these a pair with one port refused read as a
+	// pair with nothing getting through.
+	AllowedPorts []PortStat `json:"allowedPorts,omitempty"`
+	// On the live graph: when Count started, which is when the pair was first
+	// seen and not the start of any window.
+	Since string `json:"since,omitempty"`
 	// L7 fields (populated from Cilium/Hubble data)
 	L7Type     string `json:"l7Type,omitempty"`
 	HTTPMethod string `json:"httpMethod,omitempty"`
@@ -320,6 +327,7 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 		count       int
 		healthProbe bool
 		lastSeen    time.Time
+		firstSeen   time.Time
 		destIP      string
 		deniedBy    string
 		ports       map[string]int
@@ -456,6 +464,9 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 		if e.LastSeen.After(ev.lastSeen) {
 			ev.lastSeen = e.LastSeen
 		}
+		if !e.FirstSeen.IsZero() && (ev.firstSeen.IsZero() || e.FirstSeen.Before(ev.firstSeen)) {
+			ev.firstSeen = e.FirstSeen
+		}
 		// Name the policy behind a denial. Hubble supplies it for explicit deny
 		// rules; for default-deny it has nothing to report, so fall back to the
 		// policies that govern this pod in this direction.
@@ -552,26 +563,47 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 		if k.blocked {
 			suffix = ":blocked"
 		}
-		lastSeen := ""
+		lastSeen, since := "", ""
 		if history {
 			lastSeen = ev.lastSeen.UTC().Format(time.RFC3339)
+		} else if !ev.firstSeen.IsZero() {
+			since = ev.firstSeen.UTC().Format(time.RFC3339)
+		}
+		// What went through beside the denial. A port that was also refused is
+		// left out: Cilium reports a request refused at the destination as
+		// forwarded where it left the source, and that is not a port that works.
+		var allowedPorts []PortStat
+		if k.blocked {
+			if av := edgeMap[edgeKey{k.src, k.dst, false}]; av != nil {
+				through := make(map[string]int, len(av.ports))
+				for port, c := range av.ports {
+					if _, refused := ev.ports[port]; !refused {
+						through[port] = c
+					}
+				}
+				if len(through) > 0 {
+					allowedPorts = portStats(through)
+				}
+			}
 		}
 		edges = append(edges, TopologyEdge{
-			LastSeen:    lastSeen,
-			ID:          k.src + "->" + k.dst + suffix,
-			Source:      k.src,
-			Target:      k.dst,
-			DestIP:      ev.destIP,
-			Count:       ev.count,
-			Blocked:     k.blocked,
-			DeniedBy:    ev.deniedBy,
-			HealthProbe: ev.healthProbe,
-			Ports:       portStats(ev.ports),
-			L7Type:      ev.l7Type,
-			HTTPMethod:  ev.httpMethod,
-			HTTPURL:     ev.httpURL,
-			HTTPStatus:  ev.httpStatus,
-			DNSQuery:    ev.dnsQuery,
+			LastSeen:     lastSeen,
+			Since:        since,
+			AllowedPorts: allowedPorts,
+			ID:           k.src + "->" + k.dst + suffix,
+			Source:       k.src,
+			Target:       k.dst,
+			DestIP:       ev.destIP,
+			Count:        ev.count,
+			Blocked:      k.blocked,
+			DeniedBy:     ev.deniedBy,
+			HealthProbe:  ev.healthProbe,
+			Ports:        portStats(ev.ports),
+			L7Type:       ev.l7Type,
+			HTTPMethod:   ev.httpMethod,
+			HTTPURL:      ev.httpURL,
+			HTTPStatus:   ev.httpStatus,
+			DNSQuery:     ev.dnsQuery,
 		})
 	}
 

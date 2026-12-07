@@ -522,3 +522,47 @@ func TestAnOutsideAddressIsNamedByItsInternalNetwork(t *testing.T) {
 		t.Errorf("networks = %v, want %v", got, want)
 	}
 }
+
+// One port refused and another going through is not a pair with nothing
+// getting through: the denied edge says what did. A port refused as well is
+// not listed as going through.
+func TestADeniedEdgeListsThePortsThatWentThrough(t *testing.T) {
+	now := time.Now()
+	allowed := entry("a", "allowed", now.Add(-time.Minute))
+	allowed.Port, allowed.Count = "8080", 30
+	half := entry("h", "allowed", now)
+	half.Port, half.Count = "9090", 2
+	dropped := entry("d", "dropped", now)
+	dropped.Port, dropped.Count = "9090", 3
+
+	resp := build(t, []k8s.CiliumTopoEntry{allowed, half, dropped})
+	requireOneEdge(t, resp)
+	e := findEdge(resp, "demo/client", "demo/server")
+	if e == nil || !e.Blocked || len(e.Ports) != 1 || e.Ports[0].Port != "9090" {
+		t.Fatalf("edge = %+v, want the denial on 9090", e)
+	}
+	if len(e.AllowedPorts) != 1 || e.AllowedPorts[0] != (PortStat{Port: "8080", Count: 30}) {
+		t.Errorf("allowed ports = %+v, want 8080 x30 alone", e.AllowedPorts)
+	}
+}
+
+// A live count runs from when the pair was first seen, and the edge says when
+// that was. The history's count is for the stretch asked for.
+func TestALiveEdgeSaysWhenItsCountBegan(t *testing.T) {
+	now := time.Now()
+	first := now.Add(-3 * time.Hour).Truncate(time.Second)
+	a := entry("a", "allowed", now)
+	a.FirstSeen = first
+	b := entry("b", "allowed", now)
+	b.Port, b.FirstSeen = "443", now.Add(-time.Hour)
+
+	resp := build(t, []k8s.CiliumTopoEntry{a, b})
+	if e := findEdge(resp, "demo/client", "demo/server"); e == nil || e.Since != first.UTC().Format(time.RFC3339) {
+		t.Errorf("edge = %+v, want since %s", e, first.UTC().Format(time.RFC3339))
+	}
+	store := k8s.NewStore(nil, nil, nil, "")
+	past := buildTopology(context.Background(), store, []k8s.CiliumTopoEntry{a}, true, nil, k8s.NodeIPMap{}, nil, nil, false)
+	if e := findEdge(past, "demo/client", "demo/server"); e == nil || e.Since != "" {
+		t.Errorf("history edge = %+v, want no since", e)
+	}
+}

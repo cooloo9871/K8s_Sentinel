@@ -368,6 +368,9 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	}
 	entry.Count++
 	entry.LastSeen = time.Now()
+	if entry.FirstSeen.IsZero() {
+		entry.FirstSeen = entry.LastSeen
+	}
 	if f.L7Type != "" {
 		entry.L7Type = f.L7Type
 		if f.HTTPMethod != "" {

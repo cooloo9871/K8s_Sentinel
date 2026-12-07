@@ -226,8 +226,10 @@ func (h *topoHistory) flush(now time.Time, settle func(*CiliumTopoEntry)) {
 	}
 }
 
-// read returns every connection seen from the hour holding from to now, one
-// entry per pair, port and verdict, with the counts of each hour added up.
+// read returns every connection seen between from and now, one entry per pair,
+// port and verdict, with the counts of each hour added up. The first hour is
+// read whole, so what it holds that was last seen before from is left out:
+// "the last hour" otherwise reached back nearly two.
 func (h *topoHistory) read(from, now time.Time) []CiliumTopoEntry {
 	merged := map[string]*CiliumTopoEntry{}
 	take := func(m map[string]*CiliumTopoEntry) {
@@ -265,6 +267,11 @@ func (h *topoHistory) read(from, now time.Time) []CiliumTopoEntry {
 		}
 		h.mu.Unlock()
 		take(h.load(hour))
+	}
+	for key, e := range merged {
+		if e.LastSeen.Before(from) {
+			delete(merged, key)
+		}
 	}
 	return entryList(merged)
 }

@@ -104,3 +104,18 @@ func TestTopoHistoryConfigIsKept(t *testing.T) {
 		t.Errorf("days = %d, want the default for a value out of range", h.days)
 	}
 }
+
+// The first hour of a stretch is kept whole on disk, and what it holds from
+// before the stretch began is not part of the stretch.
+func TestTopoHistoryLeavesOutWhatEndedBeforeTheStretch(t *testing.T) {
+	h := newTopoHistory(t.TempDir())
+	t0 := time.Date(2026, 12, 3, 9, 5, 0, 0, time.UTC)
+	h.add(histEntry("early", "allowed"), t0)
+	h.add(histEntry("late", "allowed"), t0.Add(40*time.Minute))
+	now := t0.Add(70 * time.Minute)
+
+	got := counts(h.read(now.Add(-time.Hour), now))
+	if _, ok := got["early"]; ok || got["late"] != 1 {
+		t.Errorf("the last hour: %v, want only what was seen within it", got)
+	}
+}

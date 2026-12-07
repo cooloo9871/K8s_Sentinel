@@ -357,7 +357,8 @@ minute after the flow and may not a week later. A bucket takes no new pairs past
 50,000, so a scan of the cluster cannot fill the disk.
 
 `GET /api/network-topology?range=` reads the hours the period covers, adds
-their counts up per key, and gives the result to `buildTopology`, the same code
+their counts up per key, leaves out what was last seen before the period began
+(the first hour is read whole), and gives the result to `buildTopology`, the same code
 that draws the live graph, with `history` set: nothing is pruned, a pod missing
 from the address map is marked `gone`, and a pair with any denial is drawn as
 denied. Reading is from disk each time, a file per hour; the current hour and
