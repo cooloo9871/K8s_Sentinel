@@ -2,12 +2,13 @@ import { useEffect, useRef, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
   IconShieldCheck,
-  IconShieldX,
-  IconActivity,
+  IconBarrierBlock,
+  IconAlertTriangle,
+  IconShieldLock,
   IconLock,
   IconArrowRight,
   IconRefresh,
-  IconServer,
+  IconBroadcast,
   IconBug,
   IconWorld,
 } from '@tabler/icons-react'
@@ -93,6 +94,10 @@ export function DashboardPage() {
   const [cnpAvailable, setCnpAvailable] = useState<boolean | null>(null)
   const [agents, setAgents] = useState<SourceAgent[] | null>(null)
   const [flowSource, setFlowSource] = useState<IngestSource | null>(null)
+  // The Event Sources card waits for every answer it counts from: a source
+  // still being asked about would read as one the cluster does not have.
+  const [flowsAsked, setFlowsAsked] = useState(false)
+  const [scannerAsked, setScannerAsked] = useState(!can('vulnerabilities', 'view'))
   const [ingestProblems, setIngestProblems] = useState<IngestSource[]>([])
   const hasLoaded = useRef(false)
   const [loading, setLoading] = useState(!hasLoaded.current)
@@ -117,6 +122,7 @@ export function DashboardPage() {
     if (shows('vulnerabilities')) vulnApi.overview()
       .then(setVulns)
       .catch(() => {})
+      .finally(() => setScannerAsked(true))
     if (shows('admission')) Promise.all([vapApi.listPolicies(), vapApi.listBindings()])
       .then(([vp, vb]) => { setVapPolicies(vp); setVapBindings(vb) })
       .catch(() => {})
@@ -132,6 +138,7 @@ export function DashboardPage() {
         setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
       })
       .catch(() => {})
+      .finally(() => setFlowsAsked(true))
   }
 
   useEffect(() => {
@@ -154,7 +161,7 @@ export function DashboardPage() {
     .slice(0, 5)
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
-  const sources = agents === null ? null : summarizeSources(agents, flowSource, scannerState(vulns).tone)
+  const sources = agents === null || !flowsAsked || !scannerAsked ? null : summarizeSources(agents, flowSource, scannerState(vulns).tone)
 
   if (loading) {
     return (
@@ -199,7 +206,7 @@ export function DashboardPage() {
       {/* Stat cards */}
       <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
         {!limited && can('events', 'view') && <StatCard
-          icon={<IconServer size={26} />}
+          icon={<IconBroadcast size={26} />}
           label="Event Sources"
           value={sources ? `${sources.reporting} / ${sources.total}` : '—'}
           sub={!sources ? 'Loading…' : sources.problems.length > 0 ? sources.problems.join(' · ') : 'All reporting'}
@@ -207,21 +214,21 @@ export function DashboardPage() {
           onClick={() => navigate('/cluster/tetragon')}
         />}
         {can('events', 'view') && <StatCard
-          icon={<IconActivity size={26} />}
+          icon={<IconAlertTriangle size={26} />}
           label="Security Events"
           value={secEvents.length}
           sub={`Critical: ${secCritical} / Warning: ${secWarning}`}
           accent="#f59e0b"
         />}
         {can('events', 'view') && <StatCard
-          icon={<IconShieldX size={26} />}
+          icon={<IconBarrierBlock size={26} />}
           label="Admission Events"
           value={admissionEvents.length}
           sub={`Critical: ${admCritical} / Warning: ${admWarning}`}
           accent="#8b5cf6"
         />}
         {!limited && can('tracing', 'view') && <StatCard
-          icon={<IconLock size={26} />}
+          icon={<IconShieldLock size={26} />}
           label="Policies in Protect"
           value={`${enforcing} / ${policies.length}`}
           accent={enforcing > 0 ? '#dc3545' : '#28a745'}
