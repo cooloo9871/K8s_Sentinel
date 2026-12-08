@@ -26,8 +26,8 @@ import { useAuth } from '../layout/AuthContext'
 import { useSecurityEvents } from '../layout/SecurityEventsProvider'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
 import { RelativeTime } from '../components/RelativeTime'
-import { isIngestProblem } from '../utils/ingestion'
-import { summarizeWorkloads, workloadKey } from '../utils/vulnerabilities'
+import { isIngestProblem, summarizeSources, type SourceAgent } from '../utils/ingestion'
+import { scannerState, summarizeWorkloads, workloadKey } from '../utils/vulnerabilities'
 import type { PolicyRecord } from '../api/types'
 import type { Area } from '../api/client'
 
@@ -37,11 +37,12 @@ interface StatProps {
   value: string | number
   sub?: string
   accent?: string
+  onClick?: () => void
 }
 
-function StatCard({ icon, label, value, sub, accent = '#2d7dd2' }: StatProps) {
+function StatCard({ icon, label, value, sub, accent = '#2d7dd2', onClick }: StatProps) {
   return (
-    <Card className="overflow-hidden">
+    <Card className={`overflow-hidden ${onClick ? 'cursor-pointer' : ''}`} onClick={onClick}>
       <CardContent className="p-0">
         <div className="flex items-stretch">
           <div
@@ -72,6 +73,8 @@ interface IngestSource {
   lastError?: string
 }
 
+const TONE_ACCENT = { loading: '#6b7280', ok: '#28a745', down: '#dc3545' }
+
 export function DashboardPage() {
   const navigate = useNavigate()
   const toast = useToast()
@@ -88,9 +91,8 @@ export function DashboardPage() {
   // null until the first fetch; false on clusters without Cilium, where the
   // card is hidden rather than shown permanently empty.
   const [cnpAvailable, setCnpAvailable] = useState<boolean | null>(null)
-  const [agentTotal, setAgentTotal] = useState<number | null>(null)
-  const [agentReady, setAgentReady] = useState<number | null>(null)
-  const [agentStreamDown, setAgentStreamDown] = useState(0)
+  const [agents, setAgents] = useState<SourceAgent[] | null>(null)
+  const [flowSource, setFlowSource] = useState<IngestSource | null>(null)
   const [ingestProblems, setIngestProblems] = useState<IngestSource[]>([])
   const hasLoaded = useRef(false)
   const [loading, setLoading] = useState(!hasLoaded.current)
@@ -121,17 +123,13 @@ export function DashboardPage() {
     if (limited || !shows('events')) return
     fetch('/api/tetragon/agents')
       .then(r => r.json())
-      .then((d: { agents: { ready: boolean; phase: string; ingestObserved: boolean; ingestConnected: boolean }[] }) => {
-        const list = d.agents ?? []
-        setAgentTotal(list.length)
-        setAgentReady(list.filter(a => a.ready).length)
-        setAgentStreamDown(list.filter(a => a.ready && a.phase === 'Running' && a.ingestObserved && !a.ingestConnected).length)
-      })
+      .then((d: { agents: SourceAgent[] }) => setAgents(d.agents ?? []))
       .catch(() => {})
     fetch('/api/ingestion/health')
       .then(r => r.json())
       .then((d: { sources: IngestSource[] }) => {
         setIngestProblems((d.sources ?? []).filter(isIngestProblem))
+        setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
       })
       .catch(() => {})
   }
@@ -156,6 +154,7 @@ export function DashboardPage() {
     .slice(0, 5)
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
+  const sources = agents === null ? null : summarizeSources(agents, flowSource, scannerState(vulns).tone)
 
   if (loading) {
     return (
@@ -201,21 +200,11 @@ export function DashboardPage() {
       <div className="grid grid-cols-2 gap-4 xl:grid-cols-4">
         {!limited && can('events', 'view') && <StatCard
           icon={<IconServer size={26} />}
-          label="Tetragon Agents"
-          value={agentTotal === null ? '—' : `${agentReady} / ${agentTotal}`}
-          sub={
-            agentTotal === null ? 'Loading…'
-              : agentStreamDown > 0 ? `${agentStreamDown} stream${agentStreamDown > 1 ? 's' : ''} down`
-              : agentReady === agentTotal && agentTotal > 0 ? 'All nodes ingesting'
-              : agentTotal === 0 ? 'No agents found'
-              : `${agentTotal - (agentReady ?? 0)} not ready`
-          }
-          accent={
-            agentTotal === null ? '#6b7280'
-              : agentStreamDown > 0 ? '#dc3545'
-              : agentReady === agentTotal && agentTotal > 0 ? '#28a745'
-              : '#dc3545'
-          }
+          label="Event Sources"
+          value={sources ? `${sources.reporting} / ${sources.total}` : '—'}
+          sub={!sources ? 'Loading…' : sources.problems.length > 0 ? sources.problems.join(' · ') : 'All reporting'}
+          accent={TONE_ACCENT[!sources ? 'loading' : sources.problems.length > 0 ? 'down' : 'ok']}
+          onClick={() => navigate('/cluster/tetragon')}
         />}
         {can('events', 'view') && <StatCard
           icon={<IconActivity size={26} />}

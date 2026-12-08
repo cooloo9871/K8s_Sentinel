@@ -411,7 +411,7 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 
 ## Dashboard
 
-- **Tetragon Agents** — per-node health (ready / total), red when an agent is not ready or its gRPC stream is not actually delivering events; a banner appears when any source (Tetragon or Hubble) has failed. Full per-source ingestion detail is on the **Event Sources** page
+- **Event Sources**: how many of the cluster's sources are delivering, each kind counted once: Tetragon, the flow stream (Hubble or the flow agents) and Trivy Operator. A source the cluster does not have is not counted. Tetragon counts as delivering only when every node's agent is ready and its gRPC stream is connected, and the card names the nodes where it is not. Trivy Operator counts as not delivering when its reports cannot be read or none has been written for 7 days. Red when any source is not delivering; a banner appears as well when a stream (Tetragon or the flow stream) has failed. The card opens the **Event Sources** page, which has the detail for each source
 - **Vulnerabilities** — critical and high totals from Trivy Operator's reports and the five workloads to fix first. Always shown: without a scanner it says scanning is not enabled, never an empty table that could pass for a clean cluster
 - Security and Admission event counts by severity, updating live, plus how many Tracing Policies are in Protect
 - Recent Tracing Policy, Admission Policy and Network Policy lists

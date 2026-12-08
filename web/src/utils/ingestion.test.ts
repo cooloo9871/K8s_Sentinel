@@ -1,0 +1,46 @@
+import { describe, expect, it } from 'vitest'
+import { summarizeSources, type SourceAgent } from './ingestion'
+
+const agent = (nodeName: string, over: Partial<SourceAgent> = {}): SourceAgent => ({
+  nodeName, ready: true, phase: 'Running', ingestObserved: true, ingestConnected: true, ...over,
+})
+const flows = (over: object = {}) => ({ name: 'relay', connected: true, consecutiveFailures: 0, ...over })
+
+describe('summarizeSources', () => {
+  it('counts each kind of source once', () => {
+    const s = summarizeSources([agent('n1'), agent('n2'), agent('n3')], flows(), 'ok')
+    expect(s).toEqual({ reporting: 3, total: 3, problems: [] })
+  })
+
+  it('leaves out a source the cluster does not have', () => {
+    const noCilium = flows({ connected: false, lastError: 'Cilium not detected' })
+    expect(summarizeSources([agent('n1')], noCilium, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
+  })
+
+  it('names the nodes Tetragon is not delivering from', () => {
+    const s = summarizeSources(
+      [agent('n1'), agent('n2', { ingestConnected: false }), agent('n3', { ready: false })], flows(), 'ok')
+    expect(s).toEqual({ reporting: 2, total: 3, problems: ['Tetragon on n2, n3'] })
+  })
+
+  it('counts Tetragon as down when no agent is found', () => {
+    expect(summarizeSources([], flows(), 'muted')).toEqual({ reporting: 1, total: 2, problems: ['Tetragon'] })
+  })
+
+  it('names a failed flow stream by where the flows come from', () => {
+    const down = { connected: false, consecutiveFailures: 3, lastError: 'connection refused' }
+    expect(summarizeSources([agent('n1')], flows(down), 'muted').problems).toEqual(['Hubble'])
+    expect(summarizeSources([agent('n1')], flows({ ...down, name: 'agent' }), 'muted').problems).toEqual(['Flow agents'])
+  })
+
+  it('does not count a flow stream still coming up as failed', () => {
+    const starting = flows({ connected: false })
+    expect(summarizeSources([agent('n1')], starting, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
+  })
+
+  it('counts a scanner that is stale or unreadable as not reporting', () => {
+    expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
+    expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
+  })
+})
