@@ -44,8 +44,8 @@ interface StatProps {
 function StatCard({ icon, label, value, sub, accent = '#2d7dd2', onClick }: StatProps) {
   return (
     <Card className={`overflow-hidden ${onClick ? 'cursor-pointer' : ''}`} onClick={onClick}>
-      <CardContent className="p-0">
-        <div className="flex items-stretch">
+      <CardContent className="flex-1 p-0">
+        <div className="flex h-full items-stretch">
           <div
             className="flex w-14 shrink-0 items-center justify-center"
             style={{ background: accent + '18' }}

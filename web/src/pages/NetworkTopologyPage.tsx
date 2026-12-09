@@ -875,6 +875,7 @@ export function NetworkTopologyPage() {
   --set k8sServicePort=6443 \\
   --set hubble.enabled=true \\
   --set hubble.relay.enabled=true \\
+  --set hubble.metrics.enableNetworkPolicyCorrelation=true \\
   --set rollOutCiliumPods=true \\
   --set operator.rollOutPods=true`}
               </pre>
@@ -883,6 +884,8 @@ export function NetworkTopologyPage() {
                 <span className="font-medium">hubble.relay.enabled</span> deploys the{' '}
                 <span className="font-mono">hubble-relay</span> service this page reads over gRPC;
                 both are required.{' '}
+                <span className="font-medium">enableNetworkPolicyCorrelation</span> makes Hubble
+                name the policy that denied a connection; without it that name is inferred.{' '}
                 <span className="font-medium">kubeProxyReplacement</span> is what rewrites a Service
                 address to the backend pod before the flow is observed; left to kube-proxy the flow
                 carries the ClusterIP, which is not an endpoint, and service traffic never reaches

@@ -19,6 +19,7 @@ cilium install --version <version> \
   --set k8sServicePort=6443 \
   --set hubble.enabled=true \
   --set hubble.relay.enabled=true \
+  --set hubble.metrics.enableNetworkPolicyCorrelation=true \
   --set rollOutCiliumPods=true \
   --set operator.rollOutPods=true
 ```
@@ -29,19 +30,12 @@ Which of these K8s Sentinel actually reads, and which are there for other reason
 |---|---|---|
 | `hubble.enabled=true` | **Yes — required** | Turns on flow observation, the only source for Network Topology and Cilium policy denials |
 | `hubble.relay.enabled=true` | **Yes — required** | Deploys Hubble Relay, which aggregates every node's flows behind one gRPC endpoint. Sentinel connects to `hubble-relay` over gRPC rather than reaching into each agent; without Relay there is no aggregated flow source to read |
+| `hubble.metrics.enableNetworkPolicyCorrelation=true` | **Yes** | Makes Hubble report *which* policy denied a flow, in `egress_denied_by` / `ingress_denied_by`. Sentinel shows that name as fact. Without it Sentinel has to infer the policy by asking which of yours govern that pod in that direction, and may list several candidates where only one did the denying |
 | `kubeProxyReplacement=true` | **Yes** | Cilium's socket-level load balancer rewrites a Service address to the backend pod *before* the flow is observed, so the topology sees the real endpoint. Left to kube-proxy, iptables does the translation after the packet leaves the pod, the flow carries the ClusterIP, and Sentinel drops that edge — a VIP is not an endpoint. It is also what lets Hubble see inbound NodePort traffic before SNAT |
 | `k8sServiceHost` / `k8sServicePort` | Indirectly | Not read by Sentinel. Required *by Cilium* once kube-proxy is gone: the agents can no longer reach the API server through a Service VIP |
 | `rollOutCiliumPods` / `operator.rollOutPods` | **No** | Nothing to do with Sentinel. They restart the agent and operator on a config change, so a `cilium upgrade` takes effect without a manual rollout — worth having, for its own sake |
 
-**Recommended in addition:**
-
-```bash
-  --set hubble.metrics.enableNetworkPolicyCorrelation=true
-```
-
-This makes Hubble report *which* policy denied a flow, in `egress_denied_by` / `ingress_denied_by`. It is not required — without it Sentinel resolves the policy by asking which of yours govern that pod in that direction — but correlation is authoritative where the fallback is an inference, and lists one policy where the fallback may list several candidates.
-
-Note what it cannot do: correlation only names a policy for an **explicit** `ingressDeny` / `egressDeny` rule. A whitelist denies by the *absence* of an allow rule, so there is no rule to report and the fallback is used either way. If your policies are mostly whitelists, this flag changes little.
+Note what correlation cannot do: it only names a policy for an **explicit** `ingressDeny` / `egressDeny` rule. A whitelist denies by the *absence* of an allow rule, so there is no rule to report and the fallback is used either way. If your policies are mostly whitelists, this flag changes little.
 
 **Not needed at all:**
 
