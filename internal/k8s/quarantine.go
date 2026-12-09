@@ -279,6 +279,19 @@ func (s *Store) IsQuarantined(ctx context.Context, namespace, pod string) bool {
 	return ok && labels[QuarantineLabel] == "true"
 }
 
+// rereadAttribution has the policies and pod labels read again on their next
+// use, at most every ten seconds, and reports whether it did.
+func (s *Store) rereadAttribution() bool {
+	s.attrMu.Lock()
+	defer s.attrMu.Unlock()
+	if time.Since(s.attrReread) < 10*time.Second {
+		return false
+	}
+	s.attrReread = time.Now()
+	s.attrExpiry = time.Time{}
+	return true
+}
+
 // invalidateAttribution drops the cached pod labels so a quarantine shows on the
 // topology at once rather than after the cache's own 30 seconds.
 func (s *Store) invalidateAttribution() {

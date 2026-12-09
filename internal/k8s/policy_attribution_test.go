@@ -337,3 +337,41 @@ func TestIsHealthProbeResolvesANamedPort(t *testing.T) {
 		t.Error("a named probe port was not resolved to its container port")
 	}
 }
+
+// A policy applied a moment ago denies at once, before the policies are next
+// read. The denial is still explained, or the graph could not tell when that
+// policy is deleted that the denial went with it.
+func TestADenialRightAfterItsPolicyIsStillExplained(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset(&corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo", Labels: map[string]string{"app": "web"}},
+	})
+	client := emptyPolicyClient()
+	s := NewStore(client, typed, nil, "")
+	// Read once with no policy there, as a running Sentinel has.
+	if got := s.AttributePolicyDenial(context.Background(), "demo", "web", "ingress"); got != "" {
+		t.Fatalf("attribution = %q before any policy", got)
+	}
+	if err := s.ApplyCNPRaw(context.Background(), `
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: demo
+spec:
+  podSelector: {}
+  policyTypes:
+    - Ingress
+`, "test"); err != nil {
+		t.Fatal(err)
+	}
+	s.attrMu.Lock()
+	s.attrExpiry = time.Now().Add(time.Minute) // ApplyCNPRaw may have reset it; the stale answer is the case
+	s.attrMu.Unlock()
+
+	s.updateCiliumTopo(CiliumFlow{Verdict: "dropped", SrcNs: "demo", SrcPod: "client", DstNs: "demo", DstPod: "web", DstPort: 80, Direction: "ingress"})
+
+	entries := s.ListCiliumTopoEntries()
+	if len(entries) != 1 || !entries[0].Attributed {
+		t.Errorf("entries = %+v, want the denial explained", entries)
+	}
+}

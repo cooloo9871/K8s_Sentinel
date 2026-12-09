@@ -120,6 +120,7 @@ type Store struct {
 	attrMu     sync.RWMutex
 	attrData   *attributionData
 	attrExpiry time.Time
+	attrReread time.Time
 	// Pods already reported as missing from the attribution cache, so the warning
 	// is logged once each rather than once per flow.
 	warnedPods sync.Map
@@ -346,8 +347,15 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	key := srcID + "|" + dstID + "|" + port + "|" + f.Verdict
 	// Whether a policy that exists can be named for a denial, asked while it
 	// is being denied: the policy may be gone by the time the graph is read.
-	attributed := f.Verdict == "dropped" && (f.PolicyName != "" ||
-		s.AttributeFlowDenial(context.Background(), f.SrcNs, f.SrcPod, f.DstNs, f.DstPod, f.Direction) != "")
+	attributed := false
+	if f.Verdict == "dropped" {
+		named := func() bool {
+			return s.AttributeFlowDenial(context.Background(), f.SrcNs, f.SrcPod, f.DstNs, f.DstPod, f.Direction) != ""
+		}
+		// A policy applied a moment ago denies at once and is not among the
+		// ones last read. A denial nothing explains has them read again.
+		attributed = f.PolicyName != "" || named() || (s.rereadAttribution() && named())
+	}
 
 	s.ciliumTopoMu.Lock()
 	entry := s.ciliumTopo[key]
