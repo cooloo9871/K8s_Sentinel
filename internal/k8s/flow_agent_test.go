@@ -456,24 +456,30 @@ func TestTrafficBetweenOutsidersIsSkipped(t *testing.T) {
 // The agent carries 31 bytes of a name. A Service's full name is longer than
 // that more often than not, and the end it lost is the one thing known.
 func TestACutServiceNameIsCompleted(t *testing.T) {
+	services := map[string]bool{"web/sentinel-exp": true, "kubernetes/default": true,
+		"sentinel-flows/sentinel-system": true, "web/shop": true, "oauth-openshift/apps": true}
+	isService := func(name, ns string) bool { return services[name+"/"+ns] }
 	for _, c := range []struct{ got, want string }{
 		{"web.sentinel-exp.svc.cluster", "web.sentinel-exp.svc.cluster.local"},
 		{"kubernetes.default.svc.cluster", "kubernetes.default.svc.cluster.local"},
-		// Cut right after "svc": the domain's first label did not fit either.
-		{"prometheus.monitoring.svc", "prometheus.monitoring.svc.cluster.local"},
-		// Short enough to have arrived whole: this is what was asked for.
+		// Cut before "svc": even that did not fit.
+		{"sentinel-flows.sentinel-system", "sentinel-flows.sentinel-system.svc.cluster.local"},
+		// Short enough that the next label would have fitted: this is what
+		// was asked for.
 		{"web.shop.svc", "web.shop.svc"},
+		{"kubernetes.default.svc", "kubernetes.default.svc"},
 		{"web.shop.svc.cluster.local", "web.shop.svc.cluster.local"},
-		// Not the cluster's domain, and not a Service's name.
+		// No such Service, or not how its name goes on.
+		{"api.sentinel-exp.svc.cluster", "api.sentinel-exp.svc.cluster"},
+		{"oauth-openshift.apps.topgun", "oauth-openshift.apps.topgun"},
 		{"web.sentinel-exp.svc.clusterx", "web.sentinel-exp.svc.clusterx"},
-		{"a-rather-long-name.example", "a-rather-long-name.example"},
-		{"svc.cluster", "svc.cluster"},
+		{"localhost", "localhost"},
 	} {
-		if got := completeDNSName(c.got, "cluster.local"); got != c.want {
+		if got := completeDNSName(c.got, "cluster.local", isService); got != c.want {
 			t.Errorf("%s: %s, want %s", c.got, got, c.want)
 		}
 	}
-	if got := completeDNSName("web.sentinel-exp.svc.cluster", ""); got != "web.sentinel-exp.svc.cluster" {
+	if got := completeDNSName("web.sentinel-exp.svc.cluster", "", isService); got != "web.sentinel-exp.svc.cluster" {
 		t.Errorf("with no domain known: %s", got)
 	}
 }

@@ -253,30 +253,22 @@ func cutDNSName(labels []string) []string {
 
 // completeDNSName gives a Service's name back the end the agent cut off.
 // web.shop.svc.cluster.local is longer than the agent carries, as most
-// Services' names are, and arrives as web.shop.svc.cluster. Where what follows
-// "svc" is the start of the cluster's domain, and the whole name cut the
-// agent's way is exactly what arrived, the whole name is what was asked for.
-// Any other name that was cut stays cut: nothing says how it went on.
-func completeDNSName(name, domain string) string {
-	if domain == "" {
+// Services' names are, and arrives as web.shop.svc.cluster. Where the name
+// begins with a Service that exists and its namespace, goes on as that
+// Service's full name does, and the full name cut the agent's way is exactly
+// what arrived, the full name is given. Any other name that was cut stays cut:
+// nothing says how it went on.
+func completeDNSName(name, domain string, isService func(name, namespace string) bool) string {
+	labels := strings.Split(name, ".")
+	if domain == "" || len(labels) < 2 {
 		return name
 	}
-	labels, want := strings.Split(name, "."), strings.Split(domain, ".")
-	for i := len(labels) - 1; i >= 2; i-- {
-		if labels[i] != "svc" {
-			continue
-		}
-		rest := labels[i+1:]
-		if len(rest) >= len(want) || !slices.Equal(rest, want[:len(rest)]) {
-			return name
-		}
-		whole := append(slices.Clone(labels[:i+1]), want...)
-		if slices.Equal(cutDNSName(whole), labels) {
-			return strings.Join(whole, ".")
-		}
+	whole := append([]string{labels[0], labels[1], "svc"}, strings.Split(domain, ".")...)
+	if len(labels) >= len(whole) || !slices.Equal(labels, whole[:len(labels)]) ||
+		!slices.Equal(cutDNSName(whole), labels) || !isService(labels[0], labels[1]) {
 		return name
 	}
-	return name
+	return strings.Join(whole, ".")
 }
 
 // clusterDomain is the cluster's DNS domain, read once from the search list
@@ -423,9 +415,22 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 
 	if r.GetDnsId() != 0 || r.GetDnsFlags() != 0 || r.GetDnsName() != "" {
 		f.L7Type = "DNS"
-		f.DNSQuery = completeDNSName(strings.TrimSuffix(r.GetDnsName(), "."), clusterDomain())
+		f.DNSQuery = strings.TrimSuffix(r.GetDnsName(), ".")
 		if r.GetDnsFlags()&0x8000 != 0 { // a response; a query has no result yet
 			f.DNSRcode = dnsRcodes[r.GetDnsFlags()&0xf]
+		}
+		// Only a name that resolved. A resolver tries a name with each of its
+		// search domains on the end first, and those longer names, which do
+		// not exist, arrive cut to the same thing.
+		if f.DNSRcode == "NoError" {
+			f.DNSQuery = completeDNSName(f.DNSQuery, clusterDomain(), func(name, namespace string) bool {
+				for _, info := range ips {
+					if info.Kind == "service" && info.Name == name && info.Namespace == namespace {
+						return true
+					}
+				}
+				return false
+			})
 		}
 		// The agent hangs what it learned of a lookup on the answer. The graph
 		// draws requests and drops replies, so the answer is turned round and

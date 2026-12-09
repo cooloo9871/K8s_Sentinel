@@ -7,7 +7,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 )
 
-// Job names a real Trivy Operator gave these two ReplicaSets.
+// Job names Trivy Operator 0.36.1 gave these two ReplicaSets.
 func TestTrivyScanJobName(t *testing.T) {
 	for _, c := range []struct{ name, want string }{
 		{"istiod-5688cf5cb9", "scan-vulnerabilityreport-75f8f69b7f"},
@@ -19,7 +19,7 @@ func TestTrivyScanJobName(t *testing.T) {
 	}
 }
 
-// A line as the operator writes it, stack trace cut short.
+// A line as Trivy Operator 0.36.1 writes it, stack trace cut short.
 const scanFailureLine = `{"level":"error","ts":"2026-12-09T05:22:20Z","logger":"reconciler.scan job","msg":"Scan job container","job":"sentinel-system/scan-vulnerabilityreport-75f8f69b7f","container":"discovery","status.reason":"Error","status.message":"2026-12-09T05:22:17Z\tINFO\t[vuln] Vulnerability scanning is enabled\n\n2026-12-09T05:22:18Z\tFATAL\tFatal error\trun error: image scan error: scan error: unable to initialize a scan service: unable to initialize container image: unable to find the specified image \"registry.example/release/pilot:1.30.3\" in [\"docker\" \"containerd\" \"podman\" \"remote\"]: 4 errors occurred:\n\t* docker error: unable to inspect the image (registry.example/release/pilot:1.30.3): failed to connect to the docker API\n\t* containerd error: containerd socket not found: /run/containerd/containerd.sock\n\t* podman error: unable to initialize Podman client\n\t* remote error: GET https://registry.example/v2/auth: DENIED: Unauthenticated request.\n\n\n","stacktrace":"x"}`
 
 func TestParseScanFailures(t *testing.T) {

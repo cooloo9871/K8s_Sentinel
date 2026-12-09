@@ -1,0 +1,122 @@
+{
+  "apiVersion": "aquasecurity.github.io/v1alpha1",
+  "kind": "VulnerabilityReport",
+  "metadata": {
+    "annotations": {
+      "trivy-operator.aquasecurity.github.io/report-ttl": "24h0m0s"
+    },
+    "labels": {
+      "app.kubernetes.io/managed-by": "trivy-operator",
+      "resource-spec-hash": "6b55759d66",
+      "trivy-operator.container.name": "coredns",
+      "trivy-operator.resource.kind": "ReplicaSet",
+      "trivy-operator.resource.name": "coredns-589f44dc88",
+      "trivy-operator.resource.namespace": "kube-system"
+    },
+    "name": "replicaset-coredns-589f44dc88-coredns",
+    "namespace": "kube-system"
+  },
+  "report": {
+    "artifact": {
+      "digest": "sha256:e7e6440cfd1e919280958f5b5a6ab2b184d385bba774c12ad2a9e1e4183f90d9",
+      "repository": "coredns/coredns",
+      "tag": "v1.14.2"
+    },
+    "os": {
+      "family": "debian",
+      "name": "12.13"
+    },
+    "registry": {
+      "server": "registry.k8s.io"
+    },
+    "scanner": {
+      "name": "Trivy",
+      "vendor": "Aqua Security",
+      "version": "0.76.1"
+    },
+    "summary": {
+      "criticalCount": 1,
+      "highCount": 26,
+      "lowCount": 1,
+      "mediumCount": 13,
+      "noneCount": 0,
+      "unknownCount": 72
+    },
+    "updateTimestamp": "2026-12-09T02:15:53Z",
+    "vulnerabilities": [
+      {
+        "fixedVersion": "2026c-0+deb12u1",
+        "installedVersion": "2025b-0+deb12u2",
+        "lastModifiedDate": "",
+        "links": [],
+        "packagePURL": "pkg:deb/debian/tzdata@2025b-0%2Bdeb12u2?arch=all&distro=debian-12.13",
+        "publishedDate": "",
+        "resource": "tzdata",
+        "severity": "UNKNOWN",
+        "target": "",
+        "title": "tzdata - new timezone database",
+        "vulnerabilityID": "DLA-4792-1"
+      },
+      {
+        "fixedVersion": "2.8.1",
+        "installedVersion": "v2.6.0",
+        "lastModifiedDate": "2026-10-24T20:10:00Z",
+        "links": [],
+        "packagePURL": "pkg:golang/github.com/datadog/dd-trace-go/v2@v2.6.0",
+        "primaryLink": "https://avd.aquasec.com/nvd/cve-2026-50274",
+        "publishedDate": "2026-07-17T21:17:07Z",
+        "resource": "github.com/DataDog/dd-trace-go/v2",
+        "score": 7.5,
+        "severity": "HIGH",
+        "target": "",
+        "title": "github.com/DataDog/dd-trace-go: Datadog dd-trace-go: Denial of Service via malicious baggage headers",
+        "vulnerabilityID": "CVE-2026-50274"
+      },
+      {
+        "fixedVersion": "",
+        "installedVersion": "v0.0.0-20260306044945-dd1df4f5db93",
+        "lastModifiedDate": "2026-06-17T04:42:40Z",
+        "links": [],
+        "packagePURL": "pkg:golang/github.com/coredns/coredns@v0.0.0-20260306044945-dd1df4f5db93",
+        "primaryLink": "https://avd.aquasec.com/nvd/cve-2022-2835",
+        "publishedDate": "2023-03-03T16:15:09Z",
+        "resource": "github.com/coredns/coredns",
+        "score": 4.4,
+        "severity": "MEDIUM",
+        "target": "",
+        "title": "coreDNS: DNS Redirection of Internal Services",
+        "vulnerabilityID": "CVE-2022-2835"
+      },
+      {
+        "fixedVersion": "1.45.0",
+        "installedVersion": "v1.40.0",
+        "lastModifiedDate": "2026-09-30T17:51:56Z",
+        "links": [],
+        "packagePURL": "pkg:golang/go.opentelemetry.io/otel/sdk@v1.40.0",
+        "primaryLink": "https://avd.aquasec.com/nvd/cve-2026-81870",
+        "publishedDate": "2026-09-16T20:17:32Z",
+        "resource": "go.opentelemetry.io/otel/sdk",
+        "score": 3.3,
+        "severity": "LOW",
+        "target": "",
+        "title": "github.com/open-telemetry/opentelemetry-go: OpenTelemetry-Go: Information disclosure via exporter configuration logging",
+        "vulnerabilityID": "CVE-2026-81870"
+      },
+      {
+        "fixedVersion": "1.79.3",
+        "installedVersion": "v1.79.1",
+        "lastModifiedDate": "2026-09-18T13:17:50Z",
+        "links": [],
+        "packagePURL": "pkg:golang/google.golang.org/grpc@v1.79.1",
+        "primaryLink": "https://avd.aquasec.com/nvd/cve-2026-33186",
+        "publishedDate": "2026-03-20T23:16:45Z",
+        "resource": "google.golang.org/grpc",
+        "score": 9.1,
+        "severity": "CRITICAL",
+        "target": "",
+        "title": "google.golang.org/grpc/grpc-go: google.golang.org/grpc/authz: gRPC-Go: Authorization bypass due to improper HTTP/2 path validation",
+        "vulnerabilityID": "CVE-2026-33186"
+      }
+    ]
+  }
+}

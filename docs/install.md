@@ -10,6 +10,21 @@ integration has [its own page](audit-webhook.md).
 - **Cilium Tetragon** installed in the cluster (process, file and runtime security)
 - **Cilium CNI** with kube-proxy replacement and the Hubble agent (network policy management and Network Topology). Without Cilium, Sentinel brings flow agents of its own for the Network Topology: see [Clusters without Cilium](#clusters-without-cilium)
 
+### Tested versions
+
+Sentinel reads what these tools produce, and none of those formats is promised to it. The releases below are the ones Sentinel was last verified against, on running clusters. Another release of a tool is likely to work and is not known to.
+
+| Component | Tested with | Notes |
+|---|---|---|
+| Kubernetes | 1.36 (containerd 2.1) and 1.35 (CRI-O 1.35) | 1.32 is the floor |
+| OpenShift | 4.22 with OVN-Kubernetes | See [OpenShift](#openshift) |
+| Cilium and Hubble | 1.19.5 | The DNS Visibility template was also run on 1.20.3 |
+| Tetragon | 1.8.0 | The release the installers bring |
+| Trivy Operator | 0.36.1, with Trivy 0.76.1 | Why a scan failed is read from the operator's log, whose wording is its own |
+| Flow agent | NetObserv eBPF agent 2.0.2 | Pinned in `deploy/flow-agent.yaml`; only where there is no Cilium |
+
+A sample of what each of these releases produced is kept in `internal/k8s/testdata/compat` and read by the tests on every change, so a change to Sentinel that stops reading one of them fails before it ships. A new release of a tool gets its sample added beside the old one.
+
 Install Cilium with the settings this project relies on:
 
 ```bash
