@@ -142,6 +142,7 @@ type Store struct {
 	// Read and written only under vulnRefresh.
 	vulnReports       []reportSummary
 	vulnReportsExpiry time.Time
+	vulnFailures      map[string]scanFailure
 }
 
 // NewStore creates a Store wrapping the given clients. templatesFile is the

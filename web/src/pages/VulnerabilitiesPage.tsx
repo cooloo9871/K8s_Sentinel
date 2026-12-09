@@ -365,7 +365,7 @@ export function VulnerabilitiesPage() {
 // Only what the row above does not already say: which image of several has no
 // scan, or an old one. The counts are in the list.
 function imageStatus(i: ImageVuln) {
-  if (!i.scanned) return <span className="text-muted-foreground">not scanned</span>
+  if (!i.scanned) return <span className="text-muted-foreground">{i.scanError ? 'scan failed' : 'not scanned'}</span>
   if (i.stale) return <span className="text-amber-700">scan is more than 7 days old</span>
   return null
 }
@@ -391,15 +391,20 @@ function WorkloadDetail({ workload, detail, findingQuery, showAll, onShowAll }: 
     <div className="flex flex-col gap-3 text-xs">
       <div className="flex flex-col gap-1">
         {workload.images.map(i => (
-          <div key={`${i.container}|${i.image}`} className="flex gap-1.5">
-            <span className="shrink-0 text-muted-foreground">{i.container}:</span>
-            <span className="font-mono" style={{ wordBreak: 'break-all' }}>{i.image}</span>
-            <span className="shrink-0">{imageStatus(i)}</span>
+          <div key={`${i.container}|${i.image}`}>
+            <div className="flex gap-1.5">
+              <span className="shrink-0 text-muted-foreground">{i.container}:</span>
+              <span className="font-mono" style={{ wordBreak: 'break-all' }}>{i.image}</span>
+              <span className="shrink-0">{imageStatus(i)}</span>
+            </div>
+            {i.scanError && (
+              <p className="whitespace-normal font-mono text-amber-700" style={{ wordBreak: 'break-all' }}>{i.scanError}</p>
+            )}
           </div>
         ))}
       </div>
 
-      {workload.scan === 'none' && (
+      {workload.scan === 'none' && !workload.images.some(i => i.scanError) && (
         <p className="text-muted-foreground">
           Trivy Operator has no report for this workload yet, so nothing is known about its images.
         </p>

@@ -312,6 +312,37 @@ The operator scans every workload once after it starts and again when a workload
 kubectl get vulnerabilityreports -A
 ```
 
+**Why a scan failed** is read from the operator's log, and shown beside the image on the Vulnerabilities page. Sentinel may read pod logs in `sentinel-system` only, so an operator in another namespace needs a Role there, or the page shows the image as not scanned without a reason:
+
+```yaml
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: sentinel-trivy-log
+  namespace: <operator-namespace>
+rules:
+  - apiGroups:
+      - ""
+    resources:
+      - pods/log
+    verbs:
+      - get
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: sentinel-trivy-log
+  namespace: <operator-namespace>
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: sentinel-trivy-log
+subjects:
+  - kind: ServiceAccount
+    name: sentinel
+    namespace: sentinel-system
+```
+
 **Moving an operator installed into `trivy-system` by an earlier version:**
 
 ```bash

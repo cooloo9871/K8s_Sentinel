@@ -453,6 +453,8 @@ export interface ImageVuln {
   image: string
   scanned: boolean
   scannedAt?: string
+  /** Why the last scan failed, when Trivy Operator's log says. */
+  scanError?: string
   stale: boolean
   counts: VulnCounts
   fixable: number
