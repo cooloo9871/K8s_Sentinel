@@ -25,6 +25,8 @@ Sentinel reads what these tools produce, and none of those formats is promised t
 
 A sample of what each of these releases produced is kept in `internal/k8s/testdata/compat` and read by the tests on every change, so a change to Sentinel that stops reading one of them fails before it ships. A new release of a tool gets its sample added beside the old one.
 
+Once a week Sentinel is also installed on a throwaway cluster beside the newest release of Kubernetes, Cilium, Tetragon and Trivy Operator, and checked to still show a process event, a connection, a refused connection and an image scan. The run is the **Compatibility** workflow on GitHub, and each run lists the releases it met. It first passed with Kubernetes 1.37, Cilium 1.20.3, Tetragon 1.8.0 and Trivy Operator 0.37.0.
+
 Install Cilium with the settings this project relies on:
 
 ```bash
