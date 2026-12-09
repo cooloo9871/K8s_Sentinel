@@ -1,0 +1,83 @@
+name: Compatibility
+
+# Installs Sentinel from this branch on a throwaway cluster beside the newest
+# release of each tool it reads, and checks it still reads them. A failure
+# here with CI green is a tool having changed, not Sentinel.
+
+on:
+  schedule:
+    - cron: "0 1 * * 1"
+  workflow_dispatch:
+  push:
+    branches:
+      - compat-ci
+
+permissions:
+  contents: read
+
+jobs:
+  latest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Build Sentinel
+        run: docker build -q --build-arg VERSION=compat -t sentinel:compat .
+
+      - name: Cluster
+        run: |
+          cat > /tmp/kind.yaml <<'YAML'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          networking:
+            disableDefaultCNI: true
+            kubeProxyMode: none
+          nodes:
+            - role: control-plane
+            - role: worker
+          YAML
+          kind create cluster --name compat --config /tmp/kind.yaml
+          kind load docker-image sentinel:compat --name compat
+
+      - name: Cilium
+        run: |
+          curl -fsSL https://github.com/cilium/cilium-cli/releases/latest/download/cilium-linux-amd64.tar.gz | sudo tar xz -C /usr/local/bin
+          cilium install \
+            --set kubeProxyReplacement=true \
+            --set k8sServiceHost=compat-control-plane \
+            --set k8sServicePort=6443 \
+            --set hubble.enabled=true \
+            --set hubble.relay.enabled=true \
+            --set hubble.metrics.enableNetworkPolicyCorrelation=true
+          cilium status --wait --wait-duration 10m
+
+      - name: Sentinel
+        run: |
+          sed -i 's|image: ghcr.io/cooloo9871/sentinel:latest|image: sentinel:compat|; s|imagePullPolicy: Always|imagePullPolicy: IfNotPresent|' deploy/sentinel.yaml
+          bash deploy/install.sh
+
+      - name: Versions
+        run: |
+          {
+            echo '```'
+            kubectl version -o json | jq -r '"kubernetes " + .serverVersion.gitVersion'
+            kubectl get pods -A -o jsonpath='{range .items[*]}{range .spec.containers[*]}{.image}{"\n"}{end}{end}' \
+              | grep -E 'cilium/cilium:|hubble-relay|tetragon:|trivy' | sed 's/@sha256.*//' | sort -u
+            echo '```'
+          } | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check
+        run: |
+          kubectl port-forward -n sentinel-system svc/sentinel 8080:80 >/dev/null &
+          sleep 3
+          SENTINEL_URL=http://localhost:8080 python3 test/compat/smoke.py | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: What the cluster says
+        if: failure()
+        run: |
+          kubectl get pods -A -o wide
+          kubectl -n sentinel-system logs deploy/sentinel --tail=200 || true
+          kubectl -n sentinel-system logs ds/tetragon -c tetragon --tail=100 || true
+          kubectl -n sentinel-system logs deploy/trivy-operator --tail=60 || true
+          kubectl get events -A --sort-by=.lastTimestamp | tail -n 40
