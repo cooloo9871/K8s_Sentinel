@@ -422,3 +422,54 @@ func Resolve(ctx context.Context, cfg Config) (images []string, matched int, err
 	}
 	return images, matched, nil
 }
+
+// is asks one of a product's own API paths whether the registry is that
+// product: yes, no, or unknown when the registry did not answer at all.
+func (c *client) is(ctx context.Context, path string, match func(map[string]json.RawMessage) bool) (yes, known bool) {
+	resp, err := c.do(ctx, c.cfg.URL+path, "")
+	if err != nil {
+		return false, false
+	}
+	defer resp.Body.Close()
+	var body map[string]json.RawMessage
+	if resp.StatusCode != http.StatusOK || json.NewDecoder(io.LimitReader(resp.Body, 16<<20)).Decode(&body) != nil {
+		return false, true
+	}
+	return match(body), true
+}
+
+var typeNames = map[string]string{TypeHarbor: "Harbor", TypeQuay: "Quay", TypeDocker: "Docker Registry"}
+
+// CheckType refuses a registry that is not of the type it was given. The type
+// decides how repositories are listed, and only for a filter with a wildcard,
+// so the wrong one otherwise goes unnoticed until such a filter fails. It only
+// goes by an answer: a registry that cannot be reached is not refused here.
+func CheckType(ctx context.Context, cfg Config) error {
+	c := newClient(cfg)
+	harbor, harborKnown := c.is(ctx, "/api/v2.0/systeminfo", func(b map[string]json.RawMessage) bool {
+		_, ok := b["auth_mode"]
+		return ok
+	})
+	quay, quayKnown := c.is(ctx, "/api/v1/discovery", func(b map[string]json.RawMessage) bool {
+		var paths map[string]json.RawMessage
+		_ = json.Unmarshal(b["paths"], &paths)
+		_, ok := paths["/api/v1/repository"]
+		return ok
+	})
+	actual := ""
+	switch {
+	case harbor:
+		actual = TypeHarbor
+	case quay:
+		actual = TypeQuay
+	case harborKnown && quayKnown:
+		actual = TypeDocker
+	}
+	if actual == "" || actual == cfg.Type {
+		return nil
+	}
+	if actual == TypeDocker {
+		return fmt.Errorf("%s is not %s: choose Docker Registry", cfg.URL, typeNames[cfg.Type])
+	}
+	return fmt.Errorf("%s is %s, not %s", cfg.URL, typeNames[actual], typeNames[cfg.Type])
+}

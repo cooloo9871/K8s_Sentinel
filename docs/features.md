@@ -337,7 +337,7 @@ The Workloads list covers what is running. **Vulnerabilities → Registries** co
 
 Trivy Operator only looks at workloads in the cluster, so here Sentinel starts the scans itself, one short-lived Trivy pod per image in `sentinel-system`.
 
-- **Registries**: Harbor, a self-hosted Docker Registry, and quay.io. Each has a URL and optional credentials
+- **Registries**: Harbor, a self-hosted Docker Registry, and quay.io. Each has a URL and optional credentials. The type decides how repositories are listed, so saving or testing a registry asks it what it is and refuses a type that does not match: Docker Hub entered as Harbor, say. Anything that is neither Harbor nor Quay is a Docker Registry. A registry that cannot be reached is not refused on this account
 - **A registry with a certificate from your own CA**: paste the contents of the CA's `ca.pem` into **CA certificate** and the registry is verified against it, for listing and for the scans alike. The CA is added to the public ones, not swapped for them, so a scan can still download its vulnerability database. **Skip TLS certificate verification** is the other way in, and checks nothing
 - **Filters choose what is scanned**, one per line or separated by commas, as `repository` or `repository:tag` with `*` as a wildcard:
   - `library/*` is every image in the project `library`

@@ -71,6 +71,9 @@ func createRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if !typeMatches(w, r, c) {
+			return
+		}
 		store.Create(c)
 		_ = scans.Start(c.ID)
 		writeJSON(w, http.StatusCreated, viewRegistry(c, scans))
@@ -91,6 +94,9 @@ func updateRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 		if !keepPassword(store, &c, w) {
 			return
 		}
+		if !typeMatches(w, r, c) {
+			return
+		}
 		if !store.Update(c) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -100,6 +106,18 @@ func updateRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 		saved, _ := store.Get(c.ID)
 		writeJSON(w, http.StatusOK, viewRegistry(saved, scans))
 	}
+}
+
+// typeMatches answers 400 for a registry that says it is another type than the
+// one chosen.
+func typeMatches(w http.ResponseWriter, r *http.Request, c registry.Config) bool {
+	ctx, cancel := context.WithTimeout(r.Context(), 20*time.Second)
+	defer cancel()
+	if err := registry.CheckType(ctx, c); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return false
+	}
+	return true
 }
 
 // keepPassword fills in the saved password for an edit that left the field
@@ -164,6 +182,9 @@ func testRegistry(store *registry.Store) http.HandlerFunc {
 			return
 		}
 		if !keepPassword(store, &c, w) {
+			return
+		}
+		if !typeMatches(w, r, c) {
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)

@@ -1102,3 +1102,42 @@ func TestBuildJobMountsTheCA(t *testing.T) {
 		}
 	}
 }
+
+func TestCheckType(t *testing.T) {
+	serve := func(paths map[string]string) string {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			body, ok := paths[r.URL.Path]
+			if !ok {
+				http.NotFound(w, r)
+				return
+			}
+			fmt.Fprint(w, body)
+		}))
+		t.Cleanup(srv.Close)
+		return srv.URL
+	}
+	harbor := serve(map[string]string{"/api/v2.0/systeminfo": `{"auth_mode":"db_auth"}`})
+	quay := serve(map[string]string{"/api/v1/discovery": `{"swagger":"2.0","paths":{"/api/v1/repository":{}}}`})
+	plain := serve(nil)
+	gone := httptest.NewServer(http.NotFoundHandler())
+	gone.Close()
+
+	for _, c := range []struct{ name, url, typ, want string }{
+		{"harbor as harbor", harbor, TypeHarbor, ""},
+		{"quay as quay", quay, TypeQuay, ""},
+		{"plain as docker", plain, TypeDocker, ""},
+		{"plain as harbor", plain, TypeHarbor, "is not Harbor: choose Docker Registry"},
+		{"plain as quay", plain, TypeQuay, "is not Quay: choose Docker Registry"},
+		{"harbor as docker", harbor, TypeDocker, "is Harbor, not Docker Registry"},
+		{"quay as harbor", quay, TypeHarbor, "is Quay, not Harbor"},
+		{"unreachable is not refused", gone.URL, TypeHarbor, ""},
+	} {
+		err := CheckType(context.Background(), Config{URL: c.url, Type: c.typ})
+		switch {
+		case c.want == "" && err != nil:
+			t.Errorf("%s: refused: %v", c.name, err)
+		case c.want != "" && (err == nil || !strings.Contains(err.Error(), c.want)):
+			t.Errorf("%s: got %v, want %q", c.name, err, c.want)
+		}
+	}
+}
