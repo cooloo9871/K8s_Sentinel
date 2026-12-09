@@ -452,3 +452,38 @@ func TestTrafficBetweenOutsidersIsSkipped(t *testing.T) {
 		t.Error("skipped with no addresses to go by")
 	}
 }
+
+// The agent carries 31 bytes of a name. A Service's full name is longer than
+// that more often than not, and the end it lost is the one thing known.
+func TestACutServiceNameIsCompleted(t *testing.T) {
+	for _, c := range []struct{ got, want string }{
+		{"web.sentinel-exp.svc.cluster", "web.sentinel-exp.svc.cluster.local"},
+		{"kubernetes.default.svc.cluster", "kubernetes.default.svc.cluster.local"},
+		// Cut right after "svc": the domain's first label did not fit either.
+		{"prometheus.monitoring.svc", "prometheus.monitoring.svc.cluster.local"},
+		// Short enough to have arrived whole: this is what was asked for.
+		{"web.shop.svc", "web.shop.svc"},
+		{"web.shop.svc.cluster.local", "web.shop.svc.cluster.local"},
+		// Not the cluster's domain, and not a Service's name.
+		{"web.sentinel-exp.svc.clusterx", "web.sentinel-exp.svc.clusterx"},
+		{"a-rather-long-name.example", "a-rather-long-name.example"},
+		{"svc.cluster", "svc.cluster"},
+	} {
+		if got := completeDNSName(c.got, "cluster.local"); got != c.want {
+			t.Errorf("%s: %s, want %s", c.got, got, c.want)
+		}
+	}
+	if got := completeDNSName("web.sentinel-exp.svc.cluster", ""); got != "web.sentinel-exp.svc.cluster" {
+		t.Errorf("with no domain known: %s", got)
+	}
+}
+
+func TestClusterDomainComesFromTheSearchList(t *testing.T) {
+	conf := "search sentinel-system.svc.k8s.example svc.k8s.example k8s.example\nnameserver 10.96.0.10\noptions ndots:5\n"
+	if got := searchClusterDomain(conf); got != "k8s.example" {
+		t.Errorf("domain = %q", got)
+	}
+	if got := searchClusterDomain("nameserver 8.8.8.8\n"); got != "" {
+		t.Errorf("domain = %q with no search list", got)
+	}
+}

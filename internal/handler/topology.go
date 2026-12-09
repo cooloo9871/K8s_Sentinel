@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"sort"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
@@ -42,8 +43,10 @@ type TopologyNode struct {
 
 // PortStat is one destination port's share of an aggregated edge.
 type PortStat struct {
-	Port  string `json:"port"`
-	Count int    `json:"count"`
+	// "TCP", "UDP" or "SCTP"; empty in a history recorded before it was kept.
+	Protocol string `json:"protocol,omitempty"`
+	Port     string `json:"port"`
+	Count    int    `json:"count"`
 }
 
 // TopologyEdge is one drawn connection. The handler emits at most one edge per
@@ -106,11 +109,12 @@ func normalizePort(port string) string {
 	return port
 }
 
-// portStats flattens a port→count map into a count-descending slice.
+// portStats flattens a "port/protocol"→count map into a count-descending slice.
 func portStats(ports map[string]int) []PortStat {
 	out := make([]PortStat, 0, len(ports))
 	for p, c := range ports {
-		out = append(out, PortStat{Port: p, Count: c})
+		port, proto, _ := strings.Cut(p, "/")
+		out = append(out, PortStat{Port: port, Protocol: proto, Count: c})
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].Count > out[j].Count })
 	return out
@@ -487,7 +491,7 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 			}
 		}
 		if e.Port != "" {
-			ev.ports[normalizePort(e.Port)] += e.Count
+			ev.ports[normalizePort(e.Port)+"/"+e.Protocol] += e.Count
 			if e.HealthProbe || (srcNode.Kind == "node" && dstPod != "" &&
 				k8sStore.IsHealthProbe(ctx, srcNode.Label, dstNs, dstPod, e.Port)) {
 				ev.healthProbe = true

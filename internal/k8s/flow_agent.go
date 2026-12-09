@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -234,6 +235,72 @@ func pbAddr(ip *pbflow.IP) string {
 	return ""
 }
 
+// The agent copies the first 31 bytes of the name a lookup asks for, as it is
+// on the wire: each label behind a byte for its length. A label that does not
+// fit whole is left off, so a longer name arrives cut short at a dot.
+const agentDNSNameBytes = 31
+
+// cutDNSName is a name as the agent would report it.
+func cutDNSName(labels []string) []string {
+	used := 0
+	for i, l := range labels {
+		if used += 1 + len(l); used > agentDNSNameBytes {
+			return labels[:i]
+		}
+	}
+	return labels
+}
+
+// completeDNSName gives a Service's name back the end the agent cut off.
+// web.shop.svc.cluster.local is longer than the agent carries, as most
+// Services' names are, and arrives as web.shop.svc.cluster. Where what follows
+// "svc" is the start of the cluster's domain, and the whole name cut the
+// agent's way is exactly what arrived, the whole name is what was asked for.
+// Any other name that was cut stays cut: nothing says how it went on.
+func completeDNSName(name, domain string) string {
+	if domain == "" {
+		return name
+	}
+	labels, want := strings.Split(name, "."), strings.Split(domain, ".")
+	for i := len(labels) - 1; i >= 2; i-- {
+		if labels[i] != "svc" {
+			continue
+		}
+		rest := labels[i+1:]
+		if len(rest) >= len(want) || !slices.Equal(rest, want[:len(rest)]) {
+			return name
+		}
+		whole := append(slices.Clone(labels[:i+1]), want...)
+		if slices.Equal(cutDNSName(whole), labels) {
+			return strings.Join(whole, ".")
+		}
+		return name
+	}
+	return name
+}
+
+// clusterDomain is the cluster's DNS domain, read once from the search list
+// the kubelet gave this pod: its "svc.<domain>" entry.
+var clusterDomain = sync.OnceValue(func() string {
+	data, _ := os.ReadFile("/etc/resolv.conf")
+	return searchClusterDomain(string(data))
+})
+
+func searchClusterDomain(resolvConf string) string {
+	for _, line := range strings.Split(resolvConf, "\n") {
+		fields := strings.Fields(line)
+		if len(fields) == 0 || fields[0] != "search" {
+			continue
+		}
+		for _, s := range fields[1:] {
+			if d, ok := strings.CutPrefix(s, "svc."); ok {
+				return strings.TrimSuffix(d, ".")
+			}
+		}
+	}
+	return ""
+}
+
 var dnsRcodes = map[uint32]string{
 	0: "NoError", 1: "FormErr", 2: "ServFail", 3: "NXDomain", 4: "NotImp", 5: "Refused",
 }
@@ -356,7 +423,7 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 
 	if r.GetDnsId() != 0 || r.GetDnsFlags() != 0 || r.GetDnsName() != "" {
 		f.L7Type = "DNS"
-		f.DNSQuery = strings.TrimSuffix(r.GetDnsName(), ".")
+		f.DNSQuery = completeDNSName(strings.TrimSuffix(r.GetDnsName(), "."), clusterDomain())
 		if r.GetDnsFlags()&0x8000 != 0 { // a response; a query has no result yet
 			f.DNSRcode = dnsRcodes[r.GetDnsFlags()&0xf]
 		}

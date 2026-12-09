@@ -223,3 +223,50 @@ func TestPodSourceIsNotWorld(t *testing.T) {
 		t.Error("a pod source was labelled as outside the cluster")
 	}
 }
+
+// Hubble reports each packet. A request let through is not a connection until
+// it is answered: to a closed port it never is.
+func TestAnOpeningIsDrawnOnlyOnceAnswered(t *testing.T) {
+	s := NewStore(nil, nil, nil, "")
+	syn := func(port uint32) CiliumFlow {
+		return CiliumFlow{Verdict: "allowed", Protocol: "TCP", Opening: true,
+			SrcNs: "demo", SrcPod: "client", SrcIP: "10.0.0.7", SrcPort: 41000 + port,
+			DstNs: "demo", DstPod: "web", DstIP: "10.0.1.9", DstPort: port}
+	}
+	answer := func(port uint32) CiliumFlow {
+		return CiliumFlow{Verdict: "allowed", Protocol: "TCP", IsReply: true, Answered: true,
+			SrcNs: "demo", SrcPod: "web", SrcIP: "10.0.1.9", SrcPort: port,
+			DstNs: "demo", DstPod: "client", DstIP: "10.0.0.7", DstPort: 41000 + port}
+	}
+	// Reported at three points on its way, as Cilium does.
+	for i := 0; i < 3; i++ {
+		s.updateCiliumTopo(syn(80))
+		s.updateCiliumTopo(syn(81))
+	}
+	if got := s.ListCiliumTopoEntries(); len(got) != 0 {
+		t.Fatalf("entries = %+v before any answer", got)
+	}
+	s.updateCiliumTopo(answer(80))
+	s.updateCiliumTopo(answer(80)) // the answer is reported more than once too
+
+	got := s.ListCiliumTopoEntries()
+	if len(got) != 1 || got[0].Port != "80" || got[0].Count != 3 {
+		t.Errorf("entries = %+v, want port 80 alone, counted as often as it was reported", got)
+	}
+}
+
+// One port number is two ports, one per protocol.
+func TestAPortIsKeptPerProtocol(t *testing.T) {
+	s := NewStore(nil, nil, nil, "")
+	for _, proto := range []string{"TCP", "UDP", "UDP"} {
+		s.updateCiliumTopo(CiliumFlow{Verdict: "allowed", Protocol: proto,
+			SrcNs: "demo", SrcPod: "client", DstNs: "kube-system", DstPod: "dns", DstPort: 53})
+	}
+	counts := map[string]int{}
+	for _, e := range s.ListCiliumTopoEntries() {
+		counts[e.Port+"/"+e.Protocol] = e.Count
+	}
+	if counts["53/TCP"] != 1 || counts["53/UDP"] != 2 || len(counts) != 2 {
+		t.Errorf("counts = %v", counts)
+	}
+}

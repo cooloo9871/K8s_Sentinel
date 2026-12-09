@@ -97,8 +97,10 @@ type Store struct {
 	// Cilium topology buffer — unique connections from Hubble flows, kept for
 	// ciliumTopoWindow
 	ciliumTopoMu      sync.RWMutex
-	ciliumTopo        map[string]CiliumTopoEntry // key: "srcID|dstID|port"
+	ciliumTopo        map[string]CiliumTopoEntry // key: "srcID|dstID|port|protocol|verdict"
 	ciliumTopoCleanup uint64                     // triggers lazy eviction every N updates
+	// Connection requests waiting to be answered: see holdOpening.
+	openings map[string]opening
 	// Whether any flow has ever arrived, which the window cannot answer. A
 	// cluster that has been quiet for 15 minutes looks identical to one where
 	// Hubble delivers nothing, and only one of those is a problem.
@@ -165,6 +167,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		tetragonSubs: make(map[chan TetragonEvent]struct{}),
 		ciliumSubs:   make(map[chan CiliumFlow]struct{}),
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
+		openings:     make(map[string]opening),
 		ipCacheTTL:   30 * time.Second,
 		ingestion:    NewIngestionHealth(),
 		flowAgent:    newFlowTranslator(),
@@ -291,12 +294,77 @@ func topoPort(p uint32) string {
 // markAnswered notes, on the denial of the connection this flow answers, that
 // the same connection has since got through. f runs from the answering end.
 func (s *Store) markAnswered(f CiliumFlow) {
-	key := topoEndID(f.DstNs, f.DstPod, f.DstIP) + "|" + topoEndID(f.SrcNs, f.SrcPod, f.SrcIP) + "|" + topoPort(f.SrcPort) + "|dropped"
+	key := topoEndID(f.DstNs, f.DstPod, f.DstIP) + "|" + topoEndID(f.SrcNs, f.SrcPod, f.SrcIP) + "|" + topoPort(f.SrcPort) + "|TCP|dropped"
 	s.ciliumTopoMu.Lock()
 	defer s.ciliumTopoMu.Unlock()
 	if entry, ok := s.ciliumTopo[key]; ok {
 		entry.Answered = time.Now()
 		s.ciliumTopo[key] = entry
+	}
+}
+
+// opening is a connection request that was let through and not yet answered,
+// with how many times Hubble reported it on its way.
+type opening struct {
+	flow CiliumFlow
+	n    int
+	at   time.Time
+}
+
+const (
+	openingWait = 15 * time.Second
+	openingsMax = 20000
+)
+
+func openingKey(srcIP string, srcPort uint32, dstIP string, dstPort uint32) string {
+	return fmt.Sprintf("%s:%d>%s:%d", srcIP, srcPort, dstIP, dstPort)
+}
+
+// holdOpening keeps a connection request back until its answer is seen. A
+// request to a port nobody listens on, or to a host that is not there, is let
+// through by every policy and then goes unanswered; drawn, it reads as a
+// connection that works. The same request refused at its destination is also
+// reported as let through where it left the source. Neither is a connection.
+// One that is answered is drawn then, and counted as many times as it was
+// reported.
+func (s *Store) holdOpening(f CiliumFlow) {
+	key := openingKey(f.SrcIP, f.SrcPort, f.DstIP, f.DstPort)
+	now := time.Now()
+	s.ciliumTopoMu.Lock()
+	defer s.ciliumTopoMu.Unlock()
+	o, held := s.openings[key]
+	if !held && len(s.openings) >= openingsMax {
+		for k, v := range s.openings {
+			if now.Sub(v.at) > openingWait {
+				delete(s.openings, k)
+			}
+		}
+		if len(s.openings) >= openingsMax {
+			return
+		}
+	}
+	if !held || now.Sub(o.at) > openingWait {
+		o = opening{flow: f}
+	}
+	o.n++
+	o.at = now
+	s.openings[key] = o
+}
+
+// answerOpening draws the request this flow answers, if one is waiting. f runs
+// from the answering end.
+func (s *Store) answerOpening(f CiliumFlow) {
+	key := openingKey(f.DstIP, f.DstPort, f.SrcIP, f.SrcPort)
+	s.ciliumTopoMu.Lock()
+	o, held := s.openings[key]
+	delete(s.openings, key)
+	s.ciliumTopoMu.Unlock()
+	if !held || time.Since(o.at) > openingWait {
+		return
+	}
+	o.flow.Opening = false
+	for i := 0; i < o.n; i++ {
+		s.updateCiliumTopo(o.flow)
 	}
 }
 
@@ -315,7 +383,12 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	if f.IsReply {
 		if f.Answered {
 			s.markAnswered(f)
+			s.answerOpening(f)
 		}
+		return
+	}
+	if f.Opening {
+		s.holdOpening(f)
 		return
 	}
 	// Neighbour discovery, router adverts, multicast and broadcast: the
@@ -344,7 +417,8 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	// graph while the policy was still denying — and it made the handler's
 	// "blocked wins over allowed" rule unreachable, since only one of the two
 	// could ever be in the buffer.
-	key := srcID + "|" + dstID + "|" + port + "|" + f.Verdict
+	// The protocol too: TCP 53 and UDP 53 are two ports.
+	key := srcID + "|" + dstID + "|" + port + "|" + f.Protocol + "|" + f.Verdict
 	// Whether a policy that exists can be named for a denial, asked while it
 	// is being denied: the policy may be gone by the time the graph is read.
 	attributed := false

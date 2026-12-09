@@ -64,9 +64,9 @@ interface TopologyEdge {
   deniedBy?: string
   healthProbe?: boolean
   // Aggregated per-port breakdown (count-desc); ephemeral ports appear as "dynamic"
-  ports?: { port: string; count: number }[]
+  ports?: { port: string; protocol?: string; count: number }[]
   // On a denied edge: the ports of the same pair that went through
-  allowedPorts?: { port: string; count: number }[]
+  allowedPorts?: { port: string; protocol?: string; count: number }[]
   // On the live graph: when the count began
   since?: string
   // L7 (populated from Cilium/Hubble data)
@@ -102,6 +102,12 @@ interface TopologyResponse {
 
 // What to call an endpoint. An external node's label is its address, so naming
 // it twice says nothing; the kind is the useful half.
+// "8080/TCP"; a port recorded before the protocol was kept has none to show.
+function portLabel(p: { port: string; protocol?: string }) {
+  const port = p.port === 'dynamic' ? 'dynamic (ephemeral)' : p.port
+  return p.protocol ? `${port}/${p.protocol}` : port
+}
+
 function endpointName(node: TopologyNode | undefined, fallback: string): string {
   if (node?.kind === 'external' && node.label === node.ip) return node.network ?? 'External'
   return node?.label ?? fallback
@@ -1190,8 +1196,8 @@ export function NetworkTopologyPage() {
                           </span>
                           <div className="mt-1 flex flex-col gap-0.5">
                             {selectedEdge.ports.map(p => (
-                              <div key={p.port} className="flex justify-between font-mono text-[11px]">
-                                <span>{p.port === 'dynamic' ? 'dynamic (ephemeral)' : p.port}</span>
+                              <div key={`${p.port}/${p.protocol ?? ''}`} className="flex justify-between font-mono text-[11px]">
+                                <span>{portLabel(p)}</span>
                                 <span className="text-muted-foreground">×{p.count}</span>
                               </div>
                             ))}
@@ -1203,8 +1209,8 @@ export function NetworkTopologyPage() {
                           <span className="text-muted-foreground">Allowed ports</span>
                           <div className="mt-1 flex flex-col gap-0.5">
                             {selectedEdge.allowedPorts.map(p => (
-                              <div key={p.port} className="flex justify-between font-mono text-[11px]">
-                                <span>{p.port === 'dynamic' ? 'dynamic (ephemeral)' : p.port}</span>
+                              <div key={`${p.port}/${p.protocol ?? ''}`} className="flex justify-between font-mono text-[11px]">
+                                <span>{portLabel(p)}</span>
                                 <span className="text-muted-foreground">×{p.count}</span>
                               </div>
                             ))}

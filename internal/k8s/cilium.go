@@ -52,6 +52,10 @@ type CiliumFlow struct {
 	// handshake. It is the proof that the request before it was not dropped
 	// anywhere on the way.
 	Answered bool `json:"-"`
+	// A connection request and nothing more, let through: the SYN of a TCP
+	// handshake, as Hubble reports each packet. It says the request was not
+	// refused, not that anyone answered it.
+	Opening bool `json:"-"`
 	// Whether Cilium identified the source as outside the cluster. Kept because
 	// the address cannot be trusted to say so: inbound NodePort traffic forwarded
 	// across nodes is SNATed to the ingress node's cilium_host, so the IP looks
@@ -373,6 +377,7 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 		flow.SrcPort = f.L4.TCP.SrcPort
 		flow.DstPort = f.L4.TCP.DstPort
 		flow.Answered = flow.IsReply && flow.Verdict == "allowed" && f.L4.TCP.Flags.SYN && f.L4.TCP.Flags.ACK
+		flow.Opening = !flow.IsReply && flow.Verdict == "allowed" && f.L4.TCP.Flags.SYN && !f.L4.TCP.Flags.ACK
 	} else if f.L4.UDP != nil {
 		flow.Protocol = "UDP"
 		flow.SrcPort = f.L4.UDP.SrcPort
