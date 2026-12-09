@@ -32,6 +32,9 @@ type TopologyNode struct {
 	CriticalVulns int `json:"criticalVulns,omitempty"`
 	// A pod in the history that no longer exists.
 	Gone bool `json:"gone,omitempty"`
+	// Set with Gone for one that is not deleted: it ran to an end and is
+	// still there, as a Job's pods are.
+	Finished bool `json:"finished,omitempty"`
 	// On an address outside the cluster: the internal network it is in, by
 	// the list in the settings. Without one it is taken for the internet's.
 	Network string `json:"network,omitempty"`
@@ -351,6 +354,7 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 			if history && missing(ns, pod) {
 				// The address it had: the one its flows carried.
 				node.Gone, node.IP = true, ip
+				node.Finished = nodeIPMap.FinishedPods[id]
 			}
 			return id, node
 		}
@@ -415,6 +419,12 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 		// policy that refused it no longer does. Not a refused request, which
 		// is refused on a connection that is answered all along.
 		if !history && e.Verdict == "dropped" && e.L7Type == "" && e.Answered.After(e.LastSeen) {
+			continue
+		}
+		// And when the policy named for it is gone, with no other in its
+		// place: nothing is left to refuse the connection.
+		if !history && e.Verdict == "dropped" && e.Attributed &&
+			k8sStore.AttributeFlowDenial(ctx, e.SrcNs, e.SrcPod, e.DstNs, e.DstPod, e.Direction) == "" {
 			continue
 		}
 		srcID, srcNode := resolveID(e.SrcPod, e.SrcNs, e.SrcIP, e.SrcIsWorld)

@@ -49,6 +49,8 @@ interface TopologyNode {
   network?: string
   // In the history: a pod that no longer exists
   gone?: boolean
+  // With gone: not deleted, but run to an end and still there
+  finished?: boolean
 }
 
 interface TopologyEdge {
@@ -120,7 +122,8 @@ function PodNode({ data }: { data: TopologyNode }) {
   // which of the two red borders this is.
   // A pod of the past that no longer exists: dashed and faded, the way a
   // thing that is not there is drawn.
-  const border = data.gone ? 'border-dashed border-muted-foreground/50'
+  const border = data.finished ? 'border-muted-foreground/50'
+    : data.gone ? 'border-dashed border-muted-foreground/50'
     : data.quarantined ? 'border-red-500 border-2'
     : anomaly ? 'border-red-500/70'
     : 'border-primary/40'
@@ -622,7 +625,8 @@ export function NetworkTopologyPage() {
       exposed: nodes.some(n => ((n.data as TopologyNode).exposures?.length ?? 0) > 0),
       quarantined: nodes.some(n => (n.data as TopologyNode).quarantined),
       vulnerable: nodes.some(n => ((n.data as TopologyNode).criticalVulns ?? 0) > 0),
-      gone: nodes.some(n => (n.data as TopologyNode).gone),
+      gone: nodes.some(n => (n.data as TopologyNode).gone && !(n.data as TopologyNode).finished),
+      finished: nodes.some(n => (n.data as TopologyNode).finished),
       blocked: edges.some(e => (e.data as EdgeVisualData | undefined)?.blocked),
     }
   }, [nodes, edges])
@@ -749,7 +753,7 @@ export function NetworkTopologyPage() {
               { label: 'Hide health probes', checked: hideProbes, set: setHideProbes },
               { label: 'Exposed only', checked: exposedOnly, set: setExposedOnly },
               { label: 'Auto refresh', checked: autoRefresh, set: setAutoRefresh },
-              ...(live ? [] : [{ label: 'Show deleted pods', checked: showDeleted, set: setShowDeleted }]),
+              ...(live ? [] : [{ label: 'Show deleted and completed pods', checked: showDeleted, set: setShowDeleted }]),
             ]).map(o => (
               <label
                 key={o.label}
@@ -781,6 +785,12 @@ export function NetworkTopologyPage() {
             <span className="flex items-center gap-1.5">
               <span className="size-2.5 rounded border border-dashed border-muted-foreground/50 inline-block" />
               Deleted
+            </span>
+          )}
+          {legend.finished && (
+            <span className="flex items-center gap-1.5">
+              <span className="size-2.5 rounded border border-muted-foreground/50 inline-block" />
+              Completed
             </span>
           )}
           {legend.exposed && (

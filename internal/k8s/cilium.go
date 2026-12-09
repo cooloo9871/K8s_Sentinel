@@ -500,6 +500,11 @@ type CiliumTopoEntry struct {
 	// answered. Later than LastSeen, the denial is over. Not kept in the
 	// history, where a denial stays what it was.
 	Answered time.Time `json:"-"`
+	// On a denial: a policy that existed could be named for it when it was
+	// denied. With none to name any more, that policy is gone and so is the
+	// denial. One never explained stays, since its cause is not known to be
+	// over. Not kept in the history.
+	Attributed bool `json:"-"`
 	// When the live buffer first held it, which is what Count counts from.
 	// Not kept in the history, where a count is for the hours asked for.
 	FirstSeen time.Time `json:"-"`

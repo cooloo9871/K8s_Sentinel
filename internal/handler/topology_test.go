@@ -566,3 +566,53 @@ func TestALiveEdgeSaysWhenItsCountBegan(t *testing.T) {
 		t.Errorf("history edge = %+v, want no since", e)
 	}
 }
+
+// A denial whose policy could be named when it happened, and for which none
+// can be named now, has lost its policy: nothing refuses that connection any
+// more. One that never had a name stays, its cause not known to be over.
+func TestADenialEndsWithItsPolicy(t *testing.T) {
+	now := time.Now()
+	store := k8s.NewStore(nil, nil, nil, "")
+	explained := entry("a", "dropped", now)
+	explained.Attributed = true
+	unexplained := entry("b", "dropped", now)
+	unexplained.DstPod = "other"
+	store.SeedCiliumTopoForTest([]k8s.CiliumTopoEntry{explained, unexplained})
+
+	resp := buildCiliumTopology(context.Background(), store, nil, k8s.NodeIPMap{}, nil, nil, false)
+
+	if e := findEdge(resp, "demo/client", "demo/server"); e != nil {
+		t.Errorf("edge = %+v, want the denial gone with its policy", e)
+	}
+	if e := findEdge(resp, "demo/client", "demo/other"); e == nil || !e.Blocked {
+		t.Errorf("edge = %+v, want the unexplained denial kept", e)
+	}
+	// The past is what it was.
+	past := buildTopology(context.Background(), store, []k8s.CiliumTopoEntry{explained}, true, nil, k8s.NodeIPMap{}, nil, nil, false)
+	if e := findEdge(past, "demo/client", "demo/server"); e == nil || !e.Blocked {
+		t.Errorf("history edge = %+v, want the denial kept", e)
+	}
+}
+
+// A Job's pod that ran to an end is still there. The history does not call it
+// deleted.
+func TestHistoryTellsAFinishedPodFromADeletedOne(t *testing.T) {
+	now := time.Now()
+	ips := map[string]k8s.IPInfo{"10.1.0.7": {IP: "10.1.0.7", Name: "api", Namespace: "shop", Kind: "pod"}}
+	from := func(key, pod string) k8s.CiliumTopoEntry {
+		return k8s.CiliumTopoEntry{Key: key, SrcNs: "shop", SrcPod: pod, SrcIP: "10.1.0.9", DstNs: "shop", DstPod: "api",
+			Port: "8080", Verdict: "allowed", Count: 1, LastSeen: now.Add(-time.Hour)}
+	}
+	nodes := k8s.NodeIPMap{FinishedPods: map[string]bool{"shop/backup-1": true}}
+	resp := buildTopology(context.Background(), k8s.NewStore(nil, nil, nil, ""),
+		[]k8s.CiliumTopoEntry{from("a", "backup-1"), from("b", "old-web")}, true, ips, nodes, nil, nil, false)
+
+	got := map[string][2]bool{}
+	for _, n := range resp.Nodes {
+		got[n.ID] = [2]bool{n.Gone, n.Finished}
+	}
+	want := map[string][2]bool{"shop/backup-1": {true, true}, "shop/old-web": {true, false}, "shop/api": {false, false}}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("gone, finished = %v, want %v", got, want)
+	}
+}

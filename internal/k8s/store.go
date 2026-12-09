@@ -344,6 +344,10 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	// "blocked wins over allowed" rule unreachable, since only one of the two
 	// could ever be in the buffer.
 	key := srcID + "|" + dstID + "|" + port + "|" + f.Verdict
+	// Whether a policy that exists can be named for a denial, asked while it
+	// is being denied: the policy may be gone by the time the graph is read.
+	attributed := f.Verdict == "dropped" && (f.PolicyName != "" ||
+		s.AttributeFlowDenial(context.Background(), f.SrcNs, f.SrcPod, f.DstNs, f.DstPod, f.Direction) != "")
 
 	s.ciliumTopoMu.Lock()
 	entry := s.ciliumTopo[key]
@@ -366,6 +370,7 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 		if f.Direction != "" {
 			entry.Direction = f.Direction
 		}
+		entry.Attributed = entry.Attributed || attributed
 	}
 	entry.Count++
 	entry.LastSeen = time.Now()
@@ -767,6 +772,8 @@ type IPInfo struct {
 	Name      string
 	Namespace string
 	Kind      string // "pod" | "service"
+	// A pod's node, as its spec names it.
+	Node string
 }
 
 // ListClusterIPs returns a map of IP → IPInfo for all pods and services in the cluster.
@@ -794,6 +801,7 @@ func (s *Store) ListClusterIPs(ctx context.Context) (map[string]IPInfo, error) {
 					Name:      p.Name,
 					Namespace: p.Namespace,
 					Kind:      "pod",
+					Node:      p.Spec.NodeName,
 				}
 			}
 		}
@@ -836,6 +844,9 @@ type NodeIPMap struct {
 	// Every running pod on the host network, "namespace/name" to its node's
 	// address. They are in no map of pod addresses, having none of their own.
 	HostPods map[string]string
+	// "namespace/name" of the pods that ran to an end and are still there: a
+	// Job's, mostly. Neither running nor deleted.
+	FinishedPods map[string]bool
 }
 
 func hostListenerKey(node, protocol, port string) string {
@@ -938,7 +949,11 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 	if pods, err := s.typed.CoreV1().Pods("").List(ctx, fromCache); err == nil {
 		result.hostListeners = hostListeners(pods.Items)
 		result.HostPods = map[string]string{}
+		result.FinishedPods = map[string]bool{}
 		for _, p := range pods.Items {
+			if p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+				result.FinishedPods[p.Namespace+"/"+p.Name] = true
+			}
 			if p.Spec.HostNetwork && p.Status.Phase == corev1.PodRunning {
 				result.HostPods[p.Namespace+"/"+p.Name] = p.Status.HostIP
 			}

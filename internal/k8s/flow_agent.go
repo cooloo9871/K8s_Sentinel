@@ -61,8 +61,11 @@ type flowTranslator struct {
 	// with their names. A kernel numbers its causes as it was built, so two
 	// nodes of one cluster can disagree, and do during an upgrade.
 	causes map[string]map[uint32]string
-	conns  map[connKey]connState
-	seen   int
+	// Agent address → when it last said so, which it does every fifteen
+	// seconds for as long as it runs.
+	causesAt map[string]time.Time
+	conns    map[connKey]connState
+	seen     int
 	// When the address map was last read again for an unknown pod address.
 	namesRead time.Time
 }
@@ -78,7 +81,7 @@ type connState struct {
 }
 
 func newFlowTranslator() *flowTranslator {
-	return &flowTranslator{causes: map[string]map[uint32]string{}, conns: map[connKey]connState{}}
+	return &flowTranslator{causes: map[string]map[uint32]string{}, causesAt: map[string]time.Time{}, conns: map[connKey]connState{}}
 }
 
 // setCauses records a node's numbering. all is every cause the node's kernel
@@ -93,7 +96,27 @@ func (t *flowTranslator) setCauses(agentIP string, all map[string]uint32) {
 	}
 	t.mu.Lock()
 	t.causes[agentIP] = picked
+	t.causesAt[agentIP] = time.Now()
 	t.mu.Unlock()
+}
+
+// agentOn reports whether an agent is running on the node, going by how
+// recently one there last reported.
+func (t *flowTranslator) agentOn(node string, nodes NodeIPMap, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	for ip, at := range t.causesAt {
+		if nodes.IPToName[ip] == node && now.Sub(at) < time.Minute {
+			return true
+		}
+	}
+	return false
+}
+
+// ofCluster reports whether an address is a node's or inside a pod network.
+func ofCluster(addr string, nodes NodeIPMap) bool {
+	_, node := nodes.IPToName[addr]
+	return node || IPInCIDRs(addr, nodes.PodCIDRs)
 }
 
 // knows reports whether the node of that agent has said how it numbers its
@@ -236,6 +259,15 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	if srcInfo.Kind == "service" || dstInfo.Kind == "service" {
 		return CiliumFlow{}, false
 	}
+	// An agent watches the node's own interfaces, and they carry what the
+	// rest of the network segment says to itself: other hosts' broadcasts,
+	// their connections with each other. With neither end in the cluster it
+	// is none of the cluster's traffic. Only where the cluster's addresses
+	// are known, or everything would look like this.
+	if len(ips) > 0 && len(nodes.IPToName) > 0 && srcInfo.Kind == "" && dstInfo.Kind == "" &&
+		!ofCluster(src, nodes) && !ofCluster(dst, nodes) {
+		return CiliumFlow{}, false
+	}
 
 	agent := pbAddr(r.GetAgentIp())
 	f := CiliumFlow{
@@ -293,6 +325,20 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 			f.Verdict = "dropped"
 			// The wording IsPolicyDenial looks for, then the kernel's own name.
 			f.DropReason = "POLICY_DENIED (" + name + ")"
+		}
+	}
+
+	// A connection between pods on two nodes is reported by the agent of each,
+	// and counted twice. The one on the node of the pod that opened it is
+	// kept, as long as an agent is reporting from there. A drop is reported
+	// once, where it happened, and is always kept.
+	if f.Verdict == "allowed" && srcInfo.Kind == "pod" && dstInfo.Kind == "pod" && srcInfo.Node != dstInfo.Node {
+		opener := srcInfo
+		if f.IsReply {
+			opener = dstInfo
+		}
+		if f.NodeName != "" && opener.Node != "" && f.NodeName != opener.Node && t.agentOn(opener.Node, nodes, now) {
+			return CiliumFlow{}, false
 		}
 	}
 

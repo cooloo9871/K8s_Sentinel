@@ -367,3 +367,88 @@ func TestTheAgentsHandshakeAnswerIsMarked(t *testing.T) {
 		t.Error("packets from the opening end were taken for an answer")
 	}
 }
+
+// The same connection between pods on two nodes comes from the agent of each.
+// Counted from both it is twice what happened, so the node of the pod that
+// opened it is the one believed, for the request and for the answer alike.
+func TestAConnectionAcrossNodesIsCountedOnce(t *testing.T) {
+	ips := map[string]IPInfo{
+		"10.1.0.7": {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod", Node: "w1"},
+		"10.1.1.9": {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod", Node: "w2"},
+	}
+	from := func(agent *pbflow.IP, reply bool) *pbflow.Record {
+		r := tcpRecord(tcpACK)
+		r.AgentIp = agent
+		if reply {
+			r.Network.SrcAddr, r.Network.DstAddr = r.Network.DstAddr, r.Network.SrcAddr
+			r.Transport.SrcPort, r.Transport.DstPort = r.Transport.DstPort, r.Transport.SrcPort
+		}
+		return r
+	}
+	w1, w2 := v4(10, 0, 0, 5), v4(10, 0, 0, 6)
+	now := time.Now()
+
+	tr := newFlowTranslator()
+	tr.setCauses("10.0.0.5", nil)
+	tr.setCauses("10.0.0.6", nil)
+	for _, c := range []struct {
+		name  string
+		agent *pbflow.IP
+		reply bool
+		keep  bool
+	}{
+		{"request seen where it was opened", w1, false, true},
+		{"request seen where it arrived", w2, false, false},
+		{"answer seen where the connection was opened", w1, true, true},
+		{"answer seen where it was sent", w2, true, false},
+	} {
+		if _, ok := tr.translate(from(c.agent, c.reply), ips, testNodes, now); ok != c.keep {
+			t.Errorf("%s: kept = %v, want %v", c.name, ok, c.keep)
+		}
+	}
+
+	// A drop is reported where it happened and nowhere else.
+	tr.setCauses("10.0.0.6", map[string]uint32{"OVS_DROP_EXPLICIT": 8})
+	drop := from(w2, false)
+	drop.PktDropPackets, drop.PktDropLatestDropCause = 1, 8
+	if f, ok := tr.translate(drop, ips, testNodes, now); !ok || f.Verdict != "dropped" {
+		t.Errorf("a drop on the far node = %+v, %v, want it kept", f, ok)
+	}
+
+	// With no agent on the opener's node, the other node's word is all there is.
+	alone := newFlowTranslator()
+	alone.setCauses("10.0.0.6", nil)
+	if _, ok := alone.translate(from(w2, false), ips, testNodes, now); !ok {
+		t.Error("the only report of a connection was dropped")
+	}
+}
+
+// An agent sees its node's network segment, not only its cluster.
+func TestTrafficBetweenOutsidersIsSkipped(t *testing.T) {
+	nodes := NodeIPMap{IPToName: map[string]string{"10.0.0.5": "w1"}, PodCIDRs: []string{"10.1.0.0/16"}}
+	between := func(src, dst *pbflow.IP) *pbflow.Record {
+		r := tcpRecord(tcpACK)
+		r.Network.SrcAddr, r.Network.DstAddr = src, dst
+		return r
+	}
+	for _, c := range []struct {
+		name     string
+		src, dst *pbflow.IP
+		keep     bool
+	}{
+		{"two other hosts", v4(172, 20, 0, 8), v4(172, 20, 0, 9), false},
+		{"a host and the segment's broadcast", v4(172, 20, 0, 8), v4(172, 20, 255, 255), false},
+		{"a host to a pod", v4(172, 20, 0, 8), v4(10, 1, 1, 9), true},
+		{"a pod to a host", v4(10, 1, 0, 7), v4(172, 20, 0, 9), true},
+		{"a host to a node", v4(172, 20, 0, 8), v4(10, 0, 0, 5), true},
+		{"a host to a pod not yet named", v4(172, 20, 0, 8), v4(10, 1, 9, 9), true},
+	} {
+		if _, ok := newFlowTranslator().translate(between(c.src, c.dst), testIPs, nodes, time.Now()); ok != c.keep {
+			t.Errorf("%s: kept = %v, want %v", c.name, ok, c.keep)
+		}
+	}
+	// Without the cluster's addresses nothing can be called an outsider.
+	if _, ok := newFlowTranslator().translate(between(v4(172, 20, 0, 8), v4(172, 20, 0, 9)), nil, nodes, time.Now()); !ok {
+		t.Error("skipped with no addresses to go by")
+	}
+}
