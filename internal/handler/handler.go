@@ -230,8 +230,8 @@ func New(cfg Config) http.Handler {
 		// Where events are sent. The cluster's.
 		r.Group(func(r chi.Router) {
 			r.Use(clusterWide, need(auth.AreaNotifications, view))
-			r.Get("/api/alerts", listAlerts(cfg.Alerts))
-			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog))
+			r.Get("/api/alerts", listAlerts(cfg.Alerts, cfg.Dispatcher))
+			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog, cfg.RsyslogDispatch))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNotifications, manage), audited)
 				r.Post("/api/alerts/test", testAlert(cfg.Dispatcher))

@@ -109,10 +109,10 @@ func TestDeliverSetsNextSend(t *testing.T) {
 // A full queue drops rather than blocking the event path.
 func TestEnqueueDropsWhenFull(t *testing.T) {
 	d := &Dispatcher{queue: make(chan queuedSend, 1)}
-	d.enqueue("u", []byte("a"), "security") // fills the queue
+	d.enqueue("r", "u", []byte("a"), "security") // fills the queue
 	done := make(chan struct{})
 	go func() {
-		d.enqueue("u", []byte("b"), "security") // must not block
+		d.enqueue("r", "u", []byte("b"), "security") // must not block
 		close(done)
 	}()
 	select {
@@ -214,7 +214,7 @@ func TestEnqueueFailureRollsBackCooldown(t *testing.T) {
 	// Simulate what dispatch does: record cooldown, try to send, roll back on drop.
 	key := "rule|fingerprint"
 	d.last[key] = time.Now()
-	if d.enqueue("x", []byte("{}"), "security") {
+	if d.enqueue("r", "x", []byte("{}"), "security") {
 		t.Fatal("enqueue should have failed on a full queue")
 	}
 	d.rollbackCooldown(key)

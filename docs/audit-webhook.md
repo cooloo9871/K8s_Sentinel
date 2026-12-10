@@ -194,7 +194,7 @@ kubectl apply -f deploy/audit-forwarder.yaml
 - **What leaves the node.** Only the requests an admission policy refused or warned about. The rest of the log, which is nearly all of it, is read and dropped where it is
 - **How it reaches Sentinel.** Over the port Sentinel's flow agents use, which takes a caller only with the certificate Sentinel issues them. `AUDIT_WEBHOOK_TOKEN` plays no part
 - **What it needs.** Root, to read a file only root may read, and on a node with SELinux the unconfined type. It has no capabilities, cannot gain any, and mounts the two log directories read only
-- **What it does not catch.** Requests made while a forwarder was not running: each starts at the end of the log. A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can
+- **What it does not catch.** A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can; what it had to give up beyond that is counted, and **Event Sources** shows the count on that node's card under **Audit log**. A forwarder that starts again goes on from where it had read to, which Sentinel keeps for each node: requests refused while it was not running are still in the log and are passed on. They are missed only when the log was rotated in that time (what is in the rotated file is not read), or when Sentinel has no record of the node, as on a first install or after Sentinel's own data was lost: then the forwarder starts at the end of the log. A forwarder that has not reported for 90 seconds is shown as **Not Reporting**
 
 The audit profile is left as the cluster has it. `Default` records what is needed.
 

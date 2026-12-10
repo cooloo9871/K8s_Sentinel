@@ -1,5 +1,6 @@
 import axios from 'axios'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
+import type { DeliveryStatus } from '../components/DeliveryBadge'
 
 const api = axios.create({ baseURL: '/api', withCredentials: true })
 
@@ -185,6 +186,7 @@ export interface AlertRule {
   policies: string[]     // empty = all
   cooldownMin: number    // 0 = no cooldown
   enabled: boolean
+  delivery?: DeliveryStatus
 }
 
 export interface RsyslogConfig {
@@ -199,6 +201,7 @@ export interface RsyslogConfig {
   namespaces: string[]
   policies: string[]
   enabled: boolean
+  delivery?: DeliveryStatus
 }
 
 export const rsyslogApi = {

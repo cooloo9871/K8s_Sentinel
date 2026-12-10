@@ -537,6 +537,14 @@ func (s *Store) handleDropCauses(w http.ResponseWriter, r *http.Request) {
 // server's audit log.
 const AuditEventsPath = "/audit-events"
 
+// What an audit forwarder says of itself with each post, and what it is told.
+const (
+	AuditNodeHeader    = "X-Sentinel-Node"          // the node it reads the log of
+	AuditReadToHeader  = "X-Sentinel-Audit-Read-To" // every event up to this time is in this post or an earlier one
+	AuditDroppedHeader = "X-Sentinel-Audit-Dropped" // events it gave up on since its last post got through
+	AuditResumeHeader  = "X-Sentinel-Audit-Resume"  // in the answer: how far Sentinel has it down as having read
+)
+
 // auditForwarderDaemonSet is the name deploy/audit-forwarder.yaml gives the
 // forwarders, and how Sentinel knows they are installed.
 const auditForwarderDaemonSet = "sentinel-audit-forwarder"

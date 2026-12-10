@@ -293,6 +293,16 @@ place (the API server rotates by renaming), read that one from its start. A line
 is kept only if its text names an admission policy; nothing is parsed on the
 node. What is kept is posted one event to a line.
 
+With each post, and every fifteen seconds when there is nothing to send, a
+forwarder names its node and says how far it has read (the `stageTimestamp` of
+the last line) and how many events it gave up on while Sentinel could not be
+reached. Sentinel keeps this per node in its ingestion health
+(`IngestionHealth.AuditHeard`), writes the positions to
+`audit-forwarders.json` in its data directory, and answers each post with the
+position it holds. A forwarder asks before it reads a line: given a position
+it reads the log from its start and passes on only what is later; given none it
+starts at the end.
+
 It posts to the agent port, `/audit-events`, behind the same certificate the
 flow agents present. The port is one listener (`StartAgentListener`) for every
 agent Sentinel installs, opened when either DaemonSet is found: gRPC is the flow

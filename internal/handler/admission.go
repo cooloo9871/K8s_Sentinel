@@ -8,11 +8,13 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
+	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
 var auditReject struct {
@@ -149,8 +151,26 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 // AgentAuditHandler takes what Sentinel's audit forwarders read of the API
 // server's audit log. It is served on the agent port, where the caller has
 // already shown the agents' certificate, so it asks for no token.
-func AgentAuditHandler(store *admission.Store) http.Handler {
-	return admissionWebhook(store, "")
+//
+// A forwarder names its node, and with that is told how far Sentinel has it
+// down as having read, and has what it reports of itself recorded once the
+// events it sent are taken.
+func AgentAuditHandler(store *admission.Store, health *k8s.IngestionHealth) http.Handler {
+	take := admissionWebhook(store, "")
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		node := r.Header.Get(k8s.AuditNodeHeader)
+		if node == "" {
+			take(w, r)
+			return
+		}
+		w.Header().Set(k8s.AuditResumeHeader, health.AuditPosition(node))
+		rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+		take(rec, r)
+		if rec.status < 300 {
+			dropped, _ := strconv.ParseUint(r.Header.Get(k8s.AuditDroppedHeader), 10, 64)
+			health.AuditHeard(node, r.Header.Get(k8s.AuditReadToHeader), dropped)
+		}
+	})
 }
 
 // auditItem is what is read of one audit event.

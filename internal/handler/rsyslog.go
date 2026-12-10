@@ -8,12 +8,28 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
 	"github.com/cooloo9871/K8s_Sentinel/internal/rsyslog"
 )
 
-func listRsyslog(store *rsyslog.Store) http.HandlerFunc {
+// rsyslogStatus is a config and whether its messages have been reaching its
+// server.
+type rsyslogStatus struct {
+	rsyslog.Config
+	Delivery *delivery.Status `json:"delivery,omitempty"`
+}
+
+func listRsyslog(store *rsyslog.Store, dispatcher *rsyslog.Dispatcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, store.List())
+		cfgs := store.List()
+		out := make([]rsyslogStatus, len(cfgs))
+		for i, cfg := range cfgs {
+			out[i] = rsyslogStatus{Config: cfg}
+			if dispatcher != nil {
+				out[i].Delivery = dispatcher.Delivery(cfg.ID)
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	}
 }
 

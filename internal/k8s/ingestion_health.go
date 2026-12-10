@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"encoding/json"
+	"os"
 	"sort"
 	"sync"
 	"time"
@@ -24,7 +26,97 @@ type IngestionHealth struct {
 	// What the flow entry is called: "hubble", or "agent" where the flows
 	// come from Sentinel's flow agents instead.
 	flowName string
-	now      func() time.Time
+	// The audit forwarders, by node: on a cluster that has them, each one's
+	// word is the only sign its node's audit log is being read.
+	audit        map[string]*auditSource
+	auditPath    string
+	auditSavedAt time.Time
+	now          func() time.Time
+}
+
+// auditSource is one node's audit forwarder as it last reported.
+type auditSource struct {
+	heardAt    time.Time
+	readTo     string // the time of the last audit event it has passed on
+	lost       uint64
+	lastLostAt time.Time
+}
+
+const (
+	// A forwarder says it is there every quarter of a minute.
+	auditSilentAfter = 90 * time.Second
+	// One not heard from in a day is of a node that is gone.
+	auditForgetAfter = 24 * time.Hour
+)
+
+// LoadAuditPositions reads how far each forwarder had got when Sentinel last
+// wrote it down, and keeps writing it there: a forwarder that starts again is
+// told where to go on from, by a Sentinel that may have started again too.
+func (h *IngestionHealth) LoadAuditPositions(path string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.auditPath = path
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var positions map[string]string
+	if json.Unmarshal(data, &positions) != nil {
+		return
+	}
+	for node, readTo := range positions {
+		h.audit[node] = &auditSource{readTo: readTo}
+	}
+}
+
+// AuditPosition is how far a node's forwarder is known to have read.
+func (h *IngestionHealth) AuditPosition(node string) string {
+	if h == nil {
+		return ""
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if a := h.audit[node]; a != nil {
+		return a.readTo
+	}
+	return ""
+}
+
+// AuditHeard records a forwarder's report: that it is there, how far it has
+// read, and how many events it had to drop since it last got through.
+func (h *IngestionHealth) AuditHeard(node, readTo string, dropped uint64) {
+	if h == nil || node == "" {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	a := h.audit[node]
+	if a == nil {
+		a = &auditSource{}
+		h.audit[node] = a
+	}
+	now := h.now()
+	a.heardAt = now
+	if dropped > 0 {
+		a.lost += dropped
+		a.lastLostAt = now
+	}
+	if readTo > a.readTo {
+		a.readTo = readTo
+		if h.auditPath != "" && now.Sub(h.auditSavedAt) >= 10*time.Second {
+			h.auditSavedAt = now
+			positions := make(map[string]string, len(h.audit))
+			for n, src := range h.audit {
+				positions[n] = src.readTo
+			}
+			if data, err := json.Marshal(positions); err == nil {
+				tmp := h.auditPath + ".tmp"
+				if os.WriteFile(tmp, data, 0600) == nil {
+					os.Rename(tmp, h.auditPath)
+				}
+			}
+		}
+	}
 }
 
 type sourceHealth struct {
@@ -61,6 +153,7 @@ func NewIngestionHealth() *IngestionHealth {
 	return &IngestionHealth{
 		tetragon: make(map[string]*sourceHealth),
 		hubble:   &sourceHealth{},
+		audit:    make(map[string]*auditSource),
 		flowName: "hubble",
 		now:      time.Now,
 	}
@@ -246,6 +339,37 @@ func (h *IngestionHealth) Snapshot() []SourceStatus {
 		out = append(out, h.tetragon[node].snapshot("tetragon", node))
 	}
 	out = append(out, h.hubble.snapshot("hubble", h.flowName))
+
+	now := h.now()
+	nodes = nodes[:0]
+	for node, a := range h.audit {
+		switch {
+		case a.heardAt.IsZero():
+			// Only a position from before this start: not a source until its
+			// forwarder is heard from.
+		case now.Sub(a.heardAt) > auditForgetAfter:
+			delete(h.audit, node)
+		default:
+			nodes = append(nodes, node)
+		}
+	}
+	sort.Strings(nodes)
+	for _, node := range nodes {
+		a := h.audit[node]
+		st := SourceStatus{
+			Kind:        "audit",
+			Name:        node,
+			Connected:   now.Sub(a.heardAt) < auditSilentAfter,
+			LastEventAt: rfc3339(a.heardAt),
+			Lost:        a.lost,
+			LastLostAt:  rfc3339(a.lastLostAt),
+		}
+		if !st.Connected {
+			st.LastError = "The audit forwarder on this node has stopped reporting"
+			st.LastErrorAt = rfc3339(a.heardAt.Add(auditSilentAfter))
+		}
+		out = append(out, st)
+	}
 	return out
 }
 

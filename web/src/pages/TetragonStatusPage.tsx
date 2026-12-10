@@ -99,6 +99,7 @@ function hubbleState(h: IngestSource | null): { label: string; down: boolean; mu
 export function TetragonStatusPage() {
   const [agents, setAgents] = useState<TetragonAgent[]>([])
   const [hubble, setHubble] = useState<IngestSource | null>(null)
+  const [audit, setAudit] = useState<IngestSource[]>([])
   const [scan, setScan] = useState<VulnOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -115,6 +116,7 @@ export function TetragonStatusPage() {
       try {
         const ing = await fetch('/api/ingestion/health').then(r => r.json())
         setHubble((ing.sources ?? []).find((s: IngestSource) => s.kind === 'hubble') ?? null)
+        setAudit((ing.sources ?? []).filter((s: IngestSource) => s.kind === 'audit'))
       } catch { /* leave hubble as-is */ }
       // Best-effort for the same reason.
       try { setScan(await vulnApi.overview()) } catch { /* leave as-is */ }
@@ -322,6 +324,39 @@ export function TetragonStatusPage() {
               )}
             </CardContent>
           </Card>
+
+          {/* The audit forwarders, on a cluster that reads the API server's
+              audit log from its nodes. */}
+          {audit.length > 0 && (
+            <>
+              <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">Audit log</h5>
+              <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+                {audit.map(a => (
+                  <Card key={a.name} className={!a.connected ? 'border-destructive/40 bg-destructive/5' : ''}>
+                    <CardHeader className="border-b pb-3">
+                      <div className="flex items-center justify-between">
+                        <CardTitle className="text-sm font-semibold truncate" title={a.name}>{a.name}</CardTitle>
+                        {!a.connected ? (
+                          <Badge variant="destructive" className="font-medium">Not Reporting</Badge>
+                        ) : isLosing(a.lastLostAt) ? (
+                          <Badge className="bg-amber-500/15 text-amber-700 font-medium">Losing Events</Badge>
+                        ) : (
+                          <Badge className="bg-green-500/15 text-green-700 font-medium">Reporting</Badge>
+                        )}
+                      </div>
+                    </CardHeader>
+                    <CardContent className="pt-3 text-xs space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last heard</span>
+                        <span>{a.lastEventAt ? formatTWTime(a.lastEventAt) : 'None yet'}</span>
+                      </div>
+                      <LostRows lost={a.lost} lastLostAt={a.lastLostAt} noun="Events" />
+                    </CardContent>
+                  </Card>
+                ))}
+              </div>
+            </>
+          )}
 
           {/* Trivy Operator is not a stream: its health is whether reports
               exist, can be read, and are still being written. */}

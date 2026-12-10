@@ -1,8 +1,10 @@
 package k8s
 
 import (
+	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestAnAgentsLossCountersAreAddedUp(t *testing.T) {
@@ -36,5 +38,51 @@ func TestLostEventsAreCountedOnTheirSource(t *testing.T) {
 	snap := h.Snapshot()
 	if hub := snap[len(snap)-1]; hub.Lost != 9 || hub.LastLostAt == "" {
 		t.Fatalf("hubble = %+v, want 9 lost", hub)
+	}
+}
+
+func TestAnAuditForwarderIsASourceWithAPositionAndACount(t *testing.T) {
+	now := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	path := filepath.Join(t.TempDir(), "audit-forwarders.json")
+	h := NewIngestionHealth()
+	h.now = func() time.Time { return now }
+	h.LoadAuditPositions(path)
+
+	if got := h.AuditPosition("master1"); got != "" {
+		t.Fatalf("position of a forwarder never heard from = %q", got)
+	}
+	h.AuditHeard("master1", "2026-01-01T00:00:00.000001Z", 0)
+	h.AuditHeard("master1", "2026-01-01T00:00:00.000000Z", 7) // an older word does not move it back
+	if got := h.AuditPosition("master1"); got != "2026-01-01T00:00:00.000001Z" {
+		t.Fatalf("position = %q", got)
+	}
+	audit := func(h *IngestionHealth) []SourceStatus {
+		var out []SourceStatus
+		for _, s := range h.Snapshot() {
+			if s.Kind == "audit" {
+				out = append(out, s)
+			}
+		}
+		return out
+	}
+	if got := audit(h); len(got) != 1 || !got[0].Connected || got[0].Lost != 7 || got[0].LastLostAt == "" {
+		t.Fatalf("audit sources = %+v, want master1 connected with 7 lost", got)
+	}
+
+	// Silent for longer than it ever is between two words.
+	now = now.Add(2 * time.Minute)
+	if got := audit(h); got[0].Connected || got[0].LastError == "" {
+		t.Fatalf("a silent forwarder = %+v, want not connected and saying why", got[0])
+	}
+
+	// A Sentinel that starts again still knows where the forwarder was, and
+	// does not list it until it is heard from.
+	again := NewIngestionHealth()
+	again.LoadAuditPositions(path)
+	if got := again.AuditPosition("master1"); got != "2026-01-01T00:00:00.000001Z" {
+		t.Fatalf("position after a restart = %q", got)
+	}
+	if got := audit(again); len(got) != 0 {
+		t.Fatalf("after a restart, before any word: %+v", got)
 	}
 }

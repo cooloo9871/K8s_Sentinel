@@ -95,6 +95,7 @@ export function DashboardPage() {
   const [cnpAvailable, setCnpAvailable] = useState<boolean | null>(null)
   const [agents, setAgents] = useState<SourceAgent[] | null>(null)
   const [flowSource, setFlowSource] = useState<IngestSource | null>(null)
+  const [auditSources, setAuditSources] = useState<IngestSource[]>([])
   // The Event Sources card waits for every answer it counts from: a source
   // still being asked about would read as one the cluster does not have.
   const [flowsAsked, setFlowsAsked] = useState(false)
@@ -137,6 +138,7 @@ export function DashboardPage() {
       .then((d: { sources: IngestSource[] }) => {
         setIngestProblems((d.sources ?? []).filter(isIngestProblem))
         setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
+        setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit'))
       })
       .catch(() => {})
       .finally(() => setFlowsAsked(true))
@@ -162,7 +164,7 @@ export function DashboardPage() {
     .slice(0, 5)
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
-  const sources = agents === null || !flowsAsked || !scannerAsked ? null : summarizeSources(agents, flowSource, scannerState(vulns).tone)
+  const sources = agents === null || !flowsAsked || !scannerAsked ? null : summarizeSources(agents, flowSource, scannerState(vulns).tone, Date.now(), auditSources)
 
   if (loading) {
     return (

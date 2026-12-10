@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
+	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
@@ -121,6 +123,7 @@ func buildPayload(p *WebhookPayload) {
 
 // queuedSend is one webhook delivery waiting in the send queue.
 type queuedSend struct {
+	id   string // the rule's, for the record of what reached it
 	url  string
 	body []byte
 	kind string // "security" | "admission", for log labels
@@ -167,7 +170,12 @@ type Dispatcher struct {
 	// Per-URL earliest next send time. Read and written only by the sender
 	// goroutine, so it needs no lock.
 	nextSend map[string]time.Time
+	// Whether each rule's alerts reached its webhook.
+	health delivery.Tracker
 }
+
+// Delivery reports whether a rule's alerts have been reaching its webhook.
+func (d *Dispatcher) Delivery(ruleID string) *delivery.Status { return d.health.Get(ruleID) }
 
 func NewDispatcher(store *Store, events *security.Store, admStore *admission.Store) *Dispatcher {
 	return &Dispatcher{
@@ -210,12 +218,13 @@ func (d *Dispatcher) Run(ctx context.Context) {
 // queue is full rather than blocking the event path or growing memory. The
 // caller uses the result to avoid recording a cooldown for an alert that was
 // never actually queued.
-func (d *Dispatcher) enqueue(url string, body []byte, kind string) bool {
+func (d *Dispatcher) enqueue(id, url string, body []byte, kind string) bool {
 	select {
-	case d.queue <- queuedSend{url: url, body: body, kind: kind}:
+	case d.queue <- queuedSend{id: id, url: url, body: body, kind: kind}:
 		return true
 	default:
-		log.Printf("alert-dispatcher: send queue full, dropping %s alert to %q", kind, url)
+		log.Printf("alert-dispatcher: send queue full, dropping %s alert to %q", kind, RedactURL(url))
+		d.health.Failed(id, "More alerts than could be sent: the send queue was full")
 		return false
 	}
 }
@@ -244,6 +253,13 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 		resp, err := d.client.Post(q.url, "application/json", bytes.NewReader(q.body))
 		if err != nil {
 			log.Printf("alert-dispatcher: %s POST %q error: %v", q.kind, RedactURL(q.url), err)
+			// The error of a failed request spells out the URL, which is a
+			// credential: only what went wrong is kept.
+			var ue *url.Error
+			if errors.As(err, &ue) {
+				err = ue.Err
+			}
+			d.health.Failed(q.id, err.Error())
 			d.nextSend[q.url] = time.Now().Add(minSendInterval)
 			return
 		}
@@ -261,6 +277,7 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 			// than spin through retries that are bound to fail.
 			if retryAfter > maxRetryWait {
 				log.Printf("alert-dispatcher: %s POST %q asked to wait %v (over %v cap), giving up", q.kind, RedactURL(q.url), retryAfter, maxRetryWait)
+				d.health.Failed(q.id, fmt.Sprintf("The webhook answered %d and asked to wait %v", status, retryAfter))
 				d.nextSend[q.url] = time.Now().Add(minSendInterval)
 				return
 			}
@@ -279,6 +296,9 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 			} else {
 				log.Printf("alert-dispatcher: %s POST %q returned %d", q.kind, RedactURL(q.url), status)
 			}
+			d.health.Failed(q.id, fmt.Sprintf("The webhook answered %d %s", status, http.StatusText(status)))
+		} else {
+			d.health.Delivered(q.id)
 		}
 		d.nextSend[q.url] = time.Now().Add(minSendInterval)
 		return
@@ -452,7 +472,7 @@ func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity
 	if err != nil {
 		return false
 	}
-	return d.enqueue(rule.WebhookURL, body, "admission")
+	return d.enqueue(rule.ID, rule.WebhookURL, body, "admission")
 }
 
 // rollbackCooldown forgets a cooldown entry recorded for an alert that was not
@@ -518,7 +538,7 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity string
 		log.Printf("alert-dispatcher: marshal error: %v", err)
 		return false
 	}
-	return d.enqueue(rule.WebhookURL, body, "security")
+	return d.enqueue(rule.ID, rule.WebhookURL, body, "security")
 }
 
 // SendTest posts a sample payload to the given URL for validation.

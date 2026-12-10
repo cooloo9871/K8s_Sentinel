@@ -62,6 +62,7 @@ export function summarizeSources(
   flows: (IngestSourceLike & { name?: string; lastLostAt?: string }) | null,
   scanner: 'ok' | 'warn' | 'down' | 'muted',
   now: number = Date.now(),
+  audit: { name: string; connected: boolean; lastLostAt?: string }[] = [],
 ): SourcesSummary {
   const problems: string[] = []
   let total = 1
@@ -78,6 +79,14 @@ export function summarizeSources(
     const name = flows.name === 'agent' ? 'Flow agents' : 'Hubble'
     if (!flows.connected) problems.push(name)
     else if (isLosing(flows.lastLostAt, now)) problems.push(`${name} losing flows`)
+  }
+  // The audit forwarders, on a cluster that has them.
+  if (audit.length > 0) {
+    total++
+    const silent = audit.filter(a => !a.connected).map(a => a.name).sort()
+    const losing = audit.filter(a => isLosing(a.lastLostAt, now)).map(a => a.name).sort()
+    if (silent.length > 0) problems.push(`Audit log on ${silent.join(', ')}`)
+    else if (losing.length > 0) problems.push(`Audit log losing events on ${losing.join(', ')}`)
   }
   if (scanner !== 'muted') {
     total++

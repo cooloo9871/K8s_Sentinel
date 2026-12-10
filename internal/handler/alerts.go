@@ -10,9 +10,17 @@ import (
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/alert"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
+	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
 )
 
-func listAlerts(store *alert.Store) http.HandlerFunc {
+// alertRuleStatus is a rule and whether its alerts have been reaching its
+// webhook.
+type alertRuleStatus struct {
+	alert.AlertRule
+	Delivery *delivery.Status `json:"delivery,omitempty"`
+}
+
+func listAlerts(store *alert.Store, dispatcher *alert.Dispatcher) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		rules := store.List()
 		// A webhook URL is a credential: whoever holds it can post to the
@@ -22,7 +30,14 @@ func listAlerts(store *alert.Store) http.HandlerFunc {
 				rules[i].WebhookURL = alert.RedactURL(rules[i].WebhookURL)
 			}
 		}
-		writeJSON(w, http.StatusOK, rules)
+		out := make([]alertRuleStatus, len(rules))
+		for i, rule := range rules {
+			out[i] = alertRuleStatus{AlertRule: rule}
+			if dispatcher != nil {
+				out[i].Delivery = dispatcher.Delivery(rule.ID)
+			}
+		}
+		writeJSON(w, http.StatusOK, out)
 	}
 }
 

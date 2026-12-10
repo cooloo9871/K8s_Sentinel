@@ -115,6 +115,11 @@ spec:
           imagePullPolicy: Always
           args: ["forward-audit-log"]
           env:
+            # The node whose log this reads, which Sentinel shows it under.
+            - name: NODE_NAME
+              valueFrom:
+                fieldRef:
+                  fieldPath: spec.nodeName
             # The kube-apiserver's log, and the one of OpenShift's own API
             # server, which admits the resources that are OpenShift's (a
             # Route, say). Both are followed; one that is not there is said

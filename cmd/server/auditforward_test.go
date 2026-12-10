@@ -79,3 +79,13 @@ func TestAuditLineMatters(t *testing.T) {
 		}
 	}
 }
+
+func TestAnAuditEventsTimeIsReadFromItsLine(t *testing.T) {
+	line := []byte(`{"kind":"Event","auditID":"a","stage":"ResponseComplete","requestReceivedTimestamp":"2026-12-10T06:31:29.100000Z","stageTimestamp":"2026-12-10T06:31:29.603513Z"}`)
+	if got := auditLineStamp(line); got != "2026-12-10T06:31:29.603513Z" {
+		t.Fatalf("stamp = %q", got)
+	}
+	if got := auditLineStamp([]byte(`not an event`)); got != "" {
+		t.Fatalf("stamp of a line without one = %q", got)
+	}
+}

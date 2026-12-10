@@ -3,6 +3,7 @@ import { CommaListInput } from '@/components/CommaListInput'
 import { useMatch, useNavigate, useParams } from 'react-router-dom'
 import { Card, CardHeader, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { DeliveryBadge } from '../components/DeliveryBadge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -262,6 +263,7 @@ export function RsyslogPage() {
                 <Badge variant={cfg.enabled ? 'default' : 'secondary'} className="text-[10px]">
                   {cfg.enabled ? 'Enabled' : 'Disabled'}
                 </Badge>
+                <DeliveryBadge delivery={cfg.delivery} />
                 <Badge variant="outline" className="text-[10px] uppercase">{cfg.protocol}</Badge>
                 {cfg.severities.map(s => (
                   <Badge key={s} variant={s === 'critical' ? 'destructive' : 'outline'} className="text-[10px] capitalize">{s}</Badge>

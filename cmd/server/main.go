@@ -91,7 +91,8 @@ func main() {
 	admissionStore := admission.NewStore(data("admission-events.json"))
 	go admissionStore.Run(ctx, typedClient)
 	// The port Sentinel's own agents report to: flows, and audit events.
-	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore))
+	store.Ingestion().LoadAuditPositions(data("audit-forwarders.json"))
+	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore, store.Ingestion()))
 	store.StartAgentListener(ctx)
 
 	securityStore := security.NewStore(data("security-events.json"))

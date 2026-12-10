@@ -50,6 +50,17 @@ describe('summarizeSources', () => {
     expect(summarizeSources([agent('n1', { ingestLastLostAt: old })], flows({ lastLostAt: old }), 'muted', now).problems).toEqual([])
   })
 
+  it('counts the audit forwarders where the cluster has them', () => {
+    const now = Date.parse('2026-01-01T00:10:00Z')
+    const fw = (name: string, over: object = {}) => ({ name, connected: true, ...over })
+    expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2')]))
+      .toEqual({ reporting: 2, total: 2, problems: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2', { connected: false })]).problems)
+      .toEqual(['Audit log on m2'])
+    expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1', { lastLostAt: '2026-01-01T00:09:00Z' })]).problems)
+      .toEqual(['Audit log losing events on m1'])
+  })
+
   it('counts a scanner that is stale or unreadable as not reporting', () => {
     expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
     expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })

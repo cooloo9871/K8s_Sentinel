@@ -381,14 +381,15 @@ func (s *Store) SubscribeFirstSightings() (<-chan k8s.TetragonEvent, func()) {
 	}
 }
 
+// broadcastFirst waits for each subscriber: an event left out here is an alert
+// nobody is sent, and nothing would say so. The subscribers only match rules
+// and queue, so the wait is short; one that did fall behind holds up this
+// store, whose own backlog is counted as lost events where it can be seen.
 func (s *Store) broadcastFirst(e k8s.TetragonEvent) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
 	for ch := range s.firstSubs {
-		select {
-		case ch <- e:
-		default:
-		}
+		ch <- e
 	}
 }
 

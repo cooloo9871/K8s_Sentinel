@@ -3,6 +3,7 @@ import { CommaListInput } from '@/components/CommaListInput'
 import { useMatch, useNavigate, useParams } from 'react-router-dom'
 import { Card, CardHeader, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { DeliveryBadge } from '../components/DeliveryBadge'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -255,6 +256,7 @@ export function AlertsPage() {
                 <Badge variant={rule.enabled ? 'default' : 'secondary'} className="text-[10px]">
                   {rule.enabled ? 'Enabled' : 'Disabled'}
                 </Badge>
+                <DeliveryBadge delivery={rule.delivery} />
                 {rule.severities.map(s => (
                   <Badge key={s} variant={s === 'critical' ? 'destructive' : 'outline'} className="text-[10px] capitalize">{s}</Badge>
                 ))}

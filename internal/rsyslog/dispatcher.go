@@ -10,6 +10,7 @@ import (
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
+	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
@@ -23,7 +24,12 @@ type Dispatcher struct {
 	admStore *admission.Store
 	mu       sync.Mutex
 	writers  map[string]cachedWriter // keyed by config ID
+	// Whether each config's messages reached its server.
+	health delivery.Tracker
 }
+
+// Delivery reports whether a config's messages have been reaching its server.
+func (d *Dispatcher) Delivery(configID string) *delivery.Status { return d.health.Get(configID) }
 
 // cachedWriter remembers where its connection goes, so a config edited to
 // point somewhere else is noticed.
@@ -123,6 +129,7 @@ func (d *Dispatcher) send(cfg Config, evt k8s.TetragonEvent, severity string) {
 	w, err := d.writer(cfg)
 	if err != nil {
 		log.Printf("rsyslog-dispatcher: connect %s:%d error: %v", cfg.Host, cfg.Port, err)
+		d.health.Failed(cfg.ID, err.Error())
 		return
 	}
 	msg := oneLine(buildMessage(evt, severity))
@@ -135,7 +142,10 @@ func (d *Dispatcher) send(cfg Config, evt k8s.TetragonEvent, severity string) {
 	if sendErr != nil {
 		log.Printf("rsyslog-dispatcher: send error: %v", sendErr)
 		d.invalidate(cfg.ID, w)
+		d.health.Failed(cfg.ID, sendErr.Error())
+		return
 	}
+	d.health.Delivered(cfg.ID)
 }
 
 // TestSend opens a one-shot connection and sends a test message with a 5-second timeout.
@@ -259,6 +269,7 @@ func (d *Dispatcher) sendAdmission(cfg Config, evt admission.Event, severity str
 	w, err := d.writer(cfg)
 	if err != nil {
 		log.Printf("rsyslog-dispatcher: admission connect %s:%d error: %v", cfg.Host, cfg.Port, err)
+		d.health.Failed(cfg.ID, err.Error())
 		return
 	}
 	msg := oneLine(buildAdmissionMessage(evt, severity))
@@ -271,7 +282,10 @@ func (d *Dispatcher) sendAdmission(cfg Config, evt admission.Event, severity str
 	if sendErr != nil {
 		log.Printf("rsyslog-dispatcher: admission send error: %v", sendErr)
 		d.invalidate(cfg.ID, w)
+		d.health.Failed(cfg.ID, sendErr.Error())
+		return
 	}
+	d.health.Delivered(cfg.ID)
 }
 
 func buildAdmissionMessage(evt admission.Event, severity string) string {
