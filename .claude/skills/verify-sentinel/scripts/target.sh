@@ -63,3 +63,9 @@ t_kubectl() { t_ssh "$VERIFY_CONTROL" "kubectl $*" </dev/null; }
 
 # t_apply: kubectl apply of the manifest on stdin.
 t_apply() { t_ssh "$VERIFY_CONTROL" "kubectl apply -f -"; }
+
+# t_tetragon_ns: the namespace Tetragon runs in, wherever it was installed.
+t_tetragon_ns() {
+  [ -n "${VERIFY_TETRAGON_NS:-}" ] && { echo "$VERIFY_TETRAGON_NS"; return; }
+  t_kubectl "get daemonset -A -l app.kubernetes.io/name=tetragon -o jsonpath='{.items[0].metadata.namespace}'"
+}

@@ -29,7 +29,7 @@ else
   fail "cannot sign in to $VERIFY_URL"
 fi
 
-if t_kubectl "-n kube-system get networkpolicy tetragon-grpc-verify -o name" >/dev/null 2>&1; then
+if t_kubectl "-n $(t_tetragon_ns) get networkpolicy tetragon-grpc-verify -o name" >/dev/null 2>&1; then
   ok "tetragon-grpc-verify admits the instance to Tetragon"
 else
   fail "tetragon-grpc-verify is missing: the instance gets no Tetragon events"

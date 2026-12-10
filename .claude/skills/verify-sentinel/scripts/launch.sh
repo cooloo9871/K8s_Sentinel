@@ -33,7 +33,7 @@ printf 'VERIFY_RUN_ID=%s\nVERIFY_IMAGE=%s\n' "$run_id" "$image" > "$VERIFY_STATE
 rm -f "$VERIFY_STATE/cookies.txt"
 
 echo "launch: starting sentinel-verify"
-python3 "$here/render.py" "$image" "$VERIFY_NODEPORT" | t_apply >/dev/null
+VERIFY_TETRAGON_NS="$(t_tetragon_ns)" python3 "$here/render.py" "$image" "$VERIFY_NODEPORT" | t_apply >/dev/null
 t_kubectl "-n $VERIFY_NS rollout status deploy/sentinel-verify --timeout=120s" >/dev/null
 
 # Ready means it answers and takes a sign-in, not that the pod is Running.
