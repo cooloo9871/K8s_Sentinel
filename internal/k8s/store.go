@@ -206,6 +206,9 @@ func (s *Store) broadcastTetragon(e TetragonEvent) {
 		select {
 		case ch <- e:
 		default:
+			// The one reader is the Security Events store. An event it was too
+			// busy to take is in no list, and is counted where it can be seen.
+			s.ingestion.AddTetragonLost(e.NodeName, 1)
 		}
 	}
 }

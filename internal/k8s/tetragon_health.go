@@ -25,6 +25,8 @@ type TetragonAgentStatus struct {
 	IngestFailures    int    `json:"ingestFailures"`
 	IngestLastEventAt string `json:"ingestLastEventAt,omitempty"`
 	IngestLastError   string `json:"ingestLastError,omitempty"`
+	IngestLost        uint64 `json:"ingestLost,omitempty"`
+	IngestLastLostAt  string `json:"ingestLastLostAt,omitempty"`
 }
 
 // ingestKey is the ingestion-health map key for an agent: its node, falling
@@ -88,6 +90,8 @@ func (s *Store) GetTetragonAgents(ctx context.Context) ([]TetragonAgentStatus, e
 				agent.IngestFailures = st.ConsecutiveFailures
 				agent.IngestLastEventAt = st.LastEventAt
 				agent.IngestLastError = st.LastError
+				agent.IngestLost = st.Lost
+				agent.IngestLastLostAt = st.LastLostAt
 			}
 			agents = append(agents, agent)
 		}

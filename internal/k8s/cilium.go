@@ -200,6 +200,11 @@ func (s *Store) StreamCiliumFlows(ctx context.Context, out chan<- CiliumFlow) er
 			return fmt.Errorf("recv flow: %w", err)
 		}
 		s.ingestion.MarkHubbleEvent()
+		// Flows Hubble could not keep, in its own buffers or because this
+		// stream was read too slowly. The stream stays up and says so here only.
+		if lost := resp.GetLostEvents(); lost != nil {
+			s.ingestion.AddHubbleLost(lost.GetNumEventsLost())
+		}
 		if resp.GetFlow() == nil {
 			continue // node-status and lost-events messages carry no flow
 		}

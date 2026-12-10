@@ -35,6 +35,11 @@ type sourceHealth struct {
 	lastEventAt         time.Time
 	lastError           string
 	lastErrorAt         time.Time
+	// Events the source says it had and did not deliver, and when it last
+	// said so. A stream that is connected and losing events looks healthy by
+	// everything above.
+	lost       uint64
+	lastLostAt time.Time
 }
 
 // SourceStatus is the outward, JSON-friendly snapshot of one source's health.
@@ -48,6 +53,8 @@ type SourceStatus struct {
 	LastEventAt         string `json:"lastEventAt,omitempty"`
 	LastError           string `json:"lastError,omitempty"`
 	LastErrorAt         string `json:"lastErrorAt,omitempty"`
+	Lost                uint64 `json:"lost,omitempty"`
+	LastLostAt          string `json:"lastLostAt,omitempty"`
 }
 
 func NewIngestionHealth() *IngestionHealth {
@@ -122,6 +129,32 @@ func (h *IngestionHealth) MarkTetragonEvent(node string) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	markEvent(h.tetragonSource(node), h.now())
+}
+
+// AddTetragonLost records events a node's agent, or Sentinel after it, had and
+// dropped. Only for a node already known: the count belongs to a stream.
+func (h *IngestionHealth) AddTetragonLost(node string, n uint64) {
+	if h == nil || n == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.tetragon[node]; s != nil {
+		s.lost += n
+		s.lastLostAt = h.now()
+	}
+}
+
+// AddHubbleLost records flows the flow source says were lost before they
+// reached Sentinel.
+func (h *IngestionHealth) AddHubbleLost(n uint64) {
+	if h == nil || n == 0 {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.hubble.lost += n
+	h.hubble.lastLostAt = h.now()
 }
 
 // SetFlowSource names the flow entry after the source in use.
@@ -234,5 +267,7 @@ func (s *sourceHealth) snapshot(kind, name string) SourceStatus {
 		LastEventAt:         rfc3339(s.lastEventAt),
 		LastError:           s.lastError,
 		LastErrorAt:         rfc3339(s.lastErrorAt),
+		Lost:                s.lost,
+		LastLostAt:          rfc3339(s.lastLostAt),
 	}
 }

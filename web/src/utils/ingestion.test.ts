@@ -39,6 +39,17 @@ describe('summarizeSources', () => {
     expect(summarizeSources([agent('n1')], starting, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
   })
 
+  it('names a source that is connected and dropping events', () => {
+    const now = Date.parse('2026-01-01T00:10:00Z')
+    const recent = '2026-01-01T00:08:00Z'
+    const old = '2026-01-01T00:01:00Z'
+    const s = summarizeSources(
+      [agent('n1', { ingestLastLostAt: recent }), agent('n2', { ingestLastLostAt: old })],
+      flows({ lastLostAt: recent }), 'muted', now)
+    expect(s).toEqual({ reporting: 0, total: 2, problems: ['Tetragon losing events on n1', 'Hubble losing flows'] })
+    expect(summarizeSources([agent('n1', { ingestLastLostAt: old })], flows({ lastLostAt: old }), 'muted', now).problems).toEqual([])
+  })
+
   it('counts a scanner that is stale or unreadable as not reporting', () => {
     expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
     expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })

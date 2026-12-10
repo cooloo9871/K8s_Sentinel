@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatTWTime } from '../utils/time'
-import { isNotDetected } from '../utils/ingestion'
+import { isLosing, isNotDetected } from '../utils/ingestion'
 import { vulnApi, type VulnOverview } from '../api/client'
 import { scannerState } from '../utils/vulnerabilities'
 
@@ -21,6 +21,8 @@ interface TetragonAgent {
   ingestFailures: number
   ingestLastEventAt?: string
   ingestLastError?: string
+  ingestLost?: number
+  ingestLastLostAt?: string
 }
 
 // The pod is Ready but Sentinel's gRPC stream to it is not connected — the
@@ -30,7 +32,26 @@ function streamDown(a: TetragonAgent): boolean {
 }
 
 function isHealthy(a: TetragonAgent): boolean {
-  return a.ready && a.phase === 'Running' && !streamDown(a)
+  return a.ready && a.phase === 'Running' && !streamDown(a) && !isLosing(a.ingestLastLostAt)
+}
+
+// Events a source had and did not deliver, and when it last dropped any.
+function LostRows({ lost, lastLostAt, noun }: { lost?: number; lastLostAt?: string; noun: string }) {
+  if (!lost) return null
+  return (
+    <>
+      <div className="flex justify-between">
+        <span className="text-muted-foreground">{noun} lost</span>
+        <span className="text-amber-600 font-medium">{lost.toLocaleString()}</span>
+      </div>
+      {lastLostAt && (
+        <div className="flex justify-between">
+          <span className="text-muted-foreground">Last loss</span>
+          <span>{formatTWTime(lastLostAt)}</span>
+        </div>
+      )}
+    </>
+  )
 }
 
 function StatusBadge({ agent }: { agent: TetragonAgent }) {
@@ -42,6 +63,9 @@ function StatusBadge({ agent }: { agent: TetragonAgent }) {
   }
   if (streamDown(agent)) {
     return <Badge variant="destructive" className="font-medium">Stream Down</Badge>
+  }
+  if (isLosing(agent.ingestLastLostAt)) {
+    return <Badge className="bg-amber-500/15 text-amber-700 font-medium">Losing Events</Badge>
   }
   return <Badge className="bg-green-500/15 text-green-700 font-medium">Healthy</Badge>
 }
@@ -55,6 +79,8 @@ interface IngestSource {
   consecutiveFailures: number
   lastEventAt?: string
   lastError?: string
+  lost?: number
+  lastLostAt?: string
 }
 
 // hubbleState maps the raw source into a display state. A "Cilium not detected"
@@ -230,6 +256,7 @@ export function TetragonStatusPage() {
                       <span className="text-destructive font-medium">{agent.ingestFailures}</span>
                     </div>
                   )}
+                  <LostRows lost={agent.ingestLost} lastLostAt={agent.ingestLastLostAt} noun="Events" />
                   {agent.startedAt && (
                     <div className="flex justify-between">
                       <span className="text-muted-foreground">Started</span>
@@ -265,6 +292,8 @@ export function TetragonStatusPage() {
                   <Badge variant="destructive" className="font-medium">Stream Down</Badge>
                 ) : hb.muted ? (
                   <Badge className="bg-muted text-muted-foreground font-medium">{hb.label}</Badge>
+                ) : isLosing(hubble?.lastLostAt) ? (
+                  <Badge className="bg-amber-500/15 text-amber-700 font-medium">Losing Flows</Badge>
                 ) : (
                   <Badge className="bg-green-500/15 text-green-700 font-medium">Connected</Badge>
                 )}
@@ -285,6 +314,7 @@ export function TetragonStatusPage() {
                   <span className="text-destructive font-medium">{hubble!.consecutiveFailures}</span>
                 </div>
               )}
+              <LostRows lost={hubble?.lost} lastLostAt={hubble?.lastLostAt} noun="Flows" />
               {hb.down && hubble?.lastError && (
                 <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-destructive break-words">
                   {hubble.lastError}

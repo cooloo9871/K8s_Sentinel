@@ -72,6 +72,7 @@ interface IngestSource {
   connected: boolean
   consecutiveFailures: number
   lastError?: string
+  lastLostAt?: string
 }
 
 const TONE_ACCENT = { loading: '#6b7280', ok: '#28a745', down: '#dc3545' }

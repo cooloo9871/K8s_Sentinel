@@ -21,6 +21,16 @@ export function isIngestProblem(s: IngestSourceLike): boolean {
   return !s.connected && (s.consecutiveFailures > 0 || !!s.lastError) && !isNotDetected(s)
 }
 
+// A source that is connected can still be dropping events. It is losing them
+// now when it last said so within these few minutes.
+const LOSING_WINDOW_MS = 5 * 60 * 1000
+
+export function isLosing(lastLostAt: string | undefined, now: number = Date.now()): boolean {
+  if (!lastLostAt) return false
+  const at = Date.parse(lastLostAt)
+  return !Number.isNaN(at) && now - at < LOSING_WINDOW_MS
+}
+
 // A Tetragon agent as /api/tetragon/agents gives it.
 export interface SourceAgent {
   nodeName: string
@@ -28,6 +38,7 @@ export interface SourceAgent {
   phase: string
   ingestObserved: boolean
   ingestConnected: boolean
+  ingestLastLostAt?: string
 }
 
 // An agent Sentinel is receiving from: the pod is up and its stream, once
@@ -48,18 +59,25 @@ export interface SourcesSummary {
 // cluster has them, so a cluster without one is not short of a source.
 export function summarizeSources(
   agents: SourceAgent[],
-  flows: (IngestSourceLike & { name?: string }) | null,
+  flows: (IngestSourceLike & { name?: string; lastLostAt?: string }) | null,
   scanner: 'ok' | 'warn' | 'down' | 'muted',
+  now: number = Date.now(),
 ): SourcesSummary {
   const problems: string[] = []
   let total = 1
   const down = agents.filter(a => !isAgentHealthy(a)).map(a => a.nodeName).sort()
   if (agents.length === 0) problems.push('Tetragon')
   else if (down.length > 0) problems.push(`Tetragon on ${down.join(', ')}`)
+  else {
+    const losing = agents.filter(a => isLosing(a.ingestLastLostAt, now)).map(a => a.nodeName).sort()
+    if (losing.length > 0) problems.push(`Tetragon losing events on ${losing.join(', ')}`)
+  }
 
   if (flows && (flows.connected || isIngestProblem(flows))) {
     total++
-    if (!flows.connected) problems.push(flows.name === 'agent' ? 'Flow agents' : 'Hubble')
+    const name = flows.name === 'agent' ? 'Flow agents' : 'Hubble'
+    if (!flows.connected) problems.push(name)
+    else if (isLosing(flows.lastLostAt, now)) problems.push(`${name} losing flows`)
   }
   if (scanner !== 'muted') {
     total++

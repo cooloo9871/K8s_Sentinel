@@ -73,6 +73,7 @@ func main() {
 	// Single Tetragon broadcast — security store, alert and rsyslog
 	// dispatchers all subscribe to this rather than opening independent streams.
 	store.StartTetragonBroadcast(ctx)
+	store.StartTetragonLossWatch(ctx)
 	// Cilium/Hubble flow broadcast — no-op if Cilium CNI is not detected.
 	store.StartCiliumBroadcast(ctx)
 	// Every connection by the hour, so the topology can be drawn for the past.
