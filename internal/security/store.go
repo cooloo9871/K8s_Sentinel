@@ -118,8 +118,8 @@ type Store struct {
 	// notification per distinct event, which is what the list shows.
 	firstSubs map[chan k8s.TetragonEvent]struct{}
 	path      string
-	flushGen  uint64     // incremented each flush; goroutine skips write if stale
-	flushMu   sync.Mutex // serialises the stale-check + rename to eliminate TOCTOU
+	// A write to disk is under way, and the list has changed since it began.
+	flushing, flushAgain bool
 	// Tracks flushes still in flight. Writing is asynchronous, which is right for
 	// a long-lived process and invisible to it — but a test that ends while a
 	// write is landing races with its own cleanup, so it needs a way to wait.
@@ -202,42 +202,52 @@ func (s *Store) capBySeverity(evts []Event) []Event {
 	return out
 }
 
+// flush has the events written to disk. The caller holds s.mu.
+//
+// One writer at a time, and one more round for whatever changed while it
+// wrote. A write used to be started for every event, each with its own copy of
+// the whole list: a burst of a few thousand events a second held gigabytes of
+// copies waiting their turn, and the process was killed for its memory.
 func (s *Store) flush() {
-	// Increment generation under the lock (caller holds s.mu.Lock).
-	s.flushGen++
-	gen := s.flushGen
-	snapshot := make([]Event, len(s.evts))
-	copy(snapshot, s.evts)
-	cfgSnap := s.cfg
+	if s.flushing {
+		s.flushAgain = true
+		return
+	}
+	s.flushing = true
 	s.flushWG.Add(1)
-	go func() {
-		defer s.flushWG.Done()
-		data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap})
-		if err != nil {
-			log.Printf("security-store: flush marshal: %v", err)
-			return
-		}
-		// One flush at a time, from the staleness check through the rename.
-		// The writes used to happen outside the lock, all to the same .tmp:
-		// an older snapshot could land in the file after a newer one and be
-		// renamed into place, or the two could interleave into broken JSON.
-		s.flushMu.Lock()
-		defer s.flushMu.Unlock()
+	go s.writeUntilCurrent()
+}
+
+// flushPause is the least time between two writes of a burst.
+var flushPause = time.Second
+
+func (s *Store) writeUntilCurrent() {
+	defer s.flushWG.Done()
+	for {
 		s.mu.RLock()
-		stale := s.flushGen != gen
+		snapshot := make([]Event, len(s.evts))
+		copy(snapshot, s.evts)
+		cfgSnap := s.cfg
 		s.mu.RUnlock()
-		if stale {
-			return // a newer snapshot is on its way
-		}
-		tmp := s.path + ".tmp"
-		if err := os.WriteFile(tmp, data, 0600); err != nil {
+
+		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap}); err != nil {
+			log.Printf("security-store: flush marshal: %v", err)
+		} else if err := os.WriteFile(s.path+".tmp", data, 0600); err != nil {
 			log.Printf("security-store: flush write: %v", err)
-			return
-		}
-		if err := os.Rename(tmp, s.path); err != nil {
+		} else if err := os.Rename(s.path+".tmp", s.path); err != nil {
 			log.Printf("security-store: flush rename: %v", err)
 		}
-	}()
+
+		s.mu.Lock()
+		if !s.flushAgain {
+			s.flushing = false
+			s.mu.Unlock()
+			return
+		}
+		s.flushAgain = false
+		s.mu.Unlock()
+		time.Sleep(flushPause)
+	}
 }
 
 // Add ingests a Tetragon event: dedup, insert newest-first, cap, persist.
@@ -282,8 +292,10 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 				if updated.Hook == "" {
 					updated.Hook = raw.HookKind()
 				}
-				s.evts = append(s.evts[:i], s.evts[i+1:]...)
-				s.evts = append([]Event{updated}, s.evts...)
+				// Moved to the front where it is: a new list for every repeat
+				// was most of what a burst of one event cost.
+				copy(s.evts[1:i+1], s.evts[:i])
+				s.evts[0] = updated
 				s.flush()
 				s.mu.Unlock()
 				s.broadcast(updated)

@@ -27,6 +27,7 @@ import (
 )
 
 func main() {
+	keepWithinMemoryLimit()
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 

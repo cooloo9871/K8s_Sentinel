@@ -86,14 +86,14 @@ func DefaultRetentionConfig() RetentionConfig {
 
 // Store holds VAP violation events in a ring buffer with file persistence.
 type Store struct {
-	mu       sync.RWMutex
-	events   []Event
-	seen     map[string]struct{}     // deduplicate by event ID
-	subs     map[chan Event]struct{} // per-subscriber channels for fanout
-	path     string                  // file path for persistence
-	cfg      RetentionConfig
-	flushGen uint64     // incremented each flush; goroutine skips write if stale
-	flushMu  sync.Mutex // serialises stale-check + rename to eliminate TOCTOU
+	mu     sync.RWMutex
+	events []Event
+	seen   map[string]struct{}     // deduplicate by event ID
+	subs   map[chan Event]struct{} // per-subscriber channels for fanout
+	path   string                  // file path for persistence
+	cfg    RetentionConfig
+	// A write to disk is under way, and the list has changed since it began.
+	flushing, flushAgain bool
 }
 
 func NewStore(path string) *Store {
@@ -200,41 +200,48 @@ func (s *Store) insertSorted(evt Event) {
 	s.events = append(s.events, evt)
 }
 
-// flushLocked snapshots events while the lock is held, then writes to disk
-// after releasing the lock to avoid blocking concurrent reads during I/O.
+// flushLocked has the events written to disk. The caller holds s.mu.
+//
+// One writer at a time, and one more round for whatever changed while it
+// wrote, rather than a write and a copy of the whole list for every event.
 func (s *Store) flushLocked() {
-	s.flushGen++
-	gen := s.flushGen
-	snapshot := make([]Event, len(s.events))
-	copy(snapshot, s.events)
-	cfgSnap := s.cfg
-	go func() {
-		data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap})
-		if err != nil {
-			log.Printf("admission-store: flush marshal error: %v", err)
-			return
-		}
-		// One flush at a time, from the staleness check through the rename.
-		// The writes used to happen outside the lock, all to the same .tmp:
-		// an older snapshot could land in the file after a newer one and be
-		// renamed into place, or the two could interleave into broken JSON.
-		s.flushMu.Lock()
-		defer s.flushMu.Unlock()
+	if s.flushing {
+		s.flushAgain = true
+		return
+	}
+	s.flushing = true
+	go s.writeUntilCurrent()
+}
+
+// flushPause is the least time between two writes of a burst.
+var flushPause = time.Second
+
+func (s *Store) writeUntilCurrent() {
+	for {
 		s.mu.RLock()
-		stale := s.flushGen != gen
+		snapshot := make([]Event, len(s.events))
+		copy(snapshot, s.events)
+		cfgSnap := s.cfg
 		s.mu.RUnlock()
-		if stale {
-			return // a newer snapshot is on its way
-		}
-		tmp := s.path + ".tmp"
-		if err := os.WriteFile(tmp, data, 0600); err != nil {
+
+		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap}); err != nil {
+			log.Printf("admission-store: flush marshal error: %v", err)
+		} else if err := os.WriteFile(s.path+".tmp", data, 0600); err != nil {
 			log.Printf("admission-store: flush write error: %v", err)
-			return
-		}
-		if err := os.Rename(tmp, s.path); err != nil {
+		} else if err := os.Rename(s.path+".tmp", s.path); err != nil {
 			log.Printf("admission-store: flush rename error: %v", err)
 		}
-	}()
+
+		s.mu.Lock()
+		if !s.flushAgain {
+			s.flushing = false
+			s.mu.Unlock()
+			return
+		}
+		s.flushAgain = false
+		s.mu.Unlock()
+		time.Sleep(flushPause)
+	}
 }
 
 // Subscribe returns a per-subscriber channel and an unsubscribe function.
