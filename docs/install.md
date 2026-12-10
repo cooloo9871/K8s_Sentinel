@@ -91,13 +91,16 @@ To install Tetragon yourself, after `deploy/sentinel.yaml` has made the namespac
 helm repo add cilium https://helm.cilium.io/
 helm install tetragon cilium/tetragon -n sentinel-system \
   --set hostNetwork=false \
-  --set tetragon.grpc.address=0.0.0.0:54321
+  --set tetragon.grpc.address=0.0.0.0:54321 \
+  --set tetragon.exportFilename= \
+  --set export.mode=
 kubectl apply -n sentinel-system -f deploy/tetragon-grpc-policy.yaml
 ```
 
 `deploy/tetragon-grpc-policy.yaml` names no namespace: apply it into the one Tetragon is in.
 
 - **`tetragon.grpc.address=0.0.0.0:54321`** is required. Sentinel collects runtime events over the Tetragon gRPC API, and by default the agent does not listen anywhere Sentinel can reach from another pod
+- **`tetragon.exportFilename=` and `export.mode=`**, both empty, switch off the agent's own log of events, `/var/log/tetragon/tetragon.log`, and the sidecar that prints it. Sentinel reads events over gRPC and never from that file. Left on, a tracing policy that watches writes under `/var/log` records each write of an event as an event, which is written in turn: the agent makes tens of thousands of events a second out of nothing, cannot send them all, and drops real ones with them, a process a policy killed included. A Tetragon installed before v0.94.15, or by you, still writes the file: run the upgrade below to switch it off, or keep the file and see that no policy watches its directory. The Tracing Policy list marks a policy caught at it **Records Tetragon's own log**
 - **`hostNetwork=false` and the NetworkPolicy** are what keep that API to Sentinel. Tetragon's gRPC server has no authentication and no TLS: whoever can connect reads every process started on the node, command line included, and can list, disable or delete tracing policies. On the host network, which is the chart's default, the port is open on every node's address to every pod in the cluster, and a NetworkPolicy does not apply to it. Off the host network it is an ordinary pod port, and `deploy/tetragon-grpc-policy.yaml` admits only the Sentinel pod. Apply it into Tetragon's namespace, and edit the namespace it admits from if Sentinel is installed elsewhere. A NetworkPolicy governs traffic between pods: a process on the node itself, or a pod on the host network of that node, can still reach the port
 
 `deploy/install-job.yaml` and `deploy/install.sh` do all of this for you.
@@ -109,7 +112,9 @@ Off the host network Tetragon starts once the node's CNI is up, so the first sec
 > ```bash
 > helm upgrade tetragon cilium/tetragon -n <tetragon namespace> --reset-then-reuse-values \
 >   --set hostNetwork=false \
->   --set tetragon.grpc.address=0.0.0.0:54321
+>   --set tetragon.grpc.address=0.0.0.0:54321 \
+>   --set tetragon.exportFilename= \
+>   --set export.mode=
 > kubectl apply -n <tetragon namespace> -f deploy/tetragon-grpc-policy.yaml
 > ```
 >
@@ -118,7 +123,9 @@ Off the host network Tetragon starts once the node's CNI is up, so the first sec
 > ```bash
 > helm template tetragon cilium/tetragon -n kube-system \
 >   --set hostNetwork=false \
->   --set tetragon.grpc.address=0.0.0.0:54321 | kubectl apply -f -
+>   --set tetragon.grpc.address=0.0.0.0:54321 \
+>   --set tetragon.exportFilename= \
+>   --set export.mode= | kubectl apply -f -
 > kubectl apply -n kube-system -f deploy/tetragon-grpc-policy.yaml
 > ```
 >

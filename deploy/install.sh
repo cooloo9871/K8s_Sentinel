@@ -86,7 +86,14 @@ else
   #
   # On OpenShift the agent runs privileged: SELinux keeps a container that is
   # not from the directories Tetragon keeps on the node, and it does not start.
-  tetragon_args=(--set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321)
+  #
+  # The agent's own log of events is switched off. Sentinel reads events over
+  # gRPC and not from that file, and a policy that watches writes to the
+  # directory the file is in records each write of an event as an event, which
+  # is written in turn: the agent then makes tens of thousands of events a
+  # second out of nothing and drops the real ones.
+  tetragon_args=(--set hostNetwork=false --set tetragon.grpc.address=0.0.0.0:54321
+    --set tetragon.exportFilename= --set export.mode=)
   api_versions="$(kubectl api-versions)"
   if grep -q '^security\.openshift\.io/' <<<"${api_versions}"; then
     echo "[tetragon] OpenShift detected, the agent is installed privileged"

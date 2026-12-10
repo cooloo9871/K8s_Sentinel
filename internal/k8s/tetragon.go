@@ -235,6 +235,7 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, out chan<- T
 			continue
 		}
 		if evt.isOwnExportWrite() {
+			s.ownLogAt.Store(evt.PolicyName, time.Now())
 			continue
 		}
 		// Sentinel's own policy: who opened a connection from the host
@@ -424,6 +425,19 @@ func (s *Store) deliverOnceTraced(ctx context.Context, evt TetragonEvent, proc, 
 // touching any other file is reported like any other process.
 func (e TetragonEvent) isOwnExportWrite() bool {
 	return path.Base(e.Binary) == "tetragon" && strings.HasPrefix(e.FilePath, "/var/log/tetragon/")
+}
+
+// MarkOwnLog sets, on each policy that recorded the agent writing its own log
+// in the last two minutes, that it does. Leaving those events out of the list
+// is not the end of them: the agent makes one for every event it writes,
+// without end, cannot send them all, and drops what the workloads did along
+// with them. The policy is what has to change, and only its owner can.
+func (s *Store) MarkOwnLog(records []PolicyRecord) {
+	for i := range records {
+		if at, ok := s.ownLogAt.Load(records[i].Name); ok && time.Since(at.(time.Time)) < 2*time.Minute {
+			records[i].OwnLog = true
+		}
+	}
 }
 
 func (s *Store) findAllTetragonPods(ctx context.Context) ([]podEndpoint, error) {

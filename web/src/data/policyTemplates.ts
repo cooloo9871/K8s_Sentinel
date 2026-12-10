@@ -118,6 +118,10 @@ spec:
         operator: "Equal"
         values:
         - "2"
+      matchBinaries:
+      - operator: "NotIn"
+        values:
+        - "/usr/bin/tetragon"
   - call: "security_mmap_file"
     syscall: false
     return: true
@@ -189,6 +193,10 @@ spec:
         operator: "Mask"
         values:
         - "1"
+      matchBinaries:
+      - operator: "NotIn"
+        values:
+        - "/usr/bin/tetragon"
   - call: "security_path_truncate"
     syscall: false
     return: true
@@ -216,6 +224,10 @@ spec:
         - "/var/log"
         - "/dev/log"
         - "/root/.ssh"
+      matchBinaries:
+      - operator: "NotIn"
+        values:
+        - "/usr/bin/tetragon"
 `,
   },
   {

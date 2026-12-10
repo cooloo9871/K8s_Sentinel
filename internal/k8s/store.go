@@ -47,9 +47,11 @@ type PolicyRecord struct {
 	// The image an image lock in Protect keeps from starting: its files are
 	// not on the list, and are only read once a container of it runs.
 	ImageBlocked string `json:"imageBlocked,omitempty"`
-	CreatedBy    string `json:"createdBy"` // sentinel username or "k8s-apply"
-	CreatedAt    string `json:"createdAt"`
-	RawYAML      string `json:"rawYaml"`
+	// The policy records the Tetragon agent writing its own log of events.
+	OwnLog    bool   `json:"ownLog,omitempty"`
+	CreatedBy string `json:"createdBy"` // sentinel username or "k8s-apply"
+	CreatedAt string `json:"createdAt"`
+	RawYAML   string `json:"rawYaml"`
 }
 
 // Store manages TracingPolicy and TracingPolicyNamespaced CRDs.
@@ -142,6 +144,8 @@ type Store struct {
 
 	// Image locks that keep a new image from starting — see MarkImageBlocked.
 	imageBlocked sync.Map
+	// Policy name to when it last recorded the agent's own log; see MarkOwnLog.
+	ownLogAt sync.Map
 	// Read and written only under vulnRefresh.
 	vulnReports       []reportSummary
 	vulnReportsExpiry time.Time

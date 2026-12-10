@@ -236,6 +236,9 @@ export function PolicyListPage() {
                         {p.imageBlocked && (
                           <Badge variant="destructive" className="mt-1" title={p.imageBlocked}>New image blocked, set to Monitoring</Badge>
                         )}
+                        {p.ownLog && (
+                          <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
+                        )}
                       </TableCell>
                       <TableCell>
                         <Badge variant="secondary">

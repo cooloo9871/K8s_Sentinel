@@ -117,7 +117,8 @@ spec:
                 fi
                 helm install tetragon cilium/tetragon -n "$tetragon_ns" \
                   --set hostNetwork=false \
-                  --set tetragon.grpc.address=0.0.0.0:54321 $privileged
+                  --set tetragon.grpc.address=0.0.0.0:54321 \
+                  --set tetragon.exportFilename= --set export.mode= $privileged
                 echo "  waiting for DaemonSet..."
                 kubectl rollout status daemonset/tetragon -n "$tetragon_ns" --timeout=120s
                 echo "  ready"

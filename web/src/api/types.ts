@@ -38,6 +38,7 @@ export interface PolicyRecord {
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */
   imageBlocked?: string
+  ownLog?: boolean
   createdBy: string
   createdAt: string
   rawYaml: string

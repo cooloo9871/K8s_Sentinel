@@ -295,3 +295,16 @@ func TestARuntimeThePolicyStoppedIsNotLeftOut(t *testing.T) {
 		}
 	}
 }
+
+// A policy caught recording the agent's own log is marked for as long as it
+// keeps doing it, and no other policy is.
+func TestAPolicyRecordingTheAgentsOwnLogIsMarked(t *testing.T) {
+	s := &Store{}
+	s.ownLogAt.Store("watch-logs", time.Now())
+	s.ownLogAt.Store("fixed-since", time.Now().Add(-10*time.Minute))
+	records := []PolicyRecord{{Name: "watch-logs"}, {Name: "fixed-since"}, {Name: "other"}}
+	s.MarkOwnLog(records)
+	if !records[0].OwnLog || records[1].OwnLog || records[2].OwnLog {
+		t.Errorf("marked = %v %v %v, want only the first", records[0].OwnLog, records[1].OwnLog, records[2].OwnLog)
+	}
+}
