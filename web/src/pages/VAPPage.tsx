@@ -3,6 +3,7 @@ import { useLocation, useMatch, useNavigate, useSearchParams } from 'react-route
 import {
   IconTag, IconNotes, IconBrandDocker, IconCopy, IconCpu,
   IconShieldLock, IconServer, IconRefresh, IconFileDescription, IconLock, IconBug, IconBugOff, IconFolder, IconVariable, IconScan,
+  IconKey, IconShieldCheck, IconPlug, IconUserShield, IconWorld,
 } from '@tabler/icons-react'
 import React from 'react'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
@@ -32,6 +33,10 @@ import { formatTWTime } from '../utils/time'
 import { Input } from '@/components/ui/input'
 import { CommaListInput } from '../components/CommaListInput'
 import {
+  type WorkloadRuleType, type WorkloadRules, SERVICE_TYPES,
+  emptyWorkloadRules, isWorkloadRuleType, workloadRuleValid, workloadRuleSpecLines, parseWorkloadRule,
+} from './vapWorkloadRules'
+import {
   type VolumeRule, type EnvRule, type CveRule,
   emptyVolumeRule, emptyEnvRule, emptyCveRule,
   volumeRuleValid, envRuleValid, cveRuleValid, validVulnIds,
@@ -45,7 +50,7 @@ import {
 type EditTarget = { kind: 'policy' | 'binding'; name?: string; yaml: string }
 type LabelCondition = '==' | '!='
 type ValidationAction = 'Deny' | 'Audit' | 'Warn'
-type PolicyRuleType = 'label' | 'annotation' | 'image' | 'replica' | 'resource-limits' | 'security-context' | 'host-access' | 'configmap-size' | 'secret-size' | 'vulnerability' | 'cve' | 'scanned' | 'volumes' | 'env'
+type PolicyRuleType = 'label' | 'annotation' | 'image' | 'replica' | 'resource-limits' | 'security-context' | 'host-access' | 'configmap-size' | 'secret-size' | 'vulnerability' | 'cve' | 'scanned' | 'volumes' | 'env' | WorkloadRuleType
 type ImagePolicyType = 'no-latest' | 'required-registry'
 type ResourceLimitType = 'cpu' | 'memory' | 'both'
 type LabelApplyTo =
@@ -90,10 +95,31 @@ export interface MoreRules {
   volumeRule?: VolumeRule
   envRule?: EnvRule
   cveRule?: CveRule
+  workloadRules?: WorkloadRules
 }
 
 const QUANTITY = /^\d+(\.\d+)?(m|k|M|G|T|P|E|Ki|Mi|Gi|Ti|Pi|Ei)?$/
 const quantityOk = (v: string) => v.trim() === '' || QUANTITY.test(v.trim())
+
+// Rules are all applied, so two that no object can meet together refuse
+// everything: a key that must be one value and must not be it, or must be two
+// values at once.
+export function labelRulesConflict(rules: LabelRule[]): boolean {
+  const done = rules.filter(r => r.key.trim() && r.value.trim())
+  return done.some((a, i) => done.some((b, j) => i < j && a.key.trim() === b.key.trim()
+    && (a.condition === '!=' || b.condition === '!=')
+    && (a.condition !== b.condition) === (a.value.trim() === b.value.trim())))
+}
+
+// An image is from one registry: with two required, none passes.
+export function imageRulesConflict(rules: ImageRule[]): boolean {
+  const slash = (r: string) => (r.endsWith('/') ? r : r + '/').toLowerCase()
+  return new Set(rules.filter(r => r.type === 'required-registry' && r.registry.trim()).map(r => slash(r.registry.trim()))).size > 1
+}
+
+// A ceiling the limit type hides is not written, so it cannot be wrong.
+const resourceLimitRuleValid = (r: ResourceLimitRule) =>
+  (r.limitType === 'memory' || quantityOk(r.maxCpu)) && (r.limitType === 'cpu' || quantityOk(r.maxMemory))
 
 type SecurityContextCheckType = 'no-privileged' | 'run-as-non-root' | 'both' | 'no-privilege-escalation' | 'all'
 
@@ -177,6 +203,11 @@ const RULE_TYPE_CARDS: { value: PolicyRuleType; icon: React.ReactElement; readon
   { value: 'scanned',         icon: <IconScan size={14} />, readonlyLabel: 'Scanned Images' },
   { value: 'volumes',         icon: <IconFolder size={14} />, readonlyLabel: 'Host Path Volumes' },
   { value: 'env',             icon: <IconVariable size={14} />, readonlyLabel: 'Environment Variables' },
+  { value: 'capabilities',    icon: <IconKey size={14} />, readonlyLabel: 'Capabilities' },
+  { value: 'hardening',       icon: <IconShieldCheck size={14} />, readonlyLabel: 'Read-only Filesystem and Seccomp' },
+  { value: 'host-ports',      icon: <IconPlug size={14} />, readonlyLabel: 'Host Ports' },
+  { value: 'service-account', icon: <IconUserShield size={14} />, readonlyLabel: 'Service Account' },
+  { value: 'service-exposure',icon: <IconWorld size={14} />, readonlyLabel: 'Service Exposure' },
 ]
 
 // Policy builder ---------------------------------------------------------------
@@ -461,8 +492,9 @@ function resourceLimitRuleToYamlLines(rule: ResourceLimitRule): string[] {
     `        object.spec.?jobTemplate.?spec.?template.?spec.?initContainers.orValue([]).${check}`,
     `      message: "${m}"`,
     '      reason: Forbidden',
-    ...resourceMaxLines('cpu', rule.maxCpu),
-    ...resourceMaxLines('memory', rule.maxMemory),
+    // A ceiling belongs to a limit the rule is about.
+    ...(rule.limitType !== 'memory' ? resourceMaxLines('cpu', rule.maxCpu) : []),
+    ...(rule.limitType !== 'cpu' ? resourceMaxLines('memory', rule.maxMemory) : []),
   ]
 }
 
@@ -718,6 +750,7 @@ export function generatePolicyYaml(
   const volumeRule = more.volumeRule ?? emptyVolumeRule()
   const envRule = more.envRule ?? emptyEnvRule()
   const cveRule = more.cveRule ?? emptyCveRule()
+  const workloadRules = more.workloadRules ?? emptyWorkloadRules()
   const usesGate = ruleType === 'vulnerability' || ruleType === 'cve' || ruleType === 'scanned'
   const safeName = name.trim() || 'my-policy'
   let validationLines: string[]
@@ -746,7 +779,7 @@ export function generatePolicyYaml(
     validationLines = CVE_VALIDATION
   } else if (ruleType === 'scanned') {
     validationLines = SCANNED_VALIDATION
-  } else if (ruleType === 'volumes' || ruleType === 'env') {
+  } else if (ruleType === 'volumes' || ruleType === 'env' || isWorkloadRuleType(ruleType)) {
     validationLines = [] // these write their own validations block below
   } else {
     const active = replicaRules.filter(r => r.maxReplicas > 0)
@@ -794,7 +827,9 @@ export function generatePolicyYaml(
         '        operations: [UPDATE]',
         '        resources: ["pods/ephemeralcontainers"]',
       ]
-    : (ruleType === 'image' || ruleType === 'resource-limits' || ruleType === 'security-context' || ruleType === 'host-access' || ruleType === 'volumes' || ruleType === 'env')
+    : ruleType === 'service-exposure'
+    ? applyToResourceRuleLines('services')
+    : (ruleType === 'image' || ruleType === 'resource-limits' || ruleType === 'security-context' || ruleType === 'host-access' || ruleType === 'volumes' || ruleType === 'env' || isWorkloadRuleType(ruleType))
     ? [
         '    resourceRules:',
         '      - apiGroups: [""]',
@@ -814,7 +849,7 @@ export function generatePolicyYaml(
         '        resources: ["jobs", "cronjobs"]',
         // kubectl debug injects containers through this subresource; without it
         // an ephemeral container never reaches the image and privilege checks.
-        ...(ruleType === 'image' || ruleType === 'security-context' || ruleType === 'env' ? [
+        ...(ruleType === 'image' || ruleType === 'security-context' || ruleType === 'env' || ruleType === 'capabilities' || ruleType === 'hardening' ? [
           '      - apiGroups: [""]',
           '        apiVersions: ["v1"]',
           '        operations: [UPDATE]',
@@ -853,6 +888,8 @@ export function generatePolicyYaml(
       ? volumeSpecLines(volumeRule, escapeYaml(volumeRule.message.trim() || autoVolumeMessage(volumeRule)))
       : ruleType === 'env'
       ? envSpecLines(envRule)
+      : isWorkloadRuleType(ruleType)
+      ? workloadRuleSpecLines(ruleType, workloadRules)
       : ['  validations:', ...validationLines]),
   ].join('\n')
 }
@@ -1114,6 +1151,7 @@ export function tryParseBuilderPolicy(rawYaml: string): {
   hostAccessRule: HostAccessRule; configMapSizeRule: SizeLimitRule; secretSizeRule: SizeLimitRule
   vulnerabilityRule: VulnerabilityRule
   volumeRule: VolumeRule; envRule: EnvRule; cveRule: CveRule
+  workloadRules: WorkloadRules
 } | null {
   try {
     const doc = yaml.load(rawYaml) as Record<string, unknown>
@@ -1133,7 +1171,8 @@ export function tryParseBuilderPolicy(rawYaml: string): {
     const vuln = cve || scanned ? null : parseVulnerabilitySpec(spec)
     const volume = parseVolumeSpec(spec)
     const env = parseEnvSpec(spec)
-    const whole: PolicyRuleType | null = cve ? 'cve' : scanned ? 'scanned' : vuln ? 'vulnerability' : volume ? 'volumes' : env ? 'env' : null
+    const workload = parseWorkloadRule(spec)
+    const whole: PolicyRuleType | null = cve ? 'cve' : scanned ? 'scanned' : vuln ? 'vulnerability' : volume ? 'volumes' : env ? 'env' : workload ? workload.type : null
     if (whole) {
       if (metadataBeyondBuilder(doc)) return null
       const result = {
@@ -1143,12 +1182,13 @@ export function tryParseBuilderPolicy(rawYaml: string): {
         configMapSizeRule: emptySizeLimitRule(), secretSizeRule: emptySizeLimitRule(),
         vulnerabilityRule: vuln ?? emptyVulnerabilityRule(),
         volumeRule: volume ?? emptyVolumeRule(), envRule: env ?? emptyEnvRule(), cveRule: cve ?? emptyCveRule(),
+        workloadRules: workload?.rules ?? emptyWorkloadRules(),
       }
       const regen = yaml.load(generatePolicyYaml(
         result.name, result.ruleType, [], [], [], result.applyTo, [],
         result.securityContextRule, result.hostAccessRule,
         result.configMapSizeRule, result.secretSizeRule, result.vulnerabilityRule,
-        { volumeRule: result.volumeRule, envRule: result.envRule, cveRule: result.cveRule },
+        { volumeRule: result.volumeRule, envRule: result.envRule, cveRule: result.cveRule, workloadRules: result.workloadRules },
       )) as Record<string, unknown> | undefined
       if (!regen || specForCompare(regen.spec) !== specForCompare(doc.spec, forNamespaces(doc))) return null
       return result
@@ -1165,6 +1205,7 @@ export function tryParseBuilderPolicy(rawYaml: string): {
         secretSizeRule: sized.ruleType === 'secret-size' ? sized.rule : emptySizeLimitRule(),
         vulnerabilityRule: emptyVulnerabilityRule(),
         volumeRule: emptyVolumeRule(), envRule: emptyEnvRule(), cveRule: emptyCveRule(),
+        workloadRules: emptyWorkloadRules(),
       }
       const regen = yaml.load(generatePolicyYaml(
         result.name, result.ruleType, [], [], [], result.applyTo, [],
@@ -1240,7 +1281,7 @@ export function tryParseBuilderPolicy(rawYaml: string): {
       : hostAccessParsed !== null ? 'host-access'
       : 'label'
     const applyTo = (meta?.annotations?.['sentinel.io/apply-to'] as LabelApplyTo | undefined) || 'workloads'
-    const result = { name: meta?.name ?? '', ruleType, applyTo, labelRules: annotationRules.length > 0 ? annotationRules : labelRules, imageRules, replicaRules, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule: emptySizeLimitRule(), secretSizeRule: emptySizeLimitRule(), vulnerabilityRule: emptyVulnerabilityRule(), volumeRule: emptyVolumeRule(), envRule: emptyEnvRule(), cveRule: emptyCveRule() }
+    const result = { name: meta?.name ?? '', ruleType, applyTo, labelRules: annotationRules.length > 0 ? annotationRules : labelRules, imageRules, replicaRules, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule: emptySizeLimitRule(), secretSizeRule: emptySizeLimitRule(), vulnerabilityRule: emptyVulnerabilityRule(), volumeRule: emptyVolumeRule(), envRule: emptyEnvRule(), cveRule: emptyCveRule(), workloadRules: emptyWorkloadRules() }
 
     // The builder may only open a policy it can reproduce: saving regenerates
     // the whole manifest, so whatever these fields cannot show — a hand-tuned
@@ -1388,7 +1429,8 @@ export function VAPPage() {
   const [volumeRule, setVolumeRule] = useState<VolumeRule>(emptyVolumeRule())
   const [envRule, setEnvRule] = useState<EnvRule>(emptyEnvRule())
   const [cveRule, setCveRule] = useState<CveRule>(emptyCveRule())
-  const moreRules: MoreRules = { volumeRule, envRule, cveRule }
+  const [workloadRules, setWorkloadRules] = useState<WorkloadRules>(emptyWorkloadRules())
+  const moreRules: MoreRules = { volumeRule, envRule, cveRule, workloadRules }
   const [builderSaving, setBuilderSaving] = useState(false)
 
   const updateRule = (i: number, field: keyof LabelRule, val: string) =>
@@ -1424,6 +1466,7 @@ export function VAPPage() {
     setSecretSizeRule(emptySizeLimitRule())
     setVulnerabilityRule(emptyVulnerabilityRule())
     setVolumeRule(emptyVolumeRule())
+    setWorkloadRules(emptyWorkloadRules())
     setEnvRule(emptyEnvRule())
     setCveRule(emptyCveRule())
   }
@@ -1487,6 +1530,7 @@ export function VAPPage() {
         setSecretSizeRule(parsed.secretSizeRule)
         setVulnerabilityRule(parsed.vulnerabilityRule)
         setVolumeRule(parsed.volumeRule)
+        setWorkloadRules(parsed.workloadRules)
         setEnvRule(parsed.envRule)
         setCveRule(parsed.cveRule)
         setShowBuilder(true)
@@ -1599,22 +1643,29 @@ export function VAPPage() {
     } catch { toast.error('Failed to delete') }
   }
 
+  // Every row has to be whole: one left half filled is not written.
+  const rulesOk = (builderRuleType === 'label' || builderRuleType === 'annotation')
+    ? labelRules.every(r => r.key.trim() && r.value.trim()) && !labelRulesConflict(labelRules)
+    : builderRuleType === 'image'
+    ? imageRules.every(r => r.type === 'no-latest' || r.registry.trim()) && !imageRulesConflict(imageRules)
+    : builderRuleType === 'resource-limits'
+    ? resourceLimitRuleValid(resourceLimitRules[0])
+    : (builderRuleType === 'security-context' || builderRuleType === 'host-access' || builderRuleType === 'scanned')
+    ? true
+    : builderRuleType === 'cve' ? cveRuleValid(cveRule)
+    : builderRuleType === 'volumes' ? volumeRuleValid(volumeRule)
+    : builderRuleType === 'env' ? envRuleValid(envRule)
+    : isWorkloadRuleType(builderRuleType) ? workloadRuleValid(builderRuleType, workloadRules)
+    : builderRuleType === 'configmap-size'
+    ? kbToBytes(configMapSizeRule.totalKB) > 0
+    : builderRuleType === 'secret-size'
+    ? kbToBytes(secretSizeRule.totalKB) > 0
+    : builderRuleType === 'vulnerability'
+    ? vulnerabilityRuleValid(vulnerabilityRule)
+    : replicaRules.some(r => r.maxReplicas > 0)
+
   const handleBuilderApply = async () => {
     const nameOk = builderName.trim()
-    const rulesOk = (builderRuleType === 'label' || builderRuleType === 'annotation')
-      ? labelRules.some(r => r.key.trim() && r.value.trim())
-      : builderRuleType === 'image'
-      ? imageRules.some(r => r.type === 'no-latest' || r.registry.trim())
-      : builderRuleType === 'resource-limits'
-      ? quantityOk(resourceLimitRules[0].maxCpu) && quantityOk(resourceLimitRules[0].maxMemory)
-      : (builderRuleType === 'security-context' || builderRuleType === 'host-access' || builderRuleType === 'scanned')
-      ? true
-      : builderRuleType === 'vulnerability'
-      ? vulnerabilityRuleValid(vulnerabilityRule)
-      : builderRuleType === 'cve' ? cveRuleValid(cveRule)
-      : builderRuleType === 'volumes' ? volumeRuleValid(volumeRule)
-      : builderRuleType === 'env' ? envRuleValid(envRule)
-      : replicaRules.some(r => r.maxReplicas > 0)
     if (!nameOk || !rulesOk) return
     setBuilderSaving(true)
     try {
@@ -1649,30 +1700,14 @@ export function VAPPage() {
     setBindingActions(prev => {
       const next = new Set(prev)
       next.has(a) ? next.delete(a) : next.add(a)
+      // The API server refuses a binding with both: choosing one takes the other off.
+      if (next.has(a) && a !== 'Audit') next.delete(a === 'Deny' ? 'Warn' : 'Deny')
       return next
     })
 
   // ── Policy builder view ────────────────────────────────────────────────────
   if (showBuilder) {
     const previewYaml = generatePolicyYaml(builderName, builderRuleType, labelRules, imageRules, replicaRules, builderApplyTo, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule, secretSizeRule, vulnerabilityRule, moreRules)
-    const rulesOk = (builderRuleType === 'label' || builderRuleType === 'annotation')
-      ? labelRules.some(r => r.key.trim() && r.value.trim())
-      : builderRuleType === 'image'
-      ? imageRules.some(r => r.type === 'no-latest' || r.registry.trim())
-      : builderRuleType === 'resource-limits'
-      ? quantityOk(resourceLimitRules[0].maxCpu) && quantityOk(resourceLimitRules[0].maxMemory)
-      : (builderRuleType === 'security-context' || builderRuleType === 'host-access' || builderRuleType === 'scanned')
-      ? true
-      : builderRuleType === 'cve' ? cveRuleValid(cveRule)
-      : builderRuleType === 'volumes' ? volumeRuleValid(volumeRule)
-      : builderRuleType === 'env' ? envRuleValid(envRule)
-      : builderRuleType === 'configmap-size'
-      ? kbToBytes(configMapSizeRule.totalKB) > 0
-      : builderRuleType === 'secret-size'
-      ? kbToBytes(secretSizeRule.totalKB) > 0
-      : builderRuleType === 'vulnerability'
-      ? vulnerabilityRuleValid(vulnerabilityRule)
-      : replicaRules.some(r => r.maxReplicas > 0)
     const canApply = builderName.trim() !== '' && rulesOk
     return (
       <>
@@ -1722,6 +1757,7 @@ export function VAPPage() {
                         setSecretSizeRule(emptySizeLimitRule())
                         setVulnerabilityRule(emptyVulnerabilityRule())
                         setVolumeRule(emptyVolumeRule())
+                        setWorkloadRules(emptyWorkloadRules())
                         setEnvRule(emptyEnvRule())
                         setCveRule(emptyCveRule())
                       }}
@@ -1837,7 +1873,9 @@ export function VAPPage() {
 
                   {labelRules.length > 1 && (
                     <p className="text-xs text-muted-foreground">
-                      Each rule is evaluated independently. A request is denied if any rule fails.
+                      {labelRulesConflict(labelRules)
+                        ? 'Two of these rules cannot both be met: every request would be denied.'
+                        : 'Each rule is evaluated independently. A request is denied if any rule fails.'}
                     </p>
                   )}
                 </div>
@@ -1903,7 +1941,9 @@ export function VAPPage() {
 
                   {imageRules.length > 1 && (
                     <p className="text-xs text-muted-foreground">
-                      Each rule is evaluated independently. A request is denied if any rule fails.
+                      {imageRulesConflict(imageRules)
+                        ? 'An image is from one registry. With two allowed registries every request would be denied.'
+                        : 'Each rule is evaluated independently. A request is denied if any rule fails.'}
                     </p>
                   )}
                 </div>
@@ -1971,7 +2011,9 @@ export function VAPPage() {
                         </Select>
                       </div>
                       <div className="flex gap-4">
-                        {([['maxCpu', 'Max CPU limit'], ['maxMemory', 'Max memory limit']] as const).map(([field, label]) => (
+                        {([['maxCpu', 'Max CPU limit'], ['maxMemory', 'Max memory limit']] as const)
+                          .filter(([field]) => rule.limitType === 'both' || (rule.limitType === 'cpu') === (field === 'maxCpu'))
+                          .map(([field, label]) => (
                           <div key={field} className="flex flex-col gap-1">
                             <span className="text-xs text-muted-foreground">{label} (optional)</span>
                             <Input
@@ -2177,6 +2219,92 @@ export function VAPPage() {
                     A name that is not allowed is matched whole, in any capitalisation. A required name has to be exact.
                     Variables a container takes from envFrom are not seen.
                   </p>
+                </div>
+              )}
+
+              {/* ── Capabilities ── */}
+              {builderRuleType === 'capabilities' && (
+                <div className="flex flex-col gap-3">
+                  <Label>Capability Rule</Label>
+                  <div className="flex flex-col gap-3 rounded-lg border p-4">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs text-muted-foreground">Not allowed, separated by commas</span>
+                      <CommaListInput key={builderEditName ?? 'new'} value={workloadRules.capabilities.forbidden} onChange={forbidden => setWorkloadRules(r => ({ ...r, capabilities: { ...r.capabilities, forbidden } }))} className="h-8 text-sm" />
+                    </div>
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.capabilities.dropAll} onCheckedChange={v => setWorkloadRules(r => ({ ...r, capabilities: { ...r.capabilities, dropAll: v === true } }))} />
+                      Every container must drop ALL
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* ── Read-only root filesystem and seccomp ── */}
+              {builderRuleType === 'hardening' && (
+                <div className="flex flex-col gap-3">
+                  <Label>Container Rule</Label>
+                  <div className="flex flex-col gap-3 rounded-lg border p-4">
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.hardening.readOnlyRoot} onCheckedChange={v => setWorkloadRules(r => ({ ...r, hardening: { ...r.hardening, readOnlyRoot: v === true } }))} />
+                      Require a read-only root filesystem
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.hardening.seccomp} onCheckedChange={v => setWorkloadRules(r => ({ ...r, hardening: { ...r.hardening, seccomp: v === true } }))} />
+                      Require the RuntimeDefault or a Localhost seccomp profile
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* ── Host ports ── */}
+              {builderRuleType === 'host-ports' && (
+                <div className="flex flex-col gap-3">
+                  <Label>Host Port Rule</Label>
+                  <div className="flex flex-col gap-3 rounded-lg border p-4">
+                    <div className="flex flex-col gap-1">
+                      <span className="text-xs text-muted-foreground">Host ports still allowed, separated by commas</span>
+                      <CommaListInput key={builderEditName ?? 'new'} value={workloadRules.hostPorts.allowed} onChange={allowed => setWorkloadRules(r => ({ ...r, hostPorts: { allowed } }))} className="h-8 text-sm" />
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {/* ── Service accounts ── */}
+              {builderRuleType === 'service-account' && (
+                <div className="flex flex-col gap-3">
+                  <Label>Service Account Rule</Label>
+                  <div className="flex flex-col gap-3 rounded-lg border p-4">
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.serviceAccount.noDefault} onCheckedChange={v => setWorkloadRules(r => ({ ...r, serviceAccount: { ...r.serviceAccount, noDefault: v === true } }))} />
+                      Forbid the default service account
+                    </label>
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.serviceAccount.noAutomount} onCheckedChange={v => setWorkloadRules(r => ({ ...r, serviceAccount: { ...r.serviceAccount, noAutomount: v === true } }))} />
+                      Require automountServiceAccountToken: false
+                    </label>
+                  </div>
+                </div>
+              )}
+
+              {/* ── How a Service is exposed ── */}
+              {builderRuleType === 'service-exposure' && (
+                <div className="flex flex-col gap-3">
+                  <Label>Service Rule</Label>
+                  <div className="flex flex-col gap-3 rounded-lg border p-4">
+                    {SERVICE_TYPES.map(t => (
+                      <label key={t} className="flex items-center gap-2 text-sm">
+                        <Checkbox
+                          checked={workloadRules.exposure.types.includes(t)}
+                          onCheckedChange={v => setWorkloadRules(r => ({ ...r, exposure: { ...r.exposure, types: v === true ? [...r.exposure.types, t] : r.exposure.types.filter(x => x !== t) } }))}
+                        />
+                        Forbid type {t}
+                      </label>
+                    ))}
+                    <label className="flex items-center gap-2 text-sm">
+                      <Checkbox checked={workloadRules.exposure.externalIPs} onCheckedChange={v => setWorkloadRules(r => ({ ...r, exposure: { ...r.exposure, externalIPs: v === true } }))} />
+                      Forbid externalIPs
+                    </label>
+                  </div>
                 </div>
               )}
 

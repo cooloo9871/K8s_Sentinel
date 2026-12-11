@@ -3,7 +3,9 @@ import yaml from 'js-yaml'
 import {
   tryParseBuilderPolicy, tryParseBuilderBinding,
   generatePolicyYaml, generateBindingYaml, policyTakesGate,
+  labelRulesConflict, imageRulesConflict,
 } from './VAPPage'
+import { envRuleValid } from './vapMoreRules'
 
 // What the kube-apiserver does to a policy on persist: the builder's output
 // never comes back byte-identical, because defaulted fields are stored. Edit
@@ -513,8 +515,25 @@ describe('the rule types added after NeuVector\'s criteria', () => {
 
   it('a ceiling makes the limit itself required', () => {
     const raw = generatePolicyYaml('limits', 'resource-limits', [], [], [], 'workloads',
-      [{ limitType: 'memory', message: '', maxCpu: '2', maxMemory: '' }])
+      [{ limitType: 'cpu', message: '', maxCpu: '2', maxMemory: '' }])
     expect(raw).toContain("has(c.resources.limits.cpu) && quantity(c.resources.limits.cpu).compareTo(quantity('2')) <= 0")
+  })
+
+  it('a ceiling is written only for a limit the rule is about', () => {
+    const gen = (limitType: 'cpu' | 'memory') => generatePolicyYaml('limits', 'resource-limits', [], [], [], 'workloads',
+      [{ limitType, message: '', maxCpu: '2', maxMemory: '4Gi' }])
+    expect(gen('cpu')).not.toContain('limits.memory')
+    expect(gen('memory')).not.toContain('limits.cpu')
+    expect(tryParseBuilderPolicy(gen('cpu'))?.resourceLimitRules).toMatchObject([{ limitType: 'cpu', maxCpu: '2', maxMemory: '' }])
+  })
+
+  it('a policy made before, CPU only with a memory ceiling, is left to the YAML editor', () => {
+    const one = (limitType: 'cpu' | 'memory', maxMemory: string) => yaml.load(generatePolicyYaml('limits', 'resource-limits', [], [], [], 'workloads',
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      [{ limitType, message: '', maxCpu: '', maxMemory }])) as any
+    const before = one('cpu', '')
+    before.spec.validations.push(one('memory', '4Gi').spec.validations[1])
+    expect(tryParseBuilderPolicy(yaml.dump(before))).toBeNull()
   })
 
   it('a message left blank reads back blank', () => {
@@ -534,5 +553,31 @@ describe('the rule types added after NeuVector\'s criteria', () => {
       { critical: '9999999999999999999999', high: '3', fixableOnly: false, exceptions: [] })
     expect(raw).not.toContain('e+')
     expect(raw).toContain('.high > 3')
+  })
+})
+
+describe('rules that could not be met together', () => {
+  const label = (key: string, condition: '==' | '!=', value: string) => ({ key, condition, value, message: '' })
+  it('a label that must be a value and must not be it', () => {
+    expect(labelRulesConflict([label('team', '!=', 'a'), label('team', '==', 'a')])).toBe(true)
+  })
+  it('a label that must be two values', () => {
+    expect(labelRulesConflict([label('team', '!=', 'a'), label('team', '!=', 'b')])).toBe(true)
+  })
+  it('rules that can be met are left alone', () => {
+    expect(labelRulesConflict([label('team', '!=', 'a'), label('team', '==', 'b')])).toBe(false)
+    expect(labelRulesConflict([label('team', '==', 'a'), label('team', '==', 'b')])).toBe(false)
+    expect(labelRulesConflict([label('team', '!=', 'a'), label('env', '!=', 'b')])).toBe(false)
+    expect(labelRulesConflict([label('team', '!=', 'a'), label('team', '!=', 'a')])).toBe(false)
+  })
+  it('two allowed registries', () => {
+    const reg = (registry: string) => ({ type: 'required-registry' as const, registry, message: '' })
+    expect(imageRulesConflict([reg('a.io'), reg('b.io/')])).toBe(true)
+    expect(imageRulesConflict([reg('a.io'), reg('A.io/')])).toBe(false)
+    expect(imageRulesConflict([reg('a.io'), { type: 'no-latest', registry: '', message: '' }])).toBe(false)
+  })
+  it('an environment variable both required and not allowed', () => {
+    expect(envRuleValid({ required: ['TZ'], forbidden: ['tz'] })).toBe(false)
+    expect(envRuleValid({ required: ['TZ'], forbidden: ['PASS'] })).toBe(true)
   })
 })

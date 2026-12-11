@@ -49,6 +49,8 @@ export function volumeRuleValid(r: VolumeRule): boolean {
 export function envRuleValid(r: EnvRule): boolean {
   return [...r.required, ...r.forbidden].every(n => ENV_NAME.test(n))
     && (r.required.length > 0 || r.forbidden.length > 0)
+    // A name both required and not allowed refuses every workload.
+    && !r.required.some(n => r.forbidden.some(f => f.toLowerCase() === n.toLowerCase()))
 }
 
 export function cveRuleValid(r: CveRule): boolean {
@@ -133,7 +135,7 @@ export function parseVolumeSpec(spec: unknown): VolumeRule | null {
 // ── Environment variables ────────────────────────────────────────────────────
 
 // True when some container, of any of the three kinds, matches.
-function anyContainer(pred: string): string[] {
+export function anyContainer(pred: string): string[] {
   return [
     `        (variables.podSpec.containers.exists(c, ${pred}) ||`,
     `        variables.podSpec.?initContainers.orValue([]).exists(c, ${pred}) ||`,

@@ -195,7 +195,7 @@ the quarantine: the new pod is not the one that was contained.
 ### Admission Policy (ValidatingAdmissionPolicy)
 
 - Manage native Kubernetes VAP resources and bindings, via YAML editor or a UI builder that generates CEL
-- The builder covers fourteen rule types and reverse-parses existing policies so they can be reopened in the form:
+- The builder covers nineteen rule types and reverse-parses existing policies so they can be reopened in the form:
 
   | Rule Type | Description |
   |---|---|
@@ -203,9 +203,9 @@ the quarantine: the new pod is not the one that was contained.
   | **Annotation Check** | Require or forbid specific annotation key=value pairs; scoped to chosen resources |
   | **Image Policy** | Forbid the `:latest` tag (the tag colon is looked for after the last slash, so a registry port cannot satisfy it; digest pins pass); require images from named registries (prefix compared case-insensitively, trailing slash enforced against subdomain tricks). Covers containers, initContainers and ephemeral (kubectl debug) containers across every workload type, ReplicationControllers included |
   | **Replica Limit** | Cap replicas on Deployments and StatefulSets. The guard reads the request resource, so `kubectl scale` and HPA changes through the scale subresource are capped too |
-  | **Resource Limits** | Require CPU and memory limits, and optionally cap them (a limit over `4Gi`, say, is refused, and so is a container with no such limit); covers every workload type and initContainers |
-  | **Security Context** | Forbid privileged containers (ephemeral debug containers included); require runAsNonRoot, honouring pod and container level inheritance; require `allowPrivilegeEscalation: false`, which has to be written out since unset means allowed. Equivalent privileges via `capabilities` are out of scope |
-  | **Host Access** | Forbid hostNetwork, hostPID and hostIPC across Pods and template-based workloads. `hostPort` is out of scope |
+  | **Resource Limits** | Require CPU limits, memory limits or both, and optionally cap the ones required (a limit over `4Gi`, say, is refused, and so is a container with no such limit); covers every workload type and initContainers |
+  | **Security Context** | Forbid privileged containers (ephemeral debug containers included); require runAsNonRoot, honouring pod and container level inheritance; require `allowPrivilegeEscalation: false`, which has to be written out since unset means allowed. Capabilities, the read-only root filesystem and seccomp have rule types of their own |
+  | **Host Access** | Forbid hostNetwork, hostPID and hostIPC across Pods and template-based workloads. `hostPort` has a rule type of its own |
   | **ConfigMap Size Limit** | One cap on the total size of a ConfigMap (`data` and `binaryData` combined, key names included). A new ConfigMap must fit; an existing oversized one may stay or shrink but not grow (its content may still be rewritten at equal size). A cost-budget guard skips maps with over 200 keys so they cannot become permanently unwritable, which also means such maps are not size-checked |
   | **Secret Size Limit** | The same total cap for Secrets (`data`, base64 decoded). Service-account tokens, bootstrap tokens and Helm release blobs are exempt; the exemption keys on `type`, which a Secret author sets, so it is a convenience not a boundary. `stringData` needs no handling since the apiserver folds it into `data` before admission |
   | **Vulnerability Limit** | Refuse images with more critical or high vulnerabilities than allowed, by the counts of Sentinel's own scans. See [Refusing vulnerable images](#refusing-vulnerable-images) |
@@ -213,6 +213,11 @@ the quarantine: the new pod is not the one that was contained.
   | **Scanned Images** | Refuse images Sentinel has no scan result for, so that nothing is deployed unseen. See [Refusing vulnerable images](#refusing-vulnerable-images) |
   | **Host Path Volumes** | Forbid `hostPath` volumes, all of them or those that reach given paths: with `/var/run` given, `/var/run/docker.sock` is refused, and so are `/var` and `/`, which contain it, and a path written to dodge the comparison (`//var/run`). Other volume types are not looked at, and a symbolic link on the node is not followed |
   | **Environment Variables** | Require variables in every container, and forbid others. A forbidden name is matched whole and in any capitalisation (`pass` refuses `PASS`, not `DB_PASS`); a required name has to be exact. Forbidden names are checked in init and ephemeral containers too. Variables a container takes with `envFrom` are not seen: their names are in a ConfigMap or Secret the policy cannot read |
+  | **Capabilities** | Forbid containers from adding named capabilities, and require every container to drop `ALL`. A name is matched with or without `CAP_` and in any capitalisation, and adding `ALL` is refused along with the named ones. Init and ephemeral containers are checked too, so with drop `ALL` required `kubectl debug` needs `--profile=restricted` |
+  | **Read-only Filesystem and Seccomp** | Require `readOnlyRootFilesystem: true` in every container and init container, and require the `RuntimeDefault` or a `Localhost` seccomp profile. A container without a profile of its own has the pod's; with neither set the workload is refused, whatever the node's default is |
+  | **Host Ports** | Forbid `hostPort`, all of them or all but a list of allowed ports. A pod on the host network is given a `hostPort` for every port it declares, so those count. The API server does that to the Pod and not to a workload's template: a Deployment on the host network is accepted and its pods are then refused |
+  | **Service Account** | Forbid the `default` service account, which a workload that names none runs as, and require `automountServiceAccountToken: false` in the pod spec. The same setting on the ServiceAccount object is not seen |
+  | **Service Exposure** | Forbid Services of type `LoadBalancer`, `NodePort` or `ExternalName`, each chosen on its own, and forbid `externalIPs`. Applies to Services only |
 
 - **Binding Builder** — pick the policy, the namespace scope and validation actions (Deny / Audit / Warn). The scope is all namespaces, **only** a chosen set, or **all except** a chosen set (e.g. everywhere but `kube-system`), with several namespaces selectable at once
 - Resources created through the UI are tagged `sentinel.io/builder: "true"` so Edit reopens the builder
