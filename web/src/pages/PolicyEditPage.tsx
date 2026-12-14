@@ -61,6 +61,9 @@ export function PolicyEditPage() {
     searchParams.get('mode') === 'yaml' ? 'yaml' : 'form'
   )
   const [loading, setLoading] = useState(false)
+  // What the builder refuses in the form as it stands, which Apply would
+  // only be refused for as well.
+  const [formError, setFormError] = useState('')
   const [pageLoading, setPageLoading] = useState(!isNew)
   // Whether the YAML on screen could open in the form — decides if the header
   // offers the switch.
@@ -249,7 +252,7 @@ export function PolicyEditPage() {
           <Button variant="outline" onClick={() => navigate('/policies/tracing')}>
             Cancel
           </Button>
-          <Button onClick={handleSave} disabled={loading}>
+          <Button onClick={handleSave} disabled={loading || (mode === 'form' && (!formValues.name.trim() || !!formError))}>
             {loading ? 'Applying...' : 'Apply'}
           </Button>
         </div>
@@ -261,6 +264,7 @@ export function PolicyEditPage() {
           action={action}
           value={formValues}
           onChange={setFormValues}
+          onPreviewError={setFormError}
         />
       ) : (
         <YamlEditor

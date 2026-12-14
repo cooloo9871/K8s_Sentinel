@@ -412,6 +412,9 @@ export function CNPPage() {
   const toast = useToast()
   const { limited, can } = useAuth()
   const isAdmin = can('network', 'manage')
+  // Sentinel's own quarantine policy, and every policy for an account that
+  // cannot manage them, open to be read and not changed.
+  const viewOnly = (p: { name: string; scope: string }) => !isAdmin || managed(p)
 
   const [policies, setPolicies] = useState<CNPRecord[]>([])
   const [available, setAvailable] = useState<boolean | null>(null)
@@ -481,6 +484,10 @@ export function CNPPage() {
 
   useEffect(() => {
     if (isNew) {
+      if (!isAdmin) {
+        navigate('/policies/network', { replace: true })
+        return
+      }
       // Once per visit: this effect also runs when the policy list finishes
       // loading, and opening the form again then wiped what had been typed.
       const visit = pathname + routeSearch
@@ -549,7 +556,7 @@ export function CNPPage() {
     const parsedNative = p.kind === 'kubernetes' ? tryParseNPForm(p.rawYaml) : null
     setForm(parsed ?? emptyForm())
     setNpForm(parsedNative ?? emptyNPForm())
-    setMode(parsed || parsedNative ? 'form' : 'yaml')
+    setMode(isAdmin && (parsed || parsedNative) ? 'form' : 'yaml')
     setYamlText(p.rawYaml)
     setYamlValid(true)
     setEditorOpen(true)
@@ -641,14 +648,14 @@ export function CNPPage() {
         <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">
-              {editing ? `${managed(editing) ? 'View' : 'Edit'} ${editing.name}` : 'New Network Policy'}
+              {editing ? `${viewOnly(editing) ? 'View' : 'Edit'} ${editing.name}` : 'New Network Policy'}
             </h4>
           </div>
           <div className="flex gap-2">
             <Button variant="outline" size="sm" onClick={() => navigate('/policies/network')}>
-              {editing && managed(editing) ? 'Back' : 'Cancel'}
+              {editing && viewOnly(editing) ? 'Back' : 'Cancel'}
             </Button>
-            {!(editing && managed(editing)) && (
+            {!(editing && viewOnly(editing)) && (
               <Button size="sm" onClick={save} disabled={saving || !canApply}>
                 {saving ? 'Applying...' : 'Apply'}
               </Button>
@@ -881,7 +888,7 @@ export function CNPPage() {
             key={editing?.name ?? 'new'}
             initialValue={yamlText}
             onValueChange={(v, valid) => { setYamlText(v); setYamlValid(valid) }}
-            readOnly={!!editing && managed(editing)}
+            readOnly={!!editing && viewOnly(editing)}
           />
         )}
       </>
@@ -906,7 +913,8 @@ export function CNPPage() {
             className="h-8 w-56 text-sm"
           />
           <ScopeFilter value={nsFilter} onChange={setNsFilter} namespaces={namespaces} />
-          <Select value={kindFilter} onValueChange={v => setKindFilter(v as 'all' | NetworkPolicyKind)}>
+          {/* With one kind on the cluster there is nothing to choose between. */}
+          {kinds.cilium && kinds.kubernetes && <Select value={kindFilter} onValueChange={v => setKindFilter(v as 'all' | NetworkPolicyKind)}>
             <SelectTrigger className="h-8 w-32 text-sm"><SelectValue /></SelectTrigger>
             <SelectContent>
               <SelectGroup>
@@ -915,7 +923,7 @@ export function CNPPage() {
                 <SelectItem value="kubernetes">Native</SelectItem>
               </SelectGroup>
             </SelectContent>
-          </Select>
+          </Select>}
         </div>
         <div className="flex gap-2">
           <Button variant="outline" size="sm" onClick={load} disabled={loading}>
@@ -949,13 +957,13 @@ export function CNPPage() {
                   <TableHead className="w-32">Default Deny</TableHead>
                   <TableHead>Created By</TableHead>
                   <TableHead>Created Time</TableHead>
-                  {isAdmin && <TableHead className="text-right">Actions</TableHead>}
+                  <TableHead className="text-right">Actions</TableHead>
                 </TableRow>
               </TableHeader>
               <TableBody>
                 {filtered.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={isAdmin ? 9 : 8} className="py-10 text-center text-muted-foreground">
+                    <TableCell colSpan={9} className="py-10 text-center text-muted-foreground">
                       No policies found
                     </TableCell>
                   </TableRow>
@@ -989,17 +997,15 @@ export function CNPPage() {
                     <TableCell><DenyBadge deny={p.defaultDeny} /></TableCell>
                     <TableCell className="text-xs text-muted-foreground">{p.createdBy}</TableCell>
                     <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
-                    {isAdmin && (
-                      <TableCell className="text-right">
-                        <div className="flex justify-end gap-2">
-                          <Button variant="outline" size="sm"
-                            onClick={() => navigate(`/policies/network/${p.name}/edit?kind=${p.kind}&scope=${p.scope}&namespace=${encodeURIComponent(p.namespace)}`)}>
-                            {managed(p) ? 'View' : 'Edit'}
-                          </Button>
-                          {!managed(p) && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget(p)}>Delete</Button>}
-                        </div>
-                      </TableCell>
-                    )}
+                    <TableCell className="text-right">
+                      <div className="flex justify-end gap-2">
+                        <Button variant="outline" size="sm"
+                          onClick={() => navigate(`/policies/network/${p.name}/edit?kind=${p.kind}&scope=${p.scope}&namespace=${encodeURIComponent(p.namespace)}`)}>
+                          {viewOnly(p) ? 'View' : 'Edit'}
+                        </Button>
+                        {!viewOnly(p) && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget(p)}>Delete</Button>}
+                      </div>
+                    </TableCell>
                   </TableRow>
                 ))}
               </TableBody>

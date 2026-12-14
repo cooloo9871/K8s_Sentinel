@@ -911,7 +911,7 @@ export function generateBindingYaml(
   const safeName   = name.trim()       || 'my-binding'
   const safePolicy = policyName.trim() || 'my-policy'
   const nsList     = namespaces.map(n => n.trim()).filter(Boolean)
-  const actStr     = actions.length ? actions.join(', ') : 'Deny'
+  const actStr     = actions.join(', ')
 
   const lines = [
     'apiVersion: admissionregistration.k8s.io/v1',
@@ -1564,6 +1564,10 @@ export function VAPPage() {
     // A new form is opened once for its route. The lists arriving later run
     // this again, and would empty what has been typed since.
     const route = pathname + routeSearch
+    if ((isPolicyNew || isBindingNew) && !isAdmin) {
+      navigate('/policies/admission', { replace: true })
+      return
+    }
     if ((isPolicyNew || isBindingNew) && newFormRoute.current === route) return
     newFormRoute.current = isPolicyNew || isBindingNew ? route : ''
     if (isPolicyNew) {
@@ -1646,7 +1650,7 @@ export function VAPPage() {
       toast.success(`${deleteTarget.kind === 'policy' ? 'Policy' : 'Binding'} deleted.`)
       setDeleteTarget(null)
       load()
-    } catch { toast.error('Failed to delete') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to delete') }
   }
 
   // Every row has to be whole: one left half filled is not written.

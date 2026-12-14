@@ -133,6 +133,9 @@ type TopologyResponse struct {
 	// Set when the graph is of the past: the stretch it covers.
 	HistoryFrom string `json:"historyFrom,omitempty"`
 	HistoryTo   string `json:"historyTo,omitempty"`
+	// How many days of the past are kept, so the page offers no stretch
+	// longer than that.
+	HistoryDays int `json:"historyDays,omitempty"`
 }
 
 // topologyRanges are the stretches of the past the graph can be drawn for.
@@ -161,12 +164,22 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 			return
 		}
 
-		if k8sStore == nil || (!history && !k8sStore.HasCiliumTopoData()) {
+		if k8sStore == nil {
+			writeJSON(w, http.StatusOK, TopologyResponse{
+				Nodes:      []TopologyNode{},
+				Edges:      []TopologyEdge{},
+				DataSource: flowDataSource(k8sStore),
+			})
+			return
+		}
+		historyDays := k8sStore.TopologyHistoryConfig().Days
+		if !history && !k8sStore.HasCiliumTopoData() {
 			writeJSON(w, http.StatusOK, TopologyResponse{
 				Nodes:         []TopologyNode{},
 				Edges:         []TopologyEdge{},
 				DataSource:    flowDataSource(k8sStore),
-				FlowsEverSeen: k8sStore != nil && k8sStore.EverSawCiliumFlow(),
+				FlowsEverSeen: k8sStore.EverSawCiliumFlow(),
+				HistoryDays:   historyDays,
 			})
 			return
 		}
@@ -205,6 +218,7 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 				topo.Nodes[i].CriticalVulns = 0
 			}
 		}
+		topo.HistoryDays = historyDays
 		writeJSON(w, http.StatusOK, topo)
 	}
 }

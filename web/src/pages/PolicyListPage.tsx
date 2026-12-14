@@ -263,7 +263,11 @@ export function PolicyListPage() {
                             <SelectContent>
                               <SelectGroup>
                                 <SelectItem value="Monitoring">Monitoring</SelectItem>
-                                <SelectItem value="Protect">Protect</SelectItem>
+                                {/* The server refuses Protect for a policy with no
+                                    conditions: it would kill every process it sees. */}
+                                <SelectItem value="Protect" disabled={!!p.unconditional}>
+                                  {p.unconditional ? 'Protect (no conditions)' : 'Protect'}
+                                </SelectItem>
                               </SelectGroup>
                             </SelectContent>
                           </Select>

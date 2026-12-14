@@ -1,4 +1,4 @@
-import { Fragment } from 'react'
+import { Fragment, useState } from 'react'
 import { useLocation, Link } from 'react-router-dom'
 import {
   Breadcrumb,
@@ -9,6 +9,14 @@ import {
   BreadcrumbSeparator,
 } from '@/components/ui/breadcrumb'
 import { Button } from '@/components/ui/button'
+import { Input } from '@/components/ui/input'
+import { Label } from '@/components/ui/label'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import { userApi } from '../api/client'
+import { useToast } from './AppToaster'
 import { SidebarTrigger } from '@/components/ui/sidebar'
 import { useAuth } from './AuthContext'
 
@@ -108,6 +116,25 @@ interface Props {
 export function AppHeader({ onLogout }: Props) {
   const { user } = useAuth()
   const breadcrumbs = useBreadcrumbs()
+  const toast = useToast()
+  // Every account changes its own password here: the Users page is only for
+  // accounts that manage the others.
+  const [pwOpen, setPwOpen] = useState(false)
+  const [currentPw, setCurrentPw] = useState('')
+  const [newPw, setNewPw] = useState('')
+  const closePw = () => { setPwOpen(false); setCurrentPw(''); setNewPw('') }
+  const changePassword = async (e: React.MouseEvent) => {
+    // Stay open on a refusal, so the reason is read beside what was typed.
+    e.preventDefault()
+    if (!user) return
+    try {
+      await userApi.changePassword(user.username, newPw, currentPw)
+      toast.success('Password updated.')
+      closePw()
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : 'Failed to update password')
+    }
+  }
 
   return (
     <header className="sticky top-0 z-50 flex h-14 w-full shrink-0 items-center gap-2 border-b bg-background px-4">
@@ -134,10 +161,33 @@ export function AppHeader({ onLogout }: Props) {
 
       <div className="ml-auto flex items-center gap-2">
         <span className="text-xs text-muted-foreground">{user?.username}</span>
+        <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setPwOpen(true)}>
+          Change password
+        </Button>
         <Button variant="ghost" size="sm" className="text-xs h-7" onClick={onLogout}>
           Sign out
         </Button>
       </div>
+
+      <AlertDialog open={pwOpen} onOpenChange={open => { if (!open) closePw() }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Change Password</AlertDialogTitle>
+          </AlertDialogHeader>
+          <div className="flex flex-col gap-1.5 py-2">
+            <Label>Current Password</Label>
+            <Input type="password" autoComplete="current-password" value={currentPw} onChange={e => setCurrentPw(e.target.value)} />
+          </div>
+          <div className="flex flex-col gap-1.5 py-2">
+            <Label>New Password</Label>
+            <Input type="password" autoComplete="new-password" value={newPw} onChange={e => setNewPw(e.target.value)} />
+          </div>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={changePassword} disabled={!currentPw || !newPw}>Update</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </header>
   )
 }

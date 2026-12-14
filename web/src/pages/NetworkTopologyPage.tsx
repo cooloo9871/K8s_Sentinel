@@ -80,13 +80,15 @@ interface TopologyEdge {
 }
 
 // The stretches of the past the graph can be drawn for. Empty is the live graph.
+// days is how much history a stretch needs: one the retention does not reach
+// is not offered, since it would be drawn as if it were whole.
 const RANGES = [
-  { value: 'live', label: 'Live' },
-  { value: '1h', label: 'Last hour' },
-  { value: '6h', label: 'Last 6 hours' },
-  { value: '24h', label: 'Last 24 hours' },
-  { value: '3d', label: 'Last 3 days' },
-  { value: '7d', label: 'Last 7 days' },
+  { value: 'live', label: 'Live', days: 0 },
+  { value: '1h', label: 'Last hour', days: 1 },
+  { value: '6h', label: 'Last 6 hours', days: 1 },
+  { value: '24h', label: 'Last 24 hours', days: 1 },
+  { value: '3d', label: 'Last 3 days', days: 3 },
+  { value: '7d', label: 'Last 7 days', days: 7 },
 ] as const
 
 interface TopologyResponse {
@@ -96,6 +98,7 @@ interface TopologyResponse {
   flowsEverSeen?: boolean
   dataSource?: string
   partialResolution?: boolean
+  historyDays?: number
 }
 
 // ── Custom node: pod ───────────────────────────────────────────────────────
@@ -401,6 +404,8 @@ export function NetworkTopologyPage() {
   const fittedTo = useRef('')
   const [hasNetworkEvents, setHasNetworkEvents] = useState<boolean | null>(null)
   const [flowsEverSeen, setFlowsEverSeen] = useState(false)
+  // 0 until the server has said how many days it keeps: every stretch is offered.
+  const [historyDays, setHistoryDays] = useState(0)
   const [partialResolution, setPartialResolution] = useState(false)
   const [dataSource, setDataSource] = useState<string | undefined>()
   const [loading, setLoading] = useState(true)
@@ -421,6 +426,11 @@ export function NetworkTopologyPage() {
   // The live graph, or a stretch of the past read from what was kept.
   const [range, setRange] = useState<string>('live')
   const live = range === 'live'
+  const ranges = RANGES.filter(r => !historyDays || r.days <= historyDays)
+  // The retention was shortened under a stretch that is no longer kept.
+  useEffect(() => {
+    if (!ranges.some(r => r.value === range)) setRange('live')
+  }, [ranges, range])
   // A week holds every pod a Job ever made, each a node of its own. The ones
   // that were refused something stay; the rest are a click away.
   const [showDeleted, setShowDeleted] = useState(false)
@@ -452,6 +462,7 @@ export function NetworkTopologyPage() {
       const data: TopologyResponse = await res.json()
       setHasNetworkEvents(data.hasNetworkEvents)
       setFlowsEverSeen(!!data.flowsEverSeen)
+      setHistoryDays(data.historyDays ?? 0)
       setPartialResolution(!!data.partialResolution)
       setDataSource(data.dataSource)
       // Only disturb the graph when the poll actually brings something new.
@@ -708,7 +719,7 @@ export function NetworkTopologyPage() {
           <SelectTrigger className="h-8 w-40 text-sm" aria-label="Time range"><SelectValue /></SelectTrigger>
           <SelectContent>
             <SelectGroup>
-              {RANGES.map(r => <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>)}
+              {ranges.map(r => <SelectItem key={r.value} value={r.value}>{r.label}</SelectItem>)}
             </SelectGroup>
           </SelectContent>
         </Select>

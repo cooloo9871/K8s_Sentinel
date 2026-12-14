@@ -668,7 +668,8 @@ export function RegistriesPage() {
           {registries.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground">
               {!loaded ? 'Loading...'
-                : 'No registries yet. Add one to scan its images for vulnerabilities before they are deployed.'}
+                : isAdmin ? 'No registries yet. Add one to scan its images for vulnerabilities before they are deployed.'
+                : 'No registries yet.'}
             </div>
           ) : (
             <Table className="table-fixed">

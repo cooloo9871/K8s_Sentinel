@@ -581,3 +581,10 @@ describe('rules that could not be met together', () => {
     expect(envRuleValid({ required: ['TZ'], forbidden: ['PASS'] })).toBe(true)
   })
 })
+
+describe('a binding with no action chosen', () => {
+  it('does not show Deny in its YAML', () => {
+    const doc = yaml.load(generateBindingYaml('b', 'p', 'all', [], [])) as { spec: { validationActions: string[] } }
+    expect(doc.spec.validationActions).toEqual([])
+  })
+})

@@ -50,8 +50,8 @@ export function SecurityRetentionPage() {
       setSecurity(updated)
       applyRetention(updated.maxWarnings, updated.maxCriticals)
       toast.success('Security Events retention updated.')
-    } catch {
-      toast.error('Failed to update Security Events retention.')
+    } catch (e) {
+      toast.error(e instanceof Error && e.message ? e.message : 'Failed to update Security Events retention.')
     } finally {
       setSavingSec(false)
     }
@@ -63,8 +63,8 @@ export function SecurityRetentionPage() {
     try {
       setTopology(await topologyRetentionApi.set(topology))
       toast.success('Network Topology retention updated.')
-    } catch {
-      toast.error('Failed to update Network Topology retention.')
+    } catch (e) {
+      toast.error(e instanceof Error && e.message ? e.message : 'Failed to update Network Topology retention.')
     } finally {
       setSavingTopo(false)
     }
@@ -78,8 +78,8 @@ export function SecurityRetentionPage() {
       setAdmission(updated)
       applyAdmissionRetention(updated.maxEvents, updated.ttlDays)
       toast.success('Admission Events retention updated.')
-    } catch {
-      toast.error('Failed to update Admission Events retention.')
+    } catch (e) {
+      toast.error(e instanceof Error && e.message ? e.message : 'Failed to update Admission Events retention.')
     } finally {
       setSavingAdm(false)
     }
@@ -254,7 +254,7 @@ export function SecurityRetentionPage() {
                     <Input
                       type="number" min={1} max={7}
                       value={topology.days}
-                      onChange={e => setTopology({ days: Math.min(7, Math.max(1, parseInt(e.target.value) || 1)) })}
+                      onChange={e => setTopology({ days: Math.max(1, parseInt(e.target.value) || 1) })}
                       className="h-8 w-36 text-sm"
                       disabled={!isAdmin}
                     />

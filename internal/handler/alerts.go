@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -41,6 +43,47 @@ func listAlerts(store *alert.Store, dispatcher *alert.Dispatcher) http.HandlerFu
 	}
 }
 
+// validWebhookURL refuses what could never be posted to.
+func validWebhookURL(raw string) error {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("webhook URL must start with http:// or https:// and name a host")
+	}
+	return nil
+}
+
+// validAlertRule refuses a rule that could never send anything: a rule matches
+// only the event types and severities it lists, so an empty list matches none.
+func validAlertRule(rule alert.AlertRule) error {
+	if strings.TrimSpace(rule.Name) == "" {
+		return fmt.Errorf("name is required")
+	}
+	if err := validWebhookURL(rule.WebhookURL); err != nil {
+		return err
+	}
+	return validFilters(rule.EventTypes, rule.Severities)
+}
+
+func validFilters(eventTypes, severities []string) error {
+	for _, t := range eventTypes {
+		if t != "security" && t != "admission" {
+			return fmt.Errorf("unknown event type %q", t)
+		}
+	}
+	for _, s := range severities {
+		if s != "warning" && s != "critical" {
+			return fmt.Errorf("unknown severity %q", s)
+		}
+	}
+	if len(eventTypes) == 0 {
+		return fmt.Errorf("choose at least one event type")
+	}
+	if len(severities) == 0 {
+		return fmt.Errorf("choose at least one severity")
+	}
+	return nil
+}
+
 func createAlert(store *alert.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var rule alert.AlertRule
@@ -48,8 +91,8 @@ func createAlert(store *alert.Store) http.HandlerFunc {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if rule.Name == "" || rule.WebhookURL == "" {
-			http.Error(w, "name and webhookURL required", http.StatusBadRequest)
+		if err := validAlertRule(rule); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		rule.ID = fmt.Sprintf("alert-%d", time.Now().UnixMilli())
@@ -67,6 +110,10 @@ func updateAlert(store *alert.Store) http.HandlerFunc {
 		var rule alert.AlertRule
 		if err := json.NewDecoder(r.Body).Decode(&rule); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := validAlertRule(rule); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		rule.ID = id
@@ -96,6 +143,10 @@ func testAlert(disp *alert.Dispatcher) http.HandlerFunc {
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.WebhookURL == "" {
 			http.Error(w, "webhookURL required", http.StatusBadRequest)
+			return
+		}
+		if err := validWebhookURL(body.WebhookURL); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if err := disp.SendTest(body.WebhookURL); err != nil {

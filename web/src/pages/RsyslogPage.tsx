@@ -60,7 +60,7 @@ function ConfigForm({
         </div>
         <div className="flex flex-col gap-1">
           <Label className="text-xs">Port</Label>
-          <Input className="h-8 text-sm" type="number" value={form.port}
+          <Input className="h-8 text-sm" type="number" min={1} max={65535} value={form.port}
             onChange={e => set('port', parseInt(e.target.value) || 514)} />
         </div>
       </div>
@@ -118,7 +118,7 @@ function ConfigForm({
       <div className="flex justify-end gap-2 pt-1">
         <Button variant="outline" size="sm" onClick={onCancel} disabled={saving}>Cancel</Button>
         <Button size="sm" onClick={() => onSave(form)}
-          disabled={saving || !form.name.trim() || !form.host.trim()}>
+          disabled={saving || !form.name.trim() || !form.host.trim() || form.eventTypes.length === 0 || form.severities.length === 0}>
           {saving ? 'Saving...' : 'Save'}
         </Button>
       </div>
@@ -165,10 +165,10 @@ export function RsyslogPage() {
     setSaving(true)
     try {
       await rsyslogApi.create(form)
-      toast.success('rsyslog config created.')
+      toast.success('Syslog config created.')
       load()
       navigate('/security/rsyslog')
-    } catch { toast.error('Failed to create rsyslog config') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to create syslog config') }
     finally { setSaving(false) }
   }
 
@@ -177,10 +177,10 @@ export function RsyslogPage() {
     setSaving(true)
     try {
       await rsyslogApi.update(editTarget.id, { ...form, id: editTarget.id })
-      toast.success('rsyslog config updated.')
+      toast.success('Syslog config updated.')
       load()
       navigate('/security/rsyslog')
-    } catch { toast.error('Failed to update rsyslog config') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to update syslog config') }
     finally { setSaving(false) }
   }
 
@@ -188,16 +188,16 @@ export function RsyslogPage() {
     try {
       await rsyslogApi.update(cfg.id, { ...cfg, enabled: !cfg.enabled })
       load()
-    } catch { toast.error('Failed to toggle config') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to toggle config') }
   }
 
   const handleDelete = async () => {
     if (!deleteTarget) return
     try {
       await rsyslogApi.delete(deleteTarget.id)
-      toast.success('rsyslog config deleted.')
+      toast.success('Syslog config deleted.')
       setDeleteTarget(null); load()
-    } catch { toast.error('Failed to delete rsyslog config') }
+    } catch { toast.error('Failed to delete syslog config') }
   }
 
   const handleTest = async (cfg: RsyslogConfig) => {
@@ -221,7 +221,7 @@ export function RsyslogPage() {
       <>
         <div className="mb-6">
           <h4 className="text-xl font-semibold">
-            {editTarget ? `Edit ${editTarget.name}` : 'New rsyslog Config'}
+            {editTarget ? `Edit ${editTarget.name}` : 'New Syslog Config'}
           </h4>
         </div>
         <Card className="max-w-2xl">
@@ -251,7 +251,7 @@ export function RsyslogPage() {
       </div>
 
       {configs.length === 0 && (
-        <p className="py-10 text-center text-sm text-muted-foreground">No rsyslog configs configured.</p>
+        <p className="py-10 text-center text-sm text-muted-foreground">No syslog configs configured.</p>
       )}
 
       <div className="flex flex-col gap-3">

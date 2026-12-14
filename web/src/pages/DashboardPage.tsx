@@ -38,12 +38,11 @@ interface StatProps {
   value: string | number
   sub?: string
   accent?: string
-  onClick?: () => void
 }
 
-function StatCard({ icon, label, value, sub, accent = '#2d7dd2', onClick }: StatProps) {
+function StatCard({ icon, label, value, sub, accent = '#2d7dd2' }: StatProps) {
   return (
-    <Card className={`overflow-hidden ${onClick ? 'cursor-pointer' : ''}`} onClick={onClick}>
+    <Card className="overflow-hidden">
       <CardContent className="flex-1 p-0">
         <div className="flex h-full items-stretch">
           <div
@@ -214,7 +213,6 @@ export function DashboardPage() {
           value={sources ? `${sources.reporting} / ${sources.total}` : '—'}
           sub={!sources ? 'Loading…' : sources.problems.length > 0 ? sources.problems.join(' · ') : 'All reporting'}
           accent={TONE_ACCENT[!sources ? 'loading' : sources.problems.length > 0 ? 'down' : 'ok']}
-          onClick={() => navigate('/cluster/tetragon')}
         />}
         {can('events', 'view') && <StatCard
           icon={<IconAlertTriangle size={26} />}

@@ -166,7 +166,7 @@ export function UsersPage() {
       toast.success(`User "${newUsername.trim()}" created.`)
       closeForm()
       load()
-    } catch { toast.error('Failed to create user') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to create user') }
     finally { setCreating(false) }
   }
 

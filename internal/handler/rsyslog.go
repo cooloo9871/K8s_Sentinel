@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -33,6 +34,31 @@ func listRsyslog(store *rsyslog.Store, dispatcher *rsyslog.Dispatcher) http.Hand
 	}
 }
 
+// validSyslogTarget refuses an address nothing can be sent to. Port 0 and an
+// empty protocol stand for the defaults the store fills in.
+func validSyslogTarget(cfg rsyslog.Config) error {
+	if strings.TrimSpace(cfg.Host) == "" {
+		return fmt.Errorf("host is required")
+	}
+	if cfg.Port < 0 || cfg.Port > 65535 {
+		return fmt.Errorf("port must be 1–65535")
+	}
+	if cfg.Protocol != "" && cfg.Protocol != "udp" && cfg.Protocol != "tcp" {
+		return fmt.Errorf("protocol must be udp or tcp")
+	}
+	return nil
+}
+
+func validSyslogConfig(cfg rsyslog.Config) error {
+	if strings.TrimSpace(cfg.Name) == "" {
+		return fmt.Errorf("name is required")
+	}
+	if err := validSyslogTarget(cfg); err != nil {
+		return err
+	}
+	return validFilters(cfg.EventTypes, cfg.Severities)
+}
+
 func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var cfg rsyslog.Config
@@ -40,8 +66,8 @@ func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if cfg.Name == "" || cfg.Host == "" {
-			http.Error(w, "name and host required", http.StatusBadRequest)
+		if err := validSyslogConfig(cfg); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		cfg.ID = fmt.Sprintf("rsyslog-%d", time.Now().UnixMilli())
@@ -59,6 +85,10 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 		var cfg rsyslog.Config
 		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		if err := validSyslogConfig(cfg); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		cfg.ID = id
@@ -88,8 +118,8 @@ func testRsyslog(disp *rsyslog.Dispatcher) http.HandlerFunc {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if cfg.Host == "" {
-			http.Error(w, "host required", http.StatusBadRequest)
+		if err := validSyslogTarget(cfg); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
 		if cfg.Port == 0 {

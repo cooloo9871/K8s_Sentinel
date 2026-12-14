@@ -109,7 +109,7 @@ function RuleForm({
       </div>
       <div className="flex justify-end gap-2 pt-1">
         <Button variant="outline" size="sm" onClick={onCancel} disabled={saving}>Cancel</Button>
-        <Button size="sm" onClick={() => onSave(form)} disabled={saving || !form.name.trim() || !form.webhookURL.trim()}>
+        <Button size="sm" onClick={() => onSave(form)} disabled={saving || !form.name.trim() || !form.webhookURL.trim() || form.eventTypes.length === 0 || form.severities.length === 0}>
           {saving ? 'Saving...' : 'Save'}
         </Button>
       </div>
@@ -161,7 +161,7 @@ export function AlertsPage() {
       toast.success('Alert rule created.')
       load()
       navigate('/security/alerts')
-    } catch { toast.error('Failed to create alert rule') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to create alert rule') }
     finally { setSaving(false) }
   }
 
@@ -173,7 +173,7 @@ export function AlertsPage() {
       toast.success('Alert rule updated.')
       load()
       navigate('/security/alerts')
-    } catch { toast.error('Failed to update alert rule') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to update alert rule') }
     finally { setSaving(false) }
   }
 
@@ -181,7 +181,7 @@ export function AlertsPage() {
     try {
       await alertsApi.update(rule.id, { ...rule, enabled: !rule.enabled })
       load()
-    } catch { toast.error('Failed to toggle rule') }
+    } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to toggle rule') }
   }
 
   const handleDelete = async () => {

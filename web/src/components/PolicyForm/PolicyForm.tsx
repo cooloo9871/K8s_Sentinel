@@ -29,9 +29,11 @@ interface Props {
   action: string
   value: PolicyFormInput
   onChange: (v: PolicyFormInput) => void
+  /** Told why the server would refuse this form, or '' when it would not. */
+  onPreviewError?: (message: string) => void
 }
 
-export function PolicyForm({ namespaces, action, value, onChange }: Props) {
+export function PolicyForm({ namespaces, action, value, onChange, onPreviewError }: Props) {
   const { limited } = useAuth()
   // Rendered by the server, with the same builder that applies the policy.
   // Generating it here as well meant two implementations of one thing, and when
@@ -46,6 +48,7 @@ export function PolicyForm({ namespaces, action, value, onChange }: Props) {
   // opened, which read as the page being slow.
   const [yamlPreview, setYamlPreview] = useState('')
   const [previewError, setPreviewError] = useState('')
+  useEffect(() => { onPreviewError?.(previewError) }, [previewError, onPreviewError])
   const previewSeq = useRef(0)
   const rendered = useRef(false)
 

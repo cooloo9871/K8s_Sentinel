@@ -111,6 +111,19 @@ func deleteVAP(store *k8s.Store) http.HandlerFunc {
 				return
 			}
 		}
+		// A binding left behind would name a policy that is gone and enforce
+		// nothing, while the list still shows it.
+		bindings, err := store.ListVAPBindings(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		for _, b := range bindings {
+			if b.PolicyName == name {
+				http.Error(w, fmt.Sprintf("admission policy %q is used by binding %q; delete the binding first", name, b.Name), http.StatusConflict)
+				return
+			}
+		}
 		if err := store.DeleteVAP(r.Context(), name); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

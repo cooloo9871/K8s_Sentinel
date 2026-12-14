@@ -11,6 +11,7 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import yaml from 'js-yaml'
 import { YamlEditor } from '../components/YamlEditor'
 import { useNavigate } from 'react-router-dom'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
@@ -19,8 +20,16 @@ import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { POLICY_TEMPLATES, type PolicyTemplate } from '../data/policyTemplates'
 
-function templateScope(yaml: string): 'cluster' | 'namespace' {
-  return /^metadata:\s*\n(?:\s+\S.*\n)*\s+namespace:\s*\S/m.test(yaml) ? 'namespace' : 'cluster'
+// The kind decides it, read from the parsed manifest: matching on the text
+// missed a manifest written any other way than block style.
+const CLUSTER_KINDS = ['TracingPolicy', 'CiliumClusterwideNetworkPolicy']
+export function templateScope(manifest: string): 'cluster' | 'namespace' {
+  try {
+    const doc = yaml.load(manifest) as { kind?: unknown } | null
+    return typeof doc?.kind === 'string' && !CLUSTER_KINDS.includes(doc.kind) ? 'namespace' : 'cluster'
+  } catch {
+    return 'cluster'
+  }
 }
 
 function substituteCIDRs(yaml: string, podCIDRs: string[], serviceCIDRs: string[], nodeIPs: string[] = []): string {
@@ -110,14 +119,12 @@ export function PolicyTemplatesPage() {
   const [creating, setCreating] = useState(false)
   const [dialogLoading, setDialogLoading] = useState(false)
 
-  // Inline YAML editor
+  // Read-only YAML view
   const [editingTemplate, setEditingTemplate] = useState<PolicyTemplate | null>(null)
-  const [editorYaml, setEditorYaml] = useState('')
-  const [editorValid, setEditorValid] = useState(true)
-  const [editorKey, setEditorKey] = useState(0)
 
-  // New template form
+  // Template form: a new one, or a custom one being edited
   const [showNewForm, setShowNewForm] = useState(false)
+  const [formTarget, setFormTarget] = useState<PolicyTemplate | null>(null)
   const [newName, setNewName] = useState('')
   const [newDesc, setNewDesc] = useState('')
   const [newTags, setNewTags] = useState('')
@@ -141,7 +148,7 @@ export function PolicyTemplatesPage() {
     const suffix = Math.random().toString(36).slice(2, 6)
     setPolicyName(`${slug}-${suffix}`)
 
-    if (t.yaml.includes('${PODCIDR}') || t.yaml.includes('${SVCCIDR}')) {
+    if (t.yaml.includes('${PODCIDR}') || t.yaml.includes('${SVCCIDR}') || t.yaml.includes('${NODEIPS}')) {
       setDialogLoading(true)
       try {
         const { podCIDRs, serviceCIDRs, nodeIPs } = await clusterApi.cidr()
@@ -170,33 +177,26 @@ export function PolicyTemplatesPage() {
       await policyApi.create({ source: 'yaml', rawYaml: yaml })
       toast.success(`Policy "${policyName.trim()}" created.`)
       setSelected(null)
-    } catch {
-      toast.error('Failed to create policy')
+    } catch (e) {
+      toast.error(e instanceof Error && e.message ? e.message : 'Failed to create policy')
     } finally { setCreating(false) }
   }
 
   /* ── inline editor ── */
+  // A custom template opens in the form it was made in, so its name, tags and
+  // description can be changed as well as its YAML. Anything else is read.
   const openEditor = (t: PolicyTemplate) => {
-    setEditingTemplate(t); setEditorYaml(t.yaml)
-    setEditorValid(true); setEditorKey(k => k + 1)
+    if (canManage && t.custom) {
+      setFormTarget(t)
+      setNewName(t.name); setNewDesc(t.description); setNewTags(t.tags.join(', '))
+      setNewYaml(t.yaml); setNewYamlValid(true)
+      setShowNewForm(true)
+    } else {
+      setEditingTemplate(t)
+    }
     window.scrollTo({ top: 0, behavior: 'smooth' })
   }
   const closeEditor = () => setEditingTemplate(null)
-
-
-  // Save: update existing custom template
-  const handleSave = async () => {
-    if (!editingTemplate || !editingTemplate.custom) return
-    try {
-      await templateApi.update(editingTemplate.id, {
-        id: editingTemplate.id, name: editingTemplate.name,
-        description: editingTemplate.description, tags: editingTemplate.tags, yaml: editorYaml,
-      })
-      await loadCustom()
-      toast.success('Template saved.')
-      closeEditor()
-    } catch { toast.error('Failed to save template') }
-  }
 
 
   /* ── new template form ── */
@@ -204,19 +204,20 @@ export function PolicyTemplatesPage() {
     setNewName(''); setNewDesc(''); setNewTags('')
     setNewYaml(DEFAULT_YAML); setNewYamlValid(true)
     setShowNewForm(false)
+    setFormTarget(null)
   }
 
   const handleSaveTemplate = async () => {
     if (!newName.trim() || !newYaml.trim() || !newYamlValid) return
     setSavingNew(true)
     const payload: CustomTemplatePayload = {
-      id: `custom-${Date.now()}`,
+      id: formTarget?.id ?? `custom-${Date.now()}`,
       name: newName.trim(), description: newDesc.trim(),
       tags: newTags.split(',').map(t => t.trim()).filter(Boolean),
       yaml: newYaml,
     }
     try {
-      const saved = await templateApi.create(payload)
+      const saved = formTarget ? await templateApi.update(formTarget.id, payload) : await templateApi.create(payload)
       await loadCustom()
       toast.success('Template saved.')
       resetNewForm()
@@ -250,10 +251,10 @@ export function PolicyTemplatesPage() {
       <>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="text-xl font-semibold">New Template</h4>
-            <p className="text-sm text-muted-foreground">
+            <h4 className="text-xl font-semibold">{formTarget ? `Edit ${formTarget.name}` : 'New Template'}</h4>
+            {!formTarget && <p className="text-sm text-muted-foreground">
               A custom template is stored in K8s Sentinel and applied only when you create a policy from it.
-            </p>
+            </p>}
           </div>
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={resetNewForm}>Cancel</Button>
@@ -288,7 +289,7 @@ export function PolicyTemplatesPage() {
         </Card>
 
         <YamlEditor
-          key="new-template"
+          key={formTarget?.id ?? 'new-template'}
           initialValue={newYaml}
           onValueChange={(v, valid) => { setNewYaml(v); setNewYamlValid(valid) }}
         />
@@ -301,18 +302,14 @@ export function PolicyTemplatesPage() {
       <>
         <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
           <div>
-            <h4 className="text-xl font-semibold">{canManage && editingTemplate?.custom ? 'Edit Template' : 'View Template'}</h4>
+            <h4 className="text-xl font-semibold">View Template</h4>
             <p className="text-sm text-muted-foreground">{editingTemplate.name}</p>
           </div>
           <div className="flex items-center gap-2">
             <Button variant="outline" onClick={closeEditor}>Cancel</Button>
-            {canManage && editingTemplate?.custom && (
-              <Button onClick={handleSave} disabled={!editorValid}>Apply</Button>
-            )}
           </div>
         </div>
-        <YamlEditor key={editorKey} initialValue={editorYaml} readOnly={!canManage || !editingTemplate?.custom}
-          onValueChange={(v, valid) => { setEditorYaml(v); setEditorValid(valid) }} />
+        <YamlEditor key={editingTemplate.id} initialValue={editingTemplate.yaml} readOnly />
       </>
     )
   }
