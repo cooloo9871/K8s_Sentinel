@@ -1557,9 +1557,15 @@ export function VAPPage() {
     setEditor({ kind, name, yaml: rawYaml })
   }
 
+  const newFormRoute = useRef('')
   // Route → screen. Editing needs the record, so it waits for the lists; a
   // deep link naming something that no longer exists goes back with a toast.
   useEffect(() => {
+    // A new form is opened once for its route. The lists arriving later run
+    // this again, and would empty what has been typed since.
+    const route = pathname + routeSearch
+    if ((isPolicyNew || isBindingNew) && newFormRoute.current === route) return
+    newFormRoute.current = isPolicyNew || isBindingNew ? route : ''
     if (isPolicyNew) {
       if (yamlMode) {
         openNew('policy')
