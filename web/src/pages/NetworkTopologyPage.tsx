@@ -19,6 +19,8 @@ import { formatTWTime } from '../utils/time'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { filterByTraffic, hideQuietDeleted, hideSystemNamespace, TRAFFIC_FILTERS, type TrafficFilter } from '../utils/topologyScope'
+import { missingNodesMessage } from '../utils/ingestion'
+import { withBase } from '../utils/base'
 
 // ── Types ──────────────────────────────────────────────────────────────────
 
@@ -99,6 +101,8 @@ interface TopologyResponse {
   dataSource?: string
   partialResolution?: boolean
   historyDays?: number
+  unavailableNodes?: number
+  unavailableNodeNames?: string[]
 }
 
 // ── Custom node: pod ───────────────────────────────────────────────────────
@@ -407,6 +411,7 @@ export function NetworkTopologyPage() {
   // 0 until the server has said how many days it keeps: every stretch is offered.
   const [historyDays, setHistoryDays] = useState(0)
   const [partialResolution, setPartialResolution] = useState(false)
+  const [missingNodes, setMissingNodes] = useState('')
   const [dataSource, setDataSource] = useState<string | undefined>()
   const [loading, setLoading] = useState(true)
   const [selectedNode, setSelectedNode] = useState<TopologyNode | null>(null)
@@ -458,12 +463,13 @@ export function NetworkTopologyPage() {
   const load = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLoading(true)
     try {
-      const res = await fetch('/api/network-topology' + (range === 'live' ? '' : `?range=${range}`), { credentials: 'include', cache: 'no-store' })
+      const res = await fetch(withBase('/api/network-topology') + (range === 'live' ? '' : `?range=${range}`), { credentials: 'include', cache: 'no-store' })
       const data: TopologyResponse = await res.json()
       setHasNetworkEvents(data.hasNetworkEvents)
       setFlowsEverSeen(!!data.flowsEverSeen)
       setHistoryDays(data.historyDays ?? 0)
       setPartialResolution(!!data.partialResolution)
+      setMissingNodes(missingNodesMessage(data))
       setDataSource(data.dataSource)
       // Only disturb the graph when the poll actually brings something new.
       // Replacing identical arrays re-ran the layout and reset pan and zoom
@@ -842,6 +848,15 @@ export function NetworkTopologyPage() {
           )}
         </div>
       </div>
+
+      {missingNodes && (
+        <Card className="mb-4 border-yellow-500/30 bg-yellow-500/5">
+          <CardContent className="flex items-center gap-3 p-3">
+            <IconAlertTriangle size={16} className="shrink-0 text-yellow-600" />
+            <p className="text-xs text-yellow-700">{missingNodes}</p>
+          </CardContent>
+        </Card>
+      )}
 
       {/* No network events — guide user */}
       {partialResolution && (

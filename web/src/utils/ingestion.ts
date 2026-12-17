@@ -31,6 +31,26 @@ export function isLosing(lastLostAt: string | undefined, now: number = Date.now(
   return !Number.isNaN(at) && now - at < LOSING_WINDOW_MS
 }
 
+// The nodes Hubble Relay cannot reach. Its stream stays up without them, so
+// nothing else says their flows are missing.
+export interface RelayNodes {
+  unavailableNodes?: number
+  unavailableNodeNames?: string[]
+}
+
+// Relay names only the first few, so the rest are counted.
+function missingNodes(s: RelayNodes): string {
+  const count = s.unavailableNodes ?? 0
+  const names = [...(s.unavailableNodeNames ?? [])].sort()
+  if (names.length === 0) return `${count} node${count === 1 ? '' : 's'}`
+  return names.join(', ') + (count > names.length ? ` and ${count - names.length} more` : '')
+}
+
+export function missingNodesMessage(s: RelayNodes): string {
+  if (!s.unavailableNodes) return ''
+  return `Hubble Relay cannot reach ${missingNodes(s)}. Network flows from there are missing. Check that the Cilium agent is running there and that TCP 4244 is open between nodes.`
+}
+
 // A Tetragon agent as /api/tetragon/agents gives it.
 export interface SourceAgent {
   nodeName: string
@@ -59,7 +79,7 @@ export interface SourcesSummary {
 // cluster has them, so a cluster without one is not short of a source.
 export function summarizeSources(
   agents: SourceAgent[],
-  flows: (IngestSourceLike & { name?: string; lastLostAt?: string }) | null,
+  flows: (IngestSourceLike & RelayNodes & { name?: string; lastLostAt?: string }) | null,
   scanner: 'ok' | 'warn' | 'down' | 'muted',
   now: number = Date.now(),
   audit: { name: string; connected: boolean; lastLostAt?: string }[] = [],
@@ -78,6 +98,7 @@ export function summarizeSources(
     total++
     const name = flows.name === 'agent' ? 'Flow agents' : 'Hubble'
     if (!flows.connected) problems.push(name)
+    else if (flows.unavailableNodes) problems.push(`${name} on ${missingNodes(flows)}`)
     else if (isLosing(flows.lastLostAt, now)) problems.push(`${name} losing flows`)
   }
   // The audit forwarders, on a cluster that has them.

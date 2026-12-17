@@ -132,6 +132,11 @@ type sourceHealth struct {
 	// everything above.
 	lost       uint64
 	lastLostAt time.Time
+	// Hubble only: the nodes Relay reads from, and those it cannot reach. The
+	// stream stays up without them, with their flows missing from it.
+	nodesConnected   int
+	nodesUnavailable int
+	unavailableNames []string
 }
 
 // SourceStatus is the outward, JSON-friendly snapshot of one source's health.
@@ -147,6 +152,11 @@ type SourceStatus struct {
 	LastErrorAt         string `json:"lastErrorAt,omitempty"`
 	Lost                uint64 `json:"lost,omitempty"`
 	LastLostAt          string `json:"lastLostAt,omitempty"`
+	// Hubble only. Relay names ten unavailable nodes at most, so the count can
+	// be higher than the names.
+	ConnectedNodes       int      `json:"connectedNodes,omitempty"`
+	UnavailableNodes     int      `json:"unavailableNodes,omitempty"`
+	UnavailableNodeNames []string `json:"unavailableNodeNames,omitempty"`
 }
 
 func NewIngestionHealth() *IngestionHealth {
@@ -276,6 +286,33 @@ func (h *IngestionHealth) MarkHubbleError(err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	markError(h.hubble, err, h.now())
+	h.hubble.nodesConnected, h.hubble.nodesUnavailable, h.hubble.unavailableNames = 0, 0, nil
+}
+
+// SetRelayNodes records how many nodes Hubble Relay reads from and which it
+// cannot reach. Only while its stream is up: a late answer says nothing about
+// a stream that has since failed.
+func (h *IngestionHealth) SetRelayNodes(connected, unavailable int, names []string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if !h.hubble.connected {
+		return
+	}
+	h.hubble.nodesConnected, h.hubble.nodesUnavailable, h.hubble.unavailableNames = connected, unavailable, names
+}
+
+// UnavailableNodes is how many nodes' flows are missing from the stream, and
+// the names that are known.
+func (h *IngestionHealth) UnavailableNodes() (int, []string) {
+	if h == nil {
+		return 0, nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return h.hubble.nodesUnavailable, h.hubble.unavailableNames
 }
 
 func (h *IngestionHealth) MarkHubbleEvent() {
@@ -393,5 +430,9 @@ func (s *sourceHealth) snapshot(kind, name string) SourceStatus {
 		LastErrorAt:         rfc3339(s.lastErrorAt),
 		Lost:                s.lost,
 		LastLostAt:          rfc3339(s.lastLostAt),
+
+		ConnectedNodes:       s.nodesConnected,
+		UnavailableNodes:     s.nodesUnavailable,
+		UnavailableNodeNames: s.unavailableNames,
 	}
 }

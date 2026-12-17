@@ -193,6 +193,16 @@ Each `GetFlowsResponse` is bridged the same way (proto-names marshal → the exi
 `hubble-relay.<ns>.svc:80` in whichever it finds, overridable with
 `HUBBLE_RELAY_ADDRESS`.
 
+**Relay's stream does not say when a node is missing from it.** A peer Relay cannot
+reach is skipped and `GetFlows` stays up, so beside the stream `watchRelayNodes` asks
+`ServerStatus` every 30 seconds and keeps the connected count and the unavailable
+nodes on the Hubble ingestion source. `/api/ingestion/health` and
+`/api/network-topology` both carry them.
+
+**A masqueraded packet is dropped before it goes anywhere.** Pod egress is reported
+again at `TO_NETWORK` with the node's address, the pod's identity and no pod name
+(`isMasqueradedCopy`); a connection of the node's own has the `reserved:host` identity.
+
 Every flow goes three ways:
 1. Merged into the topology buffer
 2. Broadcast to SSE subscribers (allowed/dropped only)

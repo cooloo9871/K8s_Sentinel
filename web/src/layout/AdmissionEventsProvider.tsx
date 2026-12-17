@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { admissionRetentionApi, SESSION_CHECK } from '../api/client'
 import type { AdmissionEvent } from '../api/client'
+import { withBase } from '../utils/base'
 
 interface AdmissionEventsContextValue {
   events: AdmissionEvent[]
@@ -34,7 +35,7 @@ export function AdmissionEventsProvider({ children }: { children: React.ReactNod
     setEvents([])
     setConnected(false)
 
-    const es = new EventSource('/api/admission-events/stream')
+    const es = new EventSource(withBase('/api/admission-events/stream'))
     esRef.current = es
     es.onopen = () => setConnected(true)
     es.onmessage = (raw) => {

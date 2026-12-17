@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { summarizeSources, type SourceAgent } from './ingestion'
+import { missingNodesMessage, summarizeSources, type SourceAgent } from './ingestion'
 
 const agent = (nodeName: string, over: Partial<SourceAgent> = {}): SourceAgent => ({
   nodeName, ready: true, phase: 'Running', ingestObserved: true, ingestConnected: true, ...over,
@@ -50,6 +50,14 @@ describe('summarizeSources', () => {
     expect(summarizeSources([agent('n1', { ingestLastLostAt: old })], flows({ lastLostAt: old }), 'muted', now).problems).toEqual([])
   })
 
+  it('names the nodes Hubble Relay cannot reach, though its stream is up', () => {
+    const now = Date.parse('2026-01-01T00:10:00Z')
+    const missing = flows({ unavailableNodes: 1, unavailableNodeNames: ['m1'], lastLostAt: '2026-01-01T00:09:00Z' })
+    expect(summarizeSources([agent('n1')], missing, 'muted', now))
+      .toEqual({ reporting: 1, total: 2, problems: ['Hubble on m1'] })
+    expect(summarizeSources([agent('n1')], flows({ unavailableNodes: 0 }), 'muted', now).problems).toEqual([])
+  })
+
   it('counts the audit forwarders where the cluster has them', () => {
     const now = Date.parse('2026-01-01T00:10:00Z')
     const fw = (name: string, over: object = {}) => ({ name, connected: true, ...over })
@@ -64,5 +72,22 @@ describe('summarizeSources', () => {
   it('counts a scanner that is stale or unreadable as not reporting', () => {
     expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
     expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
+  })
+})
+
+describe('missingNodesMessage', () => {
+  it('says nothing when every node is reached or it is not known', () => {
+    expect(missingNodesMessage({})).toBe('')
+    expect(missingNodesMessage({ unavailableNodes: 0 })).toBe('')
+  })
+
+  it('names the nodes and the port to check', () => {
+    expect(missingNodesMessage({ unavailableNodes: 2, unavailableNodeNames: ['w1', 'm1'] }))
+      .toBe('Hubble Relay cannot reach m1, w1. Network flows from there are missing. Check that the Cilium agent is running there and that TCP 4244 is open between nodes.')
+  })
+
+  it('counts the nodes Relay did not name', () => {
+    expect(missingNodesMessage({ unavailableNodes: 12, unavailableNodeNames: ['m1'] })).toContain('cannot reach m1 and 11 more.')
+    expect(missingNodesMessage({ unavailableNodes: 3 })).toContain('cannot reach 3 nodes.')
   })
 })

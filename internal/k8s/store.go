@@ -632,6 +632,9 @@ func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 				}
 			}()
 			for f := range flows {
+				if s.isMasqueradedCopy(ctx, f) {
+					continue
+				}
 				s.nameHostSource(ctx, &f)
 				s.updateCiliumTopo(f)
 				// Only broadcast flows that pass the topology filter so SSE

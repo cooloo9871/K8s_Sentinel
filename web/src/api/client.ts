@@ -1,8 +1,16 @@
 import axios from 'axios'
+import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
 
-const api = axios.create({ baseURL: '/api', withCredentials: true })
+const api = axios.create({ baseURL: withBase('/api'), withCredentials: true })
+
+api.interceptors.request.use((config) => {
+  if ((config.method ?? 'get').toLowerCase() !== 'get') {
+    Object.entries(proxyHeaders(basePath, document.cookie)).forEach(([k, v]) => config.headers.set(k, v))
+  }
+  return config
+})
 
 // Fired when the server answers 401 to a signed-in page.
 export const SESSION_ENDED = 'sentinel:session-ended'

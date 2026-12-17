@@ -7,6 +7,7 @@ import { AdmissionEventsProvider } from './layout/AdmissionEventsProvider'
 import { DiscoveryProvider } from './layout/DiscoveryProvider'
 import { AuthProvider, useAuth } from './layout/AuthContext'
 import type { Area } from './api/client'
+import { basePath, withBase } from './utils/base'
 import { RolesPage } from './pages/RolesPage'
 import { LoginPage } from './pages/LoginPage'
 import { ForcePasswordChangePage } from './pages/ForcePasswordChangePage'
@@ -48,7 +49,7 @@ function AppRoutes() {
 
   if (!user) {
     return (
-      <LoginPage onLogin={() => window.location.replace('/dashboard')} />
+      <LoginPage onLogin={() => window.location.replace(withBase('/dashboard'))} />
     )
   }
 
@@ -126,7 +127,7 @@ function AppRoutes() {
 
 export default function App() {
   return (
-    <BrowserRouter>
+    <BrowserRouter basename={basePath || '/'}>
       <AppToaster>
         <AuthProvider>
           <AppRoutes />

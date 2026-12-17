@@ -1,5 +1,6 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { securityRetentionApi, SESSION_CHECK } from '../api/client'
+import { withBase } from '../utils/base'
 
 export type Severity = 'warning' | 'critical'
 
@@ -59,7 +60,7 @@ export function SecurityEventsProvider({ children }: { children: React.ReactNode
     setEvents([])
     setConnected(false)
 
-    const es = new EventSource('/api/security-events/stream')
+    const es = new EventSource(withBase('/api/security-events/stream'))
     esRef.current = es
 
     es.onopen = () => setConnected(true)

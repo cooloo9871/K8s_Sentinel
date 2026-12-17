@@ -13,6 +13,13 @@ export default defineConfig({
   build: {
     outDir: 'dist',
   },
+  experimental: {
+    // Behind a proxy the console is served below a path (see utils/base.ts).
+    // What a script or stylesheet loads is addressed from that file. The HTML
+    // keeps absolute addresses: one page answers for every route, however deep,
+    // and the proxy rewrites those.
+    renderBuiltUrl: (_file, { hostType }) => (hostType === 'html' ? undefined : { relative: true }),
+  },
   server: {
     proxy: {
       '/api': 'http://localhost:8080',

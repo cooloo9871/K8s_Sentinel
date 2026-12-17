@@ -60,6 +60,34 @@ Note what correlation cannot do: it only names a policy for an **explicit** `ing
 - **`hubble.metrics`** beyond the correlation flag. Sentinel does not scrape Hubble metrics
 - **Tetragon's `podInfo`** — see below
 
+### Ports between the nodes
+
+Hubble Relay runs on one node and reads the flows of every other node over **TCP 4244**. A node firewall has to let it through, on every node, beside the ports Cilium itself needs:
+
+| Port | For |
+|---|---|
+| **4244/tcp** | Hubble: Relay reads each node's flows |
+| 4240/tcp | Cilium health checks |
+| 8472/udp | VXLAN, the default tunnel |
+
+With firewalld, on each node:
+
+```bash
+sudo firewall-cmd --permanent --add-port=4244/tcp
+sudo firewall-cmd --reload
+```
+
+The port is for the cluster's nodes only; do not open it to other networks. The commands open it in the default zone, so use the zone the node's interface is in where that is another one.
+
+With 4244 closed nothing looks broken: Cilium reports healthy, Relay runs and its stream stays connected, but what only the unreachable node sees is missing from Network Topology, and so are the policy denials it reports. Sentinel names the node on the Dashboard, on **Event Sources** and on **Network Topology**. To ask Relay itself:
+
+```bash
+kubectl -n kube-system exec ds/cilium -c cilium-agent -- hubble status \
+  --server "$(kubectl -n kube-system get svc hubble-relay -o jsonpath='{.spec.clusterIP}'):80"
+```
+
+`Connected Nodes` has to be every node of the cluster, for example `2/2`. An unavailable node is listed by name.
+
 ### Preserving the client source IP
 
 Inbound NodePort traffic forwarded to a pod on **another** node is SNATed to the ingress node's `cilium_host` address, so the original client IP is lost before the flow is observed. Cilium still reports the source identity as `reserved:world`, and Network Topology labels such an edge **world via `<node>`** rather than pretending the node initiated it.
@@ -536,6 +564,14 @@ Per-version tags are listed under [Releases](https://github.com/cooloo9871/K8s_S
 kubectl port-forward -n sentinel-system svc/sentinel 8080:80
 # open http://localhost:8080
 ```
+
+**Through Rancher or the Kubernetes API server.** The Service can stay a ClusterIP and be opened from Rancher (**Service Discovery > Services**, the port's link), which serves it below a path of Rancher's own address:
+
+```
+https://<rancher>/k8s/clusters/<cluster-id>/api/v1/namespaces/sentinel-system/services/http:sentinel:80/proxy/
+```
+
+Nothing has to be configured for it. Anyone who opens it this way signs in to Rancher first and to Sentinel second. Another reverse proxy has to serve Sentinel at the root of a host name of its own: below a path it works only when the proxy also rewrites the addresses in the HTML, as these two do.
 
 Default credentials are `admin` / `admin`. The first login is forced to a password change before the console opens, and the new password must be at least 8 characters. Login attempts are rate limited per source IP to slow brute forcing.
 

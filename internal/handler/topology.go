@@ -136,6 +136,9 @@ type TopologyResponse struct {
 	// How many days of the past are kept, so the page offers no stretch
 	// longer than that.
 	HistoryDays int `json:"historyDays,omitempty"`
+	// Nodes Hubble Relay cannot reach: what only they see is not on the graph.
+	UnavailableNodes     int      `json:"unavailableNodes,omitempty"`
+	UnavailableNodeNames []string `json:"unavailableNodeNames,omitempty"`
 }
 
 // topologyRanges are the stretches of the past the graph can be drawn for.
@@ -173,8 +176,12 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 			return
 		}
 		historyDays := k8sStore.TopologyHistoryConfig().Days
+		missingNodes, missingNames := k8sStore.Ingestion().UnavailableNodes()
 		if !history && !k8sStore.HasCiliumTopoData() {
 			writeJSON(w, http.StatusOK, TopologyResponse{
+				UnavailableNodes:     missingNodes,
+				UnavailableNodeNames: missingNames,
+
 				Nodes:         []TopologyNode{},
 				Edges:         []TopologyEdge{},
 				DataSource:    flowDataSource(k8sStore),
@@ -219,6 +226,7 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 			}
 		}
 		topo.HistoryDays = historyDays
+		topo.UnavailableNodes, topo.UnavailableNodeNames = missingNodes, missingNames
 		writeJSON(w, http.StatusOK, topo)
 	}
 }

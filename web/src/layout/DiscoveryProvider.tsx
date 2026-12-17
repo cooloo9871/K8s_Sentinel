@@ -1,4 +1,5 @@
 import { createContext, useCallback, useContext, useEffect, useState } from 'react'
+import { basePath, proxyHeaders, withBase } from '../utils/base'
 
 export interface PodProfile {
   namespace: string
@@ -46,7 +47,7 @@ export function DiscoveryProvider({ children }: { children: React.ReactNode }) {
     let cancelled = false
     const load = () => {
       const mySeq = ++seq
-      fetch('/api/discovery/profiles')
+      fetch(withBase('/api/discovery/profiles'))
         .then(r => r.json())
         .then(data => {
           if (!cancelled && mySeq === seq) setProfiles(data.profiles ?? [])
@@ -59,7 +60,7 @@ export function DiscoveryProvider({ children }: { children: React.ReactNode }) {
   }, [])
 
   const clearProfiles = useCallback(() => {
-    fetch('/api/discovery/profiles', { method: 'DELETE' })
+    fetch(withBase('/api/discovery/profiles'), { method: 'DELETE', headers: proxyHeaders(basePath, document.cookie) })
       .then(() => setProfiles([]))
       .catch(() => {})
   }, [])

@@ -27,10 +27,11 @@ import { useAuth } from '../layout/AuthContext'
 import { useSecurityEvents } from '../layout/SecurityEventsProvider'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
 import { RelativeTime } from '../components/RelativeTime'
-import { isIngestProblem, summarizeSources, type SourceAgent } from '../utils/ingestion'
+import { isIngestProblem, missingNodesMessage, summarizeSources, type RelayNodes, type SourceAgent } from '../utils/ingestion'
 import { scannerState, summarizeWorkloads, workloadKey } from '../utils/vulnerabilities'
 import type { PolicyRecord } from '../api/types'
 import type { Area } from '../api/client'
+import { withBase } from '../utils/base'
 
 interface StatProps {
   icon: React.ReactNode
@@ -65,7 +66,7 @@ function StatCard({ icon, label, value, sub, accent = '#2d7dd2' }: StatProps) {
 // One ingestion source's health, from /api/ingestion/health. A source counts
 // as a problem only once an attempt has actually failed, so a stream still
 // coming up at startup does not raise a false alarm.
-interface IngestSource {
+interface IngestSource extends RelayNodes {
   kind: string
   name: string
   connected: boolean
@@ -128,14 +129,14 @@ export function DashboardPage() {
       .then(([vp, vb]) => { setVapPolicies(vp); setVapBindings(vb) })
       .catch(() => {})
     if (limited || !shows('events')) return
-    fetch('/api/tetragon/agents')
+    fetch(withBase('/api/tetragon/agents'))
       .then(r => r.json())
       .then((d: { agents: SourceAgent[] }) => setAgents(d.agents ?? []))
       .catch(() => {})
-    fetch('/api/ingestion/health')
+    fetch(withBase('/api/ingestion/health'))
       .then(r => r.json())
       .then((d: { sources: IngestSource[] }) => {
-        setIngestProblems((d.sources ?? []).filter(isIngestProblem))
+        setIngestProblems((d.sources ?? []).filter(s => isIngestProblem(s) || !!s.unavailableNodes))
         setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
         setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit'))
       })
@@ -198,7 +199,7 @@ export function DashboardPage() {
           <ul className="mt-1.5 space-y-0.5 text-xs">
             {ingestProblems.map(s => (
               <li key={`${s.kind}:${s.name}`}>
-                {s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : `Tetragon ${s.name}`}: {s.lastError || 'stream down'}
+                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
               </li>
             ))}
           </ul>

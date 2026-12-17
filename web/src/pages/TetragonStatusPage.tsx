@@ -4,9 +4,10 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatTWTime } from '../utils/time'
-import { isLosing, isNotDetected } from '../utils/ingestion'
+import { isLosing, isNotDetected, missingNodesMessage, type RelayNodes } from '../utils/ingestion'
 import { vulnApi, type VulnOverview } from '../api/client'
 import { scannerState } from '../utils/vulnerabilities'
+import { withBase } from '../utils/base'
 
 interface TetragonAgent {
   podName: string
@@ -72,7 +73,8 @@ function StatusBadge({ agent }: { agent: TetragonAgent }) {
 
 // One ingestion source from /api/ingestion/health. Used here for the Hubble
 // entry, which has no per-node pods the way Tetragon does.
-interface IngestSource {
+interface IngestSource extends RelayNodes {
+  connectedNodes?: number
   kind: string
   name: string
   connected: boolean
@@ -107,14 +109,14 @@ export function TetragonStatusPage() {
 
   const load = useCallback(async () => {
     try {
-      const res = await fetch('/api/tetragon/agents')
+      const res = await fetch(withBase('/api/tetragon/agents'))
       if (!res.ok) throw new Error(await res.text())
       const data = await res.json()
       setAgents(data.agents ?? [])
       // Best-effort: the Hubble entry is separate from Tetragon agents and its
       // absence must not blank the whole page.
       try {
-        const ing = await fetch('/api/ingestion/health').then(r => r.json())
+        const ing = await fetch(withBase('/api/ingestion/health')).then(r => r.json())
         setHubble((ing.sources ?? []).find((s: IngestSource) => s.kind === 'hubble') ?? null)
         setAudit((ing.sources ?? []).filter((s: IngestSource) => s.kind === 'audit'))
       } catch { /* leave hubble as-is */ }
@@ -294,6 +296,8 @@ export function TetragonStatusPage() {
                   <Badge variant="destructive" className="font-medium">Stream Down</Badge>
                 ) : hb.muted ? (
                   <Badge className="bg-muted text-muted-foreground font-medium">{hb.label}</Badge>
+                ) : hubble?.unavailableNodes ? (
+                  <Badge className="bg-amber-500/15 text-amber-700 font-medium">Nodes Missing</Badge>
                 ) : isLosing(hubble?.lastLostAt) ? (
                   <Badge className="bg-amber-500/15 text-amber-700 font-medium">Losing Flows</Badge>
                 ) : (
@@ -310,6 +314,14 @@ export function TetragonStatusPage() {
                 <span className="text-muted-foreground">Last flow</span>
                 <span>{hubble?.lastEventAt ? formatTWTime(hubble.lastEventAt) : 'None yet'}</span>
               </div>
+              {!!(hubble?.connectedNodes || hubble?.unavailableNodes) && (
+                <div className="flex justify-between">
+                  <span className="text-muted-foreground">Nodes</span>
+                  <span className={hubble.unavailableNodes ? 'text-amber-600 font-medium' : ''}>
+                    {hubble.connectedNodes ?? 0} of {(hubble.connectedNodes ?? 0) + (hubble.unavailableNodes ?? 0)}
+                  </span>
+                </div>
+              )}
               {(hubble?.consecutiveFailures ?? 0) > 0 && (
                 <div className="flex justify-between">
                   <span className="text-muted-foreground">Consecutive failures</span>
@@ -317,6 +329,11 @@ export function TetragonStatusPage() {
                 </div>
               )}
               <LostRows lost={hubble?.lost} lastLostAt={hubble?.lastLostAt} noun="Flows" />
+              {!!hubble?.unavailableNodes && (
+                <div className="mt-2 rounded bg-amber-500/10 px-2 py-1 text-amber-700 break-words">
+                  {missingNodesMessage(hubble)}
+                </div>
+              )}
               {hb.down && hubble?.lastError && (
                 <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-destructive break-words">
                   {hubble.lastError}

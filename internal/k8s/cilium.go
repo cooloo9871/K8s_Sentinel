@@ -61,6 +61,10 @@ type CiliumFlow struct {
 	// across nodes is SNATed to the ingress node's cilium_host, so the IP looks
 	// in-cluster while the identity still reads reserved:world.
 	SrcIsWorld bool `json:"srcIsWorld"`
+	// Set on a pod's packet seen leaving its node: Cilium knows it as the
+	// pod's, and does not name the pod because the address may no longer be
+	// the pod's own. See isMasqueradedCopy.
+	leavingPod bool
 }
 
 // IsPolicyDenial reports whether this flow was dropped by a network policy, as
@@ -172,6 +176,32 @@ func (s *Store) hubbleRelayAddress(ctx context.Context) string {
 	return relayAddressIn(ns)
 }
 
+// relayStatusEvery is how often Relay is asked which nodes it reaches.
+var relayStatusEvery = 30 * time.Second
+
+// watchRelayNodes keeps the record of which nodes Relay reads from. Relay
+// carries on without a node it cannot reach, most often one whose firewall
+// does not let TCP 4244 through, and nothing in the flows says so.
+func (s *Store) watchRelayNodes(ctx context.Context, client observer.ObserverClient) {
+	for {
+		callCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+		st, err := client.ServerStatus(callCtx, &observer.ServerStatusRequest{})
+		cancel()
+		if err == nil {
+			var names []string
+			for _, n := range st.GetUnavailableNodes() {
+				names = append(names, bareNodeName(n))
+			}
+			s.ingestion.SetRelayNodes(int(st.GetNumConnectedNodes().GetValue()), int(st.GetNumUnavailableNodes().GetValue()), names)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(relayStatusEvery):
+		}
+	}
+}
+
 // StreamCiliumFlows streams every node's Hubble flows from Hubble Relay. It
 // returns when the stream exits (error or context done).
 func (s *Store) StreamCiliumFlows(ctx context.Context, out chan<- CiliumFlow) error {
@@ -183,12 +213,17 @@ func (s *Store) StreamCiliumFlows(ctx context.Context, out chan<- CiliumFlow) er
 	defer conn.Close()
 
 	// follow keeps the stream open; number 0 means unbounded here.
-	stream, err := observer.NewObserverClient(conn).GetFlows(ctx, &observer.GetFlowsRequest{Follow: true})
+	client := observer.NewObserverClient(conn)
+	stream, err := client.GetFlows(ctx, &observer.GetFlowsRequest{Follow: true})
 	if err != nil {
 		s.ingestion.MarkHubbleError(err)
 		return fmt.Errorf("GetFlows: %w", err)
 	}
 	s.ingestion.MarkHubbleConnected()
+
+	watchCtx, stopWatch := context.WithCancel(ctx)
+	defer stopWatch()
+	go s.watchRelayNodes(watchCtx, client)
 
 	for {
 		resp, err := stream.Recv()
@@ -248,6 +283,7 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 			Verdict string `json:"verdict"`
 			IsReply *bool  `json:"is_reply"`
 			Type    string `json:"Type"` // "L3_L4" | "L7"
+			Point   string `json:"trace_observation_point"`
 			Source  struct {
 				Namespace string   `json:"namespace"`
 				PodName   string   `json:"pod_name"`
@@ -361,6 +397,9 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 			flow.SrcIsWorld = true
 			break
 		}
+		if strings.HasPrefix(l, "k8s:io.kubernetes.pod.namespace=") {
+			flow.leavingPod = flow.SrcPod == "" && f.Point == "TO_NETWORK"
+		}
 	}
 
 	// Drop details and policy correlation
@@ -415,6 +454,20 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 	}
 
 	return flow, true
+}
+
+// isMasqueradedCopy reports whether a flow is a second sighting of a pod's
+// connection to outside the cluster. The node puts its own address in place of
+// the pod's on the way out, and Hubble reports the packet on both sides of that:
+// first from the pod, then from the node. Drawn, the second reads as the node
+// itself connecting there. A connection a node does open carries the node's
+// identity, not a pod's, and is kept.
+func (s *Store) isMasqueradedCopy(ctx context.Context, f CiliumFlow) bool {
+	if !f.leavingPod || f.Verdict != "allowed" {
+		return false
+	}
+	_, ok := s.CachedNodeIPMap(ctx).IPToName[f.SrcIP]
+	return ok
 }
 
 // bareNodeName drops the cluster qualifier Hubble puts in front of the node.
