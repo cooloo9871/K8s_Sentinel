@@ -18,6 +18,7 @@ import { Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectVa
 import { formatTWTime } from '../utils/time'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
+import { stillOnNetwork } from '../utils/quarantine'
 import { filterByTraffic, hideQuietDeleted, hideSystemNamespace, TRAFFIC_FILTERS, type TrafficFilter } from '../utils/topologyScope'
 import { missingNodesMessage } from '../utils/ingestion'
 import { withBase } from '../utils/base'
@@ -41,6 +42,8 @@ interface TopologyNode {
   }[]
   // Cut off from the network by Sentinel, container left running
   quarantined?: boolean
+  // Whether Cilium has applied the quarantine yet; absent where unknown
+  quarantineState?: 'isolating' | 'isolated' | 'stalled'
   // Critical findings in the images this pod runs, per Trivy Operator
   criticalVulns?: number
   // Derived client-side: this pod receives traffic from an ext: source
@@ -144,7 +147,7 @@ function PodNode({ data }: { data: TopologyNode }) {
     <div className={`relative rounded-lg border ${border} bg-background px-3 py-2 shadow-sm min-w-[120px] text-center ${data.gone ? 'text-muted-foreground' : ''}`}>
       <Handle type="target" position={Position.Left} className="!bg-primary" />
       {data.quarantined
-        ? <IconLock size={12} className="absolute right-1 top-1 text-red-600" />
+        ? <IconLock size={12} className={`absolute right-1 top-1 ${stillOnNetwork(data.quarantineState) ? 'text-amber-500' : 'text-red-600'}`} />
         : anomaly
         ? <IconAlertTriangle size={12} className="absolute right-1 top-1 text-red-500" />
         : exposed && <IconWorld size={12} className="absolute right-1 top-1 text-amber-500" />}
@@ -1081,7 +1084,14 @@ export function NetworkTopologyPage() {
                             onChanged={() => load()}
                           />
                         )}
-                        {selectedNode.quarantined && (
+                        {selectedNode.quarantined && stillOnNetwork(selectedNode.quarantineState) && (
+                          <div className="rounded bg-amber-50 px-2 py-1.5 text-[11px] leading-snug text-amber-800">
+                            {selectedNode.quarantineState === 'stalled'
+                              ? <><span className="font-medium">Not isolated.</span> Quarantined, but Cilium has not applied it and the pod is still on the network. See the Quarantine page.</>
+                              : <><span className="font-medium">Isolating.</span> Still on the network until Cilium applies the quarantine, usually within a minute.</>}
+                          </div>
+                        )}
+                        {selectedNode.quarantined && !stillOnNetwork(selectedNode.quarantineState) && (
                           <div className="rounded bg-red-50 px-2 py-1.5 text-[11px] leading-snug text-red-700">
                             <span className="font-medium">Quarantined.</span> Cut off from the network
                             but still running, so the process and its memory are intact. Only the

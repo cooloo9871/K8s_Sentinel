@@ -36,6 +36,22 @@ const (
 	QuarantinePolicyName = quarantinePolicyName
 )
 
+// What a quarantine has come to. The label is on the pod at once, but Cilium
+// applies the policy only when it has given the pod's endpoint an identity
+// that carries the label, and until then the pod is still on the network.
+const (
+	QuarantineIsolating = "isolating"
+	QuarantineIsolated  = "isolated"
+	// Not applied after quarantineStallAfter: waiting longer will not do it.
+	QuarantineStalled = "stalled"
+
+	quarantineStallAfter = time.Minute
+)
+
+var ciliumEndpointGVR = schema.GroupVersionResource{
+	Group: "cilium.io", Version: "v2", Resource: "ciliumendpoints",
+}
+
 // QuarantinedPod is a contained pod as reported to the UI.
 type QuarantinedPod struct {
 	Namespace string `json:"namespace"`
@@ -43,6 +59,9 @@ type QuarantinedPod struct {
 	Node      string `json:"node,omitempty"`
 	By        string `json:"by,omitempty"`
 	At        string `json:"at,omitempty"`
+	// State is one of the Quarantine* states, and empty where it cannot be
+	// read: no Cilium, or a ClusterRole from before v0.94.22.
+	State string `json:"state,omitempty"`
 }
 
 // quarantinePolicy is the one policy that does the containing.
@@ -258,17 +277,46 @@ func (s *Store) ListQuarantined(ctx context.Context) ([]QuarantinedPod, error) {
 	if err != nil {
 		return nil, err
 	}
+	readsState := len(list.Items) > 0 && s.serves(ciliumEndpointGVR)
 	out := make([]QuarantinedPod, 0, len(list.Items))
 	for _, p := range list.Items {
+		state := ""
+		if readsState {
+			state = s.quarantineState(ctx, p.Namespace, p.Name, p.Annotations[quarantineAtAnnotation])
+		}
 		out = append(out, QuarantinedPod{
 			Namespace: p.Namespace,
 			Pod:       p.Name,
 			Node:      p.Spec.NodeName,
 			By:        p.Annotations[quarantineByAnnotation],
 			At:        p.Annotations[quarantineAtAnnotation],
+			State:     state,
 		})
 	}
 	return out, nil
+}
+
+// quarantineState reads from the pod's CiliumEndpoint whether the quarantine
+// is in force. The endpoint's identity carrying the label is the moment new
+// connections are refused and open ones are cut; both were measured against it.
+func (s *Store) quarantineState(ctx context.Context, namespace, pod, at string) string {
+	cep, err := s.client.Resource(ciliumEndpointGVR).Namespace(namespace).Get(ctx, pod, metav1.GetOptions{})
+	switch {
+	case err == nil:
+		labels, _, _ := unstructured.NestedStringSlice(cep.Object, "status", "identity", "labels")
+		for _, l := range labels {
+			if l == "k8s:"+QuarantineLabel+"=true" {
+				return QuarantineIsolated
+			}
+		}
+	case !k8serrors.IsNotFound(err):
+		return "" // not allowed to read it, or the API server did not answer
+	}
+	// Not yet, or no endpoint at all, as a pod on the host network has none.
+	if t, err := time.Parse(time.RFC3339, at); err == nil && time.Since(t) > quarantineStallAfter {
+		return QuarantineStalled
+	}
+	return QuarantineIsolating
 }
 
 // IsQuarantined reports whether a pod is contained, from the attribution cache

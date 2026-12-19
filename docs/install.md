@@ -654,6 +654,7 @@ quarantine label; everything else is read-only.
 | `cilium.io` | `ciliumnetworkpolicies`, `ciliumclusterwidenetworkpolicies` | CRUD |
 | `networking.k8s.io` | `networkpolicies` | CRUD |
 | `cilium.io` | `ciliumnodes` | get, list |
+| `cilium.io` | `ciliumendpoints` | get |
 | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | CRUD |
 | `sentinel.io` | `vulnerabilitygates` | get, create, update |
 | `""` (core) | `namespaces` | get, list |

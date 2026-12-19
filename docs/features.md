@@ -150,7 +150,15 @@ On Cilium it takes between 5 and 35 seconds, a different time on each occasion. 
 | `identity-max-jitter` | `30s` | After a pod's labels change, a random time up to this before the new identity is worked out. It spreads the load when many pods change labels at once, a relabelled namespace for one |
 | `identity-change-grace-period` | `5s` | Before the new identity is used, so that every other node has learnt of it and does not drop the pod's traffic as unknown |
 
-Until both have passed, the pod is labelled and listed as quarantined while its connections still go through. In the agent's log the wait lies between `Resolving identity labels (non-blocking)` and `Identity of endpoint changed`, and `cilium-dbg endpoint list` shows the endpoint as `waiting-for-identity` for the length of it. Measured on Cilium 1.19 with the defaults: 28 and 35 seconds. Release is delayed the same way.
+Until both have passed, the pod is labelled while its connections still go through, open ones included. Sentinel reads the pod's `CiliumEndpoint` and says which it is, in the **Status** column of the Quarantine list, on the Dashboard and on the pod in the Network Topology:
+
+| Status | Meaning |
+|---|---|
+| **Isolating** | Labelled, and still on the network: the endpoint's identity does not carry the label yet |
+| **Isolated** | The identity carries the label. From that moment new connections are refused and open ones are cut |
+| **Not isolated** | Still not applied a minute after the label. Waiting will not do it: check the Cilium agent on the pod's node. A pod on the host network has no endpoint and no policy governs it, so its quarantine ends here too |
+
+Without Cilium, and with a ClusterRole from before v0.94.22, there is no Status. In the agent's log the wait lies between `Resolving identity labels (non-blocking)` and `Identity of endpoint changed`, and `cilium-dbg endpoint list` shows the endpoint as `waiting-for-identity` for the length of it. Measured on Cilium 1.19 with the defaults: 28 and 35 seconds. Release is delayed the same way.
 
 To shorten it, lower the first of the two. It is the cluster's Cilium configuration, and the agents read it when they start:
 
@@ -172,7 +180,7 @@ kubectl -n kube-system rollout status daemonset/cilium
 - **A Cilium installed with Helm** has the ConfigMap written again on every `helm upgrade`, and a patch made by hand is lost. Set it in the release instead, with the chart's `extraConfig` value: `--set extraConfig.identity-max-jitter=1s` (not tried here)
 - **Leave `identity-change-grace-period` as it is.** Shortened, a pod's own traffic can be dropped by nodes that have not yet learnt its new identity, on every label change and not only a quarantine
 
-Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `adminnetworkpolicies` in `policy.networking.k8s.io`.
+Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `adminnetworkpolicies` in `policy.networking.k8s.io`. The Status above needs it applied again from v0.94.22, which grants `get` on `ciliumendpoints`.
 
 On OpenShift, a pod that an administrator created directly (not through a Deployment
 or another controller) may refuse the label: OpenShift checks a changed pod against

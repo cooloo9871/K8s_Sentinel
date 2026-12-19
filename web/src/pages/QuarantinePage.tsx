@@ -13,6 +13,7 @@ import { quarantineApi, type QuarantinedPod } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { formatTWTime } from '../utils/time'
 import { useAuth } from '../layout/AuthContext'
+import { quarantineStateLabel, stalledMessage } from '../utils/quarantine'
 
 export function QuarantinePage() {
   const [pods, setPods] = useState<QuarantinedPod[]>([])
@@ -37,6 +38,16 @@ export function QuarantinePage() {
   }, [toast])
 
   useEffect(() => { load() }, [load])
+
+  // A quarantine takes Cilium some seconds to apply. Read again until every
+  // one has either taken effect or stalled.
+  const settling = pods.some(p => p.state === 'isolating')
+  useEffect(() => {
+    if (!settling) return
+    const t = setInterval(load, 3000)
+    return () => clearInterval(t)
+  }, [settling, load])
+  const showsState = pods.some(p => p.state)
 
   const release = async (p: QuarantinedPod) => {
     setReleasing(null)
@@ -70,6 +81,16 @@ export function QuarantinePage() {
         </CardContent>
       </Card>
 
+      {pods.filter(p => p.state === 'stalled').map(p => (
+        <div
+          key={p.namespace + '/' + p.pod}
+          role="alert"
+          className="mb-4 rounded-md border border-red-300 bg-red-50 px-4 py-3 text-sm text-red-700"
+        >
+          {stalledMessage(p)}
+        </div>
+      ))}
+
       <Card>
         <CardContent className="p-0">
           {loading ? (
@@ -89,6 +110,7 @@ export function QuarantinePage() {
                   <TableHead>Namespace</TableHead>
                   <TableHead>Pod</TableHead>
                   <TableHead>Node</TableHead>
+                  {showsState && <TableHead>Status</TableHead>}
                   <TableHead>By</TableHead>
                   <TableHead>Quarantined</TableHead>
                   <TableHead className="w-24" />
@@ -102,6 +124,13 @@ export function QuarantinePage() {
                       <TableCell className="text-sm">{p.namespace}</TableCell>
                       <TableCell className="font-mono text-sm">{p.pod}</TableCell>
                       <TableCell className="text-sm">{p.node || '—'}</TableCell>
+                      {showsState && (
+                        <TableCell
+                          className={`text-sm ${p.state === 'isolated' ? '' : p.state === 'stalled' ? 'font-medium text-red-600' : 'text-amber-600'}`}
+                        >
+                          {p.state ? quarantineStateLabel[p.state] : '—'}
+                        </TableCell>
+                      )}
                       <TableCell className="text-sm">{p.by || '—'}</TableCell>
                       <TableCell className="text-sm">{p.at ? formatTWTime(p.at) : '—'}</TableCell>
                       <TableCell>

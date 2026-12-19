@@ -440,6 +440,8 @@ export interface QuarantinedPod {
   node?: string
   by?: string
   at?: string
+  // Whether Cilium has applied it yet. Absent where the server cannot tell.
+  state?: 'isolating' | 'isolated' | 'stalled'
 }
 
 export const quarantineApi = {

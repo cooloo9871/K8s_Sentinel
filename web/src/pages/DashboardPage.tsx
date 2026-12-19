@@ -26,6 +26,7 @@ import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { useSecurityEvents } from '../layout/SecurityEventsProvider'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
+import { quarantineSummary } from '../utils/quarantine'
 import { RelativeTime } from '../components/RelativeTime'
 import { isIngestProblem, missingNodesMessage, summarizeSources, type RelayNodes, type SourceAgent } from '../utils/ingestion'
 import { scannerState, summarizeWorkloads, workloadKey } from '../utils/vulnerabilities'
@@ -492,9 +493,7 @@ export function DashboardPage() {
           <div>
             <h3 className="text-base font-semibold">Quarantine</h3>
             <p className={`text-sm ${quarantined.length > 0 ? 'font-medium text-red-600' : 'text-muted-foreground'}`}>
-              {quarantined.length === 0
-                ? 'No pods are contained'
-                : `${quarantined.length} pod${quarantined.length !== 1 ? 's' : ''} cut off from the network`}
+              {quarantineSummary(quarantined)}
             </p>
           </div>
           <Button variant="ghost" size="sm" className="gap-1 text-sm" onClick={() => navigate('/policies/quarantine')}>

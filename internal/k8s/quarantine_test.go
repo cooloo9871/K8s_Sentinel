@@ -24,7 +24,14 @@ func suspectPod() *corev1.Pod {
 
 // serving makes the fake cluster answer discovery for these resources.
 func serving(typed *k8sfake.Clientset, gvrs ...schema.GroupVersionResource) {
+next:
 	for _, gvr := range gvrs {
+		for _, l := range typed.Resources {
+			if l.GroupVersion == gvr.GroupVersion().String() {
+				l.APIResources = append(l.APIResources, metav1.APIResource{Name: gvr.Resource})
+				continue next
+			}
+		}
 		typed.Resources = append(typed.Resources, &metav1.APIResourceList{
 			GroupVersion: gvr.GroupVersion().String(),
 			APIResources: []metav1.APIResource{{Name: gvr.Resource}},

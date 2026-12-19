@@ -29,6 +29,9 @@ type TopologyNode struct {
 	// Cut off from the network by Sentinel. Its edges are all denials, so without
 	// saying so the graph shows a pod nothing can reach and gives no reason.
 	Quarantined bool `json:"quarantined,omitempty"`
+	// Whether the quarantine is in force yet: one of k8s.Quarantine*, or empty
+	// where it cannot be read.
+	QuarantineState string `json:"quarantineState,omitempty"`
 	// Critical findings in the images this pod runs, per Trivy Operator.
 	CriticalVulns int `json:"criticalVulns,omitempty"`
 	// A pod in the history that no longer exists.
@@ -217,9 +220,21 @@ func getNetworkTopology(k8sStore *k8s.Store) http.HandlerFunc {
 		// account whose role shows it those things.
 		seesQuarantine := can(r, auth.AreaQuarantine, auth.LevelView)
 		seesVulns := can(r, auth.AreaVulnerabilities, auth.LevelView)
+		var quarantineStates map[string]string
 		for i := range topo.Nodes {
 			if !seesQuarantine {
 				topo.Nodes[i].Quarantined = false
+			}
+			if topo.Nodes[i].Quarantined {
+				// Read once, and only when the graph holds a quarantined pod.
+				if quarantineStates == nil {
+					quarantineStates = map[string]string{}
+					pods, _ := k8sStore.ListQuarantined(r.Context())
+					for _, p := range pods {
+						quarantineStates[p.Namespace+"/"+p.Pod] = p.State
+					}
+				}
+				topo.Nodes[i].QuarantineState = quarantineStates[topo.Nodes[i].Namespace+"/"+topo.Nodes[i].Pod]
 			}
 			if !seesVulns {
 				topo.Nodes[i].CriticalVulns = 0
