@@ -574,6 +574,20 @@ Nothing has to be configured for it. Anyone who opens it this way signs in to Ra
 
 Default credentials are `admin` / `admin`. The first login is forced to a password change before the console opens, and the new password must be at least 8 characters. Login attempts are rate limited per source IP to slow brute forcing.
 
+## Sign-in with Active Directory
+
+Optional, and set up in the UI under **Settings → Active Directory** after the install; see [features.md](features.md#settings). It adds no image and no pod, so an offline install is the same with or without it. What it needs from outside the cluster:
+
+| From | What |
+|---|---|
+| The network | The Sentinel pod reaches a domain controller on **TCP 636** (LDAPS). Plain LDAP on 389 is not used |
+| The AD administrator | An ordinary domain account for Sentinel to read the directory with (no special rights, a password that does not expire), and the base DN to search under |
+| The AD administrator | The certificate of the CA that issued the domain controller's LDAPS certificate, as PEM. A domain controller has such a certificate once the domain runs a certificate authority (AD CS) or one was installed on it by hand; without one it does not answer on 636 |
+
+The domain controller's certificate carries its DNS name, not its address. If the cluster's DNS does not resolve that name, put the address in the server URL and the name in **Certificate name**. The certificate is always checked.
+
+Keep a local account with the Admin role: it is how you sign in when the domain controller cannot be reached. The settings are in `directory.json` under the data directory, so on an `emptyDir` they are gone after a Pod restart, as the accounts are.
+
 ## Persistent storage
 
 K8s Sentinel stores the following under `/data/sentinel/` (override with the `DATA_DIR` environment variable).
@@ -583,6 +597,7 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | File | Contents |
 |---|---|
 | `users.json` | Accounts and session settings |
+| `directory.json` | The **Settings → Active Directory** settings, with the bind account's password. Readable by Sentinel's user only |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
 | `internal-networks.json` | The internal networks of **Settings → Internal Networks** |

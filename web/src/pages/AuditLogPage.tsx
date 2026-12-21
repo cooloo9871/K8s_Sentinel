@@ -109,7 +109,7 @@ export function AuditLogPage() {
               <TableHeader>
                 <TableRow>
                   <TableHead className="w-44">Time</TableHead>
-                  <TableHead className="w-32">User</TableHead>
+                  <TableHead className="w-44">User</TableHead>
                   <TableHead>Action</TableHead>
                   <TableHead>Target</TableHead>
                   <TableHead className="w-20">Status</TableHead>
@@ -119,7 +119,10 @@ export function AuditLogPage() {
                 {filtered.map(e => (
                   <TableRow key={e.id}>
                     <TableCell className="text-xs text-muted-foreground">{formatTWTime(e.time)}</TableCell>
-                    <TableCell className="text-sm font-medium">{e.user || '—'}</TableCell>
+                    <TableCell className="text-sm font-medium">
+                      {e.user || '—'}
+                      {e.source === 'ad' && <Badge variant="outline" className="ml-2 text-[10px]">AD</Badge>}
+                    </TableCell>
                     <TableCell className="text-sm">{e.action}</TableCell>
                     <TableCell className="font-mono text-xs">{e.target || '—'}</TableCell>
                     <TableCell><StatusBadge status={e.status} /></TableCell>

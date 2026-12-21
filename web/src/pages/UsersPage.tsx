@@ -94,6 +94,9 @@ export function UsersPage() {
   const [newUsername, setNewUsername] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [newRole, setNewRole] = useState('viewer')
+  // The new account is one from Active Directory: it is found there by name
+  // and has no password here.
+  const [newFromDirectory, setNewFromDirectory] = useState(false)
   const [roles, setRoles] = useState<string[]>(BUILT_IN)
   const [newLimited, setNewLimited] = useState(false)
   const [newNamespaces, setNewNamespaces] = useState<string[]>([])
@@ -143,7 +146,7 @@ export function UsersPage() {
   // The one place the form closes, so the typed password never outlives it;
   // cancelling must not leave credentials sitting in component state.
   const closeForm = () => {
-    setNewUsername(''); setNewPassword(''); setNewRole('viewer')
+    setNewUsername(''); setNewPassword(''); setNewRole('viewer'); setNewFromDirectory(false)
     setNewLimited(false); setNewNamespaces([])
     navigate('/settings/users')
   }
@@ -156,14 +159,19 @@ export function UsersPage() {
   }, [showForm, me, canManage, navigate])
 
   const handleCreate = async () => {
-    if (!newUsername.trim() || !newPassword || creating) return
-    if (newPassword.length < MIN_PASSWORD_LENGTH) {
+    if (!newUsername.trim() || (!newPassword && !newFromDirectory) || creating) return
+    if (!newFromDirectory && newPassword.length < MIN_PASSWORD_LENGTH) {
       toast.error(`Password must be at least ${MIN_PASSWORD_LENGTH} characters.`); return
     }
     setCreating(true)
     try {
-      await userApi.create(newUsername.trim(), newPassword, newRole, newLimited ? newNamespaces : [])
-      toast.success(`User "${newUsername.trim()}" created.`)
+      if (newFromDirectory) {
+        await userApi.addFromDirectory(newUsername.trim(), newRole, newLimited ? newNamespaces : [])
+        toast.success(`Active Directory user "${newUsername.trim()}" added.`)
+      } else {
+        await userApi.create(newUsername.trim(), newPassword, newRole, newLimited ? newNamespaces : [])
+        toast.success(`User "${newUsername.trim()}" created.`)
+      }
       closeForm()
       load()
     } catch (e) { toast.error(e instanceof Error && e.message ? e.message : 'Failed to create user') }
@@ -230,16 +238,31 @@ export function UsersPage() {
         </div>
         <Card className="max-w-2xl">
           <CardContent className="pt-4 flex flex-col gap-3">
+            <div className="flex flex-col gap-1">
+              <Label className="text-xs">Account</Label>
+              <div className="flex gap-2">
+                <Button size="sm" variant={!newFromDirectory ? 'default' : 'outline'} onClick={() => setNewFromDirectory(false)}>Local</Button>
+                <Button size="sm" variant={newFromDirectory ? 'default' : 'outline'} onClick={() => { setNewFromDirectory(true); setNewPassword('') }}>Active Directory</Button>
+              </div>
+            </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
-                <Label className="text-xs">Username <span className="text-destructive">*</span></Label>
-                <Input className="h-8 text-sm" value={newUsername} onChange={e => setNewUsername(e.target.value)} />
+                <Label htmlFor="new-username" className="text-xs">{newFromDirectory ? 'Active Directory username' : 'Username'} <span className="text-destructive">*</span></Label>
+                <Input id="new-username" className="h-8 text-sm" value={newUsername} onChange={e => setNewUsername(e.target.value)} />
+                {newFromDirectory && (
+                  <p className="text-[11px] text-muted-foreground">
+                    The account's logon name, such as jsmith or jsmith@example.com. It is looked up in
+                    Active Directory, and signs in with its password there: none is kept here.
+                  </p>
+                )}
               </div>
-              <div className="flex flex-col gap-1">
-                <Label className="text-xs">Password <span className="text-destructive">*</span></Label>
-                <Input className="h-8 text-sm" type="password" autoComplete="new-password" value={newPassword} onChange={e => setNewPassword(e.target.value)} />
-                <p className="text-[11px] text-muted-foreground">At least {MIN_PASSWORD_LENGTH} characters.</p>
-              </div>
+              {!newFromDirectory && (
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor="new-password" className="text-xs">Password <span className="text-destructive">*</span></Label>
+                  <Input id="new-password" className="h-8 text-sm" type="password" autoComplete="new-password" value={newPassword} onChange={e => setNewPassword(e.target.value)} />
+                  <p className="text-[11px] text-muted-foreground">At least {MIN_PASSWORD_LENGTH} characters.</p>
+                </div>
+              )}
             </div>
             <div className="flex flex-col gap-1">
               <Label className="text-xs">Role</Label>
@@ -253,8 +276,8 @@ export function UsersPage() {
             <div className="flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={closeForm} disabled={creating}>Cancel</Button>
               <Button size="sm" onClick={handleCreate}
-                disabled={creating || !newUsername.trim() || !newPassword || (newLimited && newNamespaces.length === 0)}>
-                {creating ? 'Creating...' : 'Create'}
+                disabled={creating || !newUsername.trim() || (!newPassword && !newFromDirectory) || (newLimited && newNamespaces.length === 0)}>
+                {creating ? (newFromDirectory ? 'Adding...' : 'Creating...') : (newFromDirectory ? 'Add' : 'Create')}
               </Button>
             </div>
           </CardContent>
@@ -281,6 +304,12 @@ export function UsersPage() {
               <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
                 <span className="font-medium text-sm">{u.username}</span>
                 <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
+                {u.source === 'ad' && (
+                  <Badge variant="outline" className="text-[10px]" title="Signs in through Active Directory">AD</Badge>
+                )}
+                {u.source === 'ad' && !u.assigned && (
+                  <Badge variant="outline" className="text-[10px]" title="Its role comes from an Active Directory group mapping. Changing its access here makes it this account's own.">By group</Badge>
+                )}
                 {u.username === me?.username && (
                   <Badge variant="outline" className="text-[10px]">You</Badge>
                 )}
@@ -290,7 +319,7 @@ export function UsersPage() {
               </div>
               <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <span>{new Date(u.createdAt).toLocaleDateString()}</span>
-                {(canManage || u.username === me?.username) && (
+                {(canManage || u.username === me?.username) && u.source !== 'ad' && (
                   <Button variant="ghost" size="sm" className="text-xs h-7"
                     onClick={() => { setPwTarget(u.username); setNewPw('') }}>
                     Change Password

@@ -38,8 +38,13 @@ func auditMiddleware(store *audit.Store) func(http.Handler) http.Handler {
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			next.ServeHTTP(rec, r)
 
+			source := ""
+			if c := claimsFromCtx(r); c != nil {
+				source = c.Source
+			}
 			store.Record(audit.Entry{
 				User:   usernameFromCtx(r),
+				Source: source,
 				Action: describeAction(r),
 				Target: auditTarget(r, body),
 				Method: r.Method,
@@ -133,6 +138,8 @@ var actionLabels = map[string]string{
 	"PUT /api/admission-events/retention":      "Set admission event retention",
 	"PUT /api/network-topology/retention":      "Set topology history retention",
 	"PUT /api/settings/internal-networks":      "Set internal networks",
+	"PUT /api/settings/directory":              "Set Active Directory settings",
+	"POST /api/settings/directory/test":        "Test Active Directory settings",
 }
 
 // auditTarget names what was acted on: the URL params when the route carries

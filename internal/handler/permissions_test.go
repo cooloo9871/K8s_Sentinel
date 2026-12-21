@@ -149,6 +149,7 @@ var routePerms = map[string][]perm{
 	"GET /api/roles":                       systemV,
 	"GET /api/settings/session-ttl":        systemV,
 	"GET /api/settings/internal-networks":  systemV,
+	"GET /api/settings/directory":          systemV,
 	"POST /api/users":                      systemM,
 	"PUT /api/users/{username}/namespaces": systemM,
 	"PUT /api/users/{username}/role":       systemM,
@@ -161,6 +162,8 @@ var routePerms = map[string][]perm{
 	"PUT /api/admission-events/retention":  systemM,
 	"PUT /api/network-topology/retention":  systemM,
 	"PUT /api/settings/internal-networks":  systemM,
+	"PUT /api/settings/directory":          systemM,
+	"POST /api/settings/directory/test":    systemM,
 }
 
 // probe is a handler tree with one account, "probe", whose role the test

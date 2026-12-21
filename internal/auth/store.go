@@ -33,6 +33,13 @@ type User struct {
 	// Unix seconds of the last password change. A session signed before it is
 	// no longer accepted, so resetting a password ends whoever was using it.
 	PasswordChangedAt int64 `json:"passwordChangedAt,omitempty"`
+	// SourceDirectory for an account that signs in through Active Directory.
+	// It has no password here. Empty is a local account.
+	Source string `json:"source,omitempty"`
+	// For an account from Active Directory: its role and namespaces were
+	// given to it here, by name, and stay until they are changed here. Unset,
+	// they are what its AD groups gave it at its last sign-in.
+	Assigned bool `json:"assigned,omitempty"`
 }
 
 // MinPasswordLength is the shortest password accepted. Short enough not to
@@ -182,7 +189,8 @@ func (s *UserStore) Authenticate(username, password string) (User, bool) {
 	s.mu.RLock()
 	u, ok := s.users[username]
 	s.mu.RUnlock()
-	if !ok {
+	// A directory account has no password here to check.
+	if !ok || u.Source == SourceDirectory {
 		// Always run bcrypt to prevent timing-based username enumeration.
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return User{}, false
@@ -229,6 +237,69 @@ func (s *UserStore) Create(username, password string, role Role, namespaces []st
 	return nil
 }
 
+// PutDirectoryUser records an AD account that signed in by one of its groups:
+// made on the first sign-in, and given what the groups say on every one. An
+// account that was given its role by name keeps it. A local account of that
+// name is left alone, and false is returned.
+func (s *UserStore) PutDirectoryUser(username string, role Role, namespaces []string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	u, exists := s.users[username]
+	if exists && u.Source != SourceDirectory {
+		return false
+	}
+	if exists && u.Assigned {
+		return true
+	}
+	if !exists {
+		u = User{Username: username, Source: SourceDirectory, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+	}
+	u.Role, u.Namespaces = role, namespaces
+	s.users[username] = u
+	s.flush()
+	return true
+}
+
+// AddDirectoryUser gives an AD account a role and namespaces by name, before
+// it has ever signed in. The caller has found it in the directory.
+func (s *UserStore) AddDirectoryUser(username string, role Role, namespaces []string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if _, exists := s.users[username]; exists {
+		return fmt.Errorf("user %q already exists", username)
+	}
+	s.users[username] = User{
+		Username:   username,
+		Role:       role,
+		Namespaces: namespaces,
+		Source:     SourceDirectory,
+		Assigned:   true,
+		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+	}
+	s.flush()
+	return nil
+}
+
+// EndDirectorySessions makes every AD account sign in again. Those that came
+// in by a group are dropped, to be decided afresh; those given a role by name
+// keep it.
+func (s *UserStore) EndDirectorySessions() {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for name, u := range s.users {
+		if u.Source != SourceDirectory {
+			continue
+		}
+		if !u.Assigned {
+			delete(s.users, name)
+			continue
+		}
+		u.PasswordChangedAt = time.Now().Unix()
+		s.users[name] = u
+	}
+	s.flush()
+}
+
 // SetNamespaces limits an account to the given namespaces; none is the whole
 // cluster. It takes effect on the account's next request.
 func (s *UserStore) SetNamespaces(username string, namespaces []string) bool {
@@ -239,6 +310,8 @@ func (s *UserStore) SetNamespaces(username string, namespaces []string) bool {
 		return false
 	}
 	u.Namespaces = namespaces
+	// Set here, it is no longer what the account's AD groups say.
+	u.Assigned = u.Source == SourceDirectory
 	s.users[username] = u
 	s.flush()
 	return true
@@ -253,6 +326,7 @@ func (s *UserStore) SetRole(username string, role Role) bool {
 		return false
 	}
 	u.Role = role
+	u.Assigned = u.Source == SourceDirectory
 	s.users[username] = u
 	s.flush()
 	return true
