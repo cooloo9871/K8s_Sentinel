@@ -2,6 +2,7 @@ package auth
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -101,9 +102,13 @@ var (
 	memberFilter = regexp.MustCompile(`\(member:1\.2\.840\.113556\.1\.4\.1941:=([^)]*)\)`)
 )
 
-func (c *fakeConn) Search(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+func (c *fakeConn) SearchWithPaging(req *ldap.SearchRequest, _ uint32) (*ldap.SearchResult, error) {
 	if !c.bound {
 		return nil, ldap.NewError(ldap.LDAPResultOperationsError, errors.New("a successful bind must be completed"))
+	}
+	// What AD answers for a base DN that belongs to another domain.
+	if strings.HasSuffix(req.BaseDN, "DC=elsewhere,DC=test") {
+		return nil, ldap.NewError(ldap.LDAPResultReferral, errors.New("0000202B: RefErr: DSID-0310084A, data 0, 1 access points\n\tref 1: 'elsewhere.test'\n\x00"))
 	}
 	res := &ldap.SearchResult{}
 	if m := memberFilter.FindStringSubmatch(req.Filter); m != nil {
@@ -132,6 +137,16 @@ func (c *fakeConn) Search(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
 		}
 	}
 	return res, nil
+}
+
+// AD answers a search that is not paged with at most 1000 entries, and says
+// so with an error.
+func (c *fakeConn) Search(req *ldap.SearchRequest) (*ldap.SearchResult, error) {
+	res, err := c.SearchWithPaging(req, 0)
+	if err == nil && len(res.Entries) > 1000 {
+		return nil, ldap.NewError(ldap.LDAPResultSizeLimitExceeded, errors.New(""))
+	}
+	return res, err
 }
 
 func (c *fakeConn) Close() error { return nil }
@@ -206,6 +221,38 @@ func TestAMappingMayNameItsGroupByDN(t *testing.T) {
 	}
 }
 
+// The name people see in AD's own tools is the group's CN, which need not be
+// its sAMAccountName: a comma is allowed in the first and not in the second.
+func TestAMappingMayNameItsGroupByCN(t *testing.T) {
+	cfg := testConfig()
+	cfg.Mappings = []DirectoryMapping{{Group: "Ops, Night", Role: RoleViewer}}
+	d, ad := newTestDirectory(t, cfg)
+	p := ad.people["nora"]
+	p.groups = []DirectoryGroup{{DN: `CN=Ops\, Night,OU=Groups,DC=example,DC=test`, Name: "Ops Night"}}
+	ad.people["nora"] = p
+	u, err := d.Authenticate("nora", "nora-pw")
+	if err != nil || !u.Mapped || u.Role != RoleViewer {
+		t.Errorf("got %+v, %v; want viewer", u, err)
+	}
+}
+
+// AD hands out at most 1000 entries at a time.
+func TestAnAccountInMoreGroupsThanADReturnsAtOnceSignsIn(t *testing.T) {
+	cfg := testConfig()
+	cfg.Mappings = []DirectoryMapping{{Group: "g1199", Role: RoleViewer}}
+	d, ad := newTestDirectory(t, cfg)
+	p := ad.people["nora"]
+	for i := 0; i < 1200; i++ {
+		name := fmt.Sprintf("g%04d", i)
+		p.groups = append(p.groups, DirectoryGroup{DN: "CN=" + name + ",DC=example,DC=test", Name: name})
+	}
+	ad.people["nora"] = p
+	u, err := d.Authenticate("nora", "nora-pw")
+	if err != nil || len(u.Groups) != 1200 || u.Role != RoleViewer {
+		t.Errorf("got %d groups, role %q, %v; want 1200 groups and viewer", len(u.Groups), u.Role, err)
+	}
+}
+
 // Whether it gets in is not AD's to say alone: it may have been given a role
 // by name. So the password is checked and the account comes back unmapped.
 func TestAnAccountInNoMappedGroupIsAuthenticatedButNotMapped(t *testing.T) {
@@ -242,6 +289,32 @@ func TestWhyADRefusedIsReadableInTheLog(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), want) || strings.ContainsRune(err.Error(), 0) {
 			t.Errorf("%s: err = %q, want it to say %q and carry no NUL", typed, err, want)
 		}
+	}
+}
+
+// AD signs nobody in who is in more groups than a logon can carry, about a
+// thousand, whatever the password.
+func TestTooManyGroupsForADIsReadableInTheLog(t *testing.T) {
+	if got := bindRefusal(refused("568")); !strings.Contains(got, "too many groups") {
+		t.Errorf("err = %q, want it to say the account is in too many groups", got)
+	}
+}
+
+// What AD says ends with a NUL, which turns a log into a binary file and has
+// no place in what the settings page shows.
+func TestNothingADSaysCarriesANUL(t *testing.T) {
+	d, _ := newTestDirectory(t, testConfig())
+	elsewhere := testConfig()
+	elsewhere.BaseDN = "DC=elsewhere,DC=test"
+	_, _, err := d.Lookup(elsewhere, "alice")
+	if err == nil || !strings.Contains(err.Error(), "Referral") || strings.ContainsRune(err.Error(), 0) {
+		t.Errorf("another domain's base DN: err = %q, want the referral and no NUL", err)
+	}
+	wrong := testConfig()
+	wrong.BindPassword = "not-it"
+	_, _, err = d.Lookup(wrong, "")
+	if err == nil || !strings.Contains(err.Error(), "wrong password") || strings.ContainsRune(err.Error(), 0) {
+		t.Errorf("a wrong bind password: err = %q, want it to say so and carry no NUL", err)
 	}
 }
 
@@ -320,6 +393,7 @@ func TestSettingsThatCannotWorkAreRefused(t *testing.T) {
 	for name, change := range map[string]func(*DirectoryConfig){
 		"plain ldap":        func(c *DirectoryConfig) { c.URL = "ldap://dc.example.test" },
 		"no host":           func(c *DirectoryConfig) { c.URL = "ldaps://" },
+		"two servers":       func(c *DirectoryConfig) { c.URL = "ldaps://dc1.example.test,ldaps://dc2.example.test" },
 		"no bind account":   func(c *DirectoryConfig) { c.BindDN = "" },
 		"no bind password":  func(c *DirectoryConfig) { c.BindPassword = "" },
 		"no base":           func(c *DirectoryConfig) { c.BaseDN = "" },
