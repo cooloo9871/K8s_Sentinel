@@ -54,6 +54,9 @@ func (c DirectoryConfig) Validate() error {
 		if err != nil || u.Scheme != "ldaps" || u.Hostname() == "" {
 			return errors.New("the server URL must look like ldaps://dc.example.com (only ldaps is accepted)")
 		}
+		if strings.Contains(c.URL, ",") {
+			return errors.New("the server URL names one server; several are not tried in turn")
+		}
 	}
 	if c.CACert != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(c.CACert)) {
 		return errors.New("the CA certificate is not a PEM certificate")
@@ -82,7 +85,7 @@ func (c DirectoryConfig) resolve(groups []DirectoryGroup) (DirectoryMapping, boo
 	for _, m := range c.Mappings {
 		want := strings.TrimSpace(m.Group)
 		for _, g := range groups {
-			if strings.EqualFold(want, g.Name) || strings.EqualFold(want, g.DN) {
+			if strings.EqualFold(want, g.Name) || strings.EqualFold(want, g.DN) || strings.EqualFold(want, g.cn()) {
 				return m, true
 			}
 		}
@@ -173,6 +176,16 @@ type DirectoryGroup struct {
 	Name string `json:"name"`
 }
 
+// cn is the name AD's own tools show for the group, which is the start of its
+// DN and not always its sAMAccountName.
+func (g DirectoryGroup) cn() string {
+	dn, err := ldap.ParseDN(g.DN)
+	if err != nil || len(dn.RDNs) == 0 || len(dn.RDNs[0].Attributes) == 0 {
+		return ""
+	}
+	return dn.RDNs[0].Attributes[0].Value
+}
+
 // DirectoryUser is an AD account and what the mappings give it.
 type DirectoryUser struct {
 	// The sAMAccountName in lower case: the account's name in Sentinel.
@@ -189,6 +202,7 @@ type DirectoryUser struct {
 type ldapConn interface {
 	Bind(username, password string) error
 	Search(*ldap.SearchRequest) (*ldap.SearchResult, error)
+	SearchWithPaging(*ldap.SearchRequest, uint32) (*ldap.SearchResult, error)
 	Close() error
 }
 
@@ -227,7 +241,7 @@ func (d *Directory) connect(c DirectoryConfig) (ldapConn, error) {
 	}
 	if err := conn.Bind(c.BindDN, c.BindPassword); err != nil {
 		conn.Close()
-		return nil, fmt.Errorf("%w: the bind account was refused: %v", ErrDirectoryUnavailable, err)
+		return nil, fmt.Errorf("%w: the bind account was refused: %s", ErrDirectoryUnavailable, bindRefusal(err))
 	}
 	return conn, nil
 }
@@ -251,7 +265,7 @@ func find(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, boo
 		fmt.Sprintf("(&(objectCategory=person)(objectClass=user)(|(sAMAccountName=%s)(userPrincipalName=%s)))", esc, esc),
 		[]string{"sAMAccountName", "userAccountControl"}, nil))
 	if err != nil {
-		return DirectoryUser{}, false, fmt.Errorf("%w: searching for the account: %v", ErrDirectoryUnavailable, err)
+		return DirectoryUser{}, false, fmt.Errorf("%w: searching for the account: %s", ErrDirectoryUnavailable, said(err))
 	}
 	// Two accounts answering to one name is nobody in particular.
 	if len(res.Entries) != 1 {
@@ -269,12 +283,13 @@ func find(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, boo
 		return DirectoryUser{}, false, nil
 	}
 	// LDAP_MATCHING_RULE_IN_CHAIN: every group the account is in, through
-	// however many groups.
-	groups, err := conn.Search(ldap.NewSearchRequest(c.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 10, false,
+	// however many groups. Paged: AD returns at most 1000 entries at a time,
+	// and refuses a search that would need more.
+	groups, err := conn.SearchWithPaging(ldap.NewSearchRequest(c.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 10, false,
 		fmt.Sprintf("(&(objectClass=group)(member:1.2.840.113556.1.4.1941:=%s))", ldap.EscapeFilter(e.DN)),
-		[]string{"sAMAccountName"}, nil))
+		[]string{"sAMAccountName"}, nil), 500)
 	if err != nil {
-		return DirectoryUser{}, false, fmt.Errorf("%w: reading the account's groups: %v", ErrDirectoryUnavailable, err)
+		return DirectoryUser{}, false, fmt.Errorf("%w: reading the account's groups: %s", ErrDirectoryUnavailable, said(err))
 	}
 	for _, g := range groups.Entries {
 		u.Groups = append(u.Groups, DirectoryGroup{DN: g.DN, Name: g.GetAttributeValue("sAMAccountName")})
@@ -292,6 +307,7 @@ var bindRefusals = map[string]string{
 	"data 531": "not allowed to sign in from this machine",
 	"data 532": "the password has expired",
 	"data 533": "the account is disabled",
+	"data 568": "the account is in too many groups for Active Directory to sign it in",
 	"data 701": "the account has expired",
 	"data 773": "the password must be changed first",
 	"data 775": "the account is locked out",
@@ -301,13 +317,19 @@ var bindRefusals = map[string]string{
 // words where the code is a known one, then what AD said, without the NUL its
 // message ends with.
 func bindRefusal(err error) string {
-	said := strings.TrimSpace(strings.ReplaceAll(err.Error(), "\x00", ""))
+	text := said(err)
 	for code, meaning := range bindRefusals {
-		if strings.Contains(said, code+",") {
-			return meaning + " (" + said + ")"
+		if strings.Contains(text, code+",") {
+			return meaning + " (" + text + ")"
 		}
 	}
-	return said
+	return text
+}
+
+// said is AD's answer without the NUL it ends with, which turns a log into a
+// binary file.
+func said(err error) string {
+	return strings.TrimSpace(strings.ReplaceAll(err.Error(), "\x00", ""))
 }
 
 // Lookup tries the settings given, and with a username reports what that

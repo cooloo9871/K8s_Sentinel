@@ -586,6 +586,8 @@ Optional, and set up in the UI under **Settings → Active Directory** after the
 
 The domain controller's certificate carries its DNS name, not its address. If the cluster's DNS does not resolve that name, put the address in the server URL and the name in **Certificate name**. The certificate is always checked.
 
+One server URL is used, and one domain is searched: the one the base DN names. Sentinel does not try a second domain controller when the first is down, and does not follow a referral to another domain; a base DN the server is not the authority for is answered with the referral as an error. For several domain controllers, give a name that reaches whichever is up (a load balancer, or the domain's own DNS name where the certificate carries it). AD itself refuses to sign in an account that is in more than about a thousand groups.
+
 Keep a local account with the Admin role: it is how you sign in when the domain controller cannot be reached. The settings are in `directory.json` under the data directory, so on an `emptyDir` they are gone after a Pod restart, as the accounts are.
 
 ## Persistent storage
