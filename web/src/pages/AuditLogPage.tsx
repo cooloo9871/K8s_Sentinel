@@ -63,10 +63,10 @@ export function AuditLogPage() {
   const exportCsv = () => {
     downloadCSV(
       'audit-log.csv',
-      ['Time', 'User', 'Action', 'Target', 'Status', 'Method', 'Path'],
+      ['Time', 'User', 'Action', 'Target', 'Status', 'Method', 'Path', 'Account'],
       filtered.map(e => [
         formatTWTime(e.time), e.user, e.action, e.target ?? '',
-        statusText(e.status), e.method, e.path,
+        statusText(e.status), e.method, e.path, e.source === 'ad' ? 'Active Directory' : 'Local',
       ]),
     )
   }
