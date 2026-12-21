@@ -583,8 +583,8 @@ type CiliumTopoEntry struct {
 // policies that exist in the cluster, and a row naming no policy — or a
 // fabricated one — tells the operator nothing actionable. Attribution requires
 // Hubble network policy correlation
-// (--set hubble.enabled=true --set hubble.metrics.enableNetworkPolicyCorrelation,
-// or hubble-network-policy-correlation-enabled=true in cilium-config) and, for
+// (hubble.networkPolicyCorrelation.enabled, on by default since Cilium 1.18;
+// hubble-network-policy-correlation-enabled=true in cilium-config) and, for
 // L3/L4, an explicit ingressDeny/egressDeny rule — a default-deny drop has no
 // rule to attribute, because it is the absence of an allow rule.
 func (s *Store) SynthesizePolicyDenyEvent(ctx context.Context, f CiliumFlow) (TetragonEvent, bool) {
