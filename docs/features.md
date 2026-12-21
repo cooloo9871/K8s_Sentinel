@@ -192,6 +192,12 @@ fail, then readiness, then liveness — the container is restarted and the Deplo
 hands back a fresh, uncontained pod. The containment and the evidence would go in
 one move.
 
+Cilium cannot tell the kubelet from anything else on that node, so **whatever runs
+on the node hosting the pod still reaches it**: a `curl` from a shell there, to the
+pod IP, the ClusterIP or the NodePort, gets an answer. That is expected and does not
+mean the quarantine failed. Other nodes, other pods and clients outside the cluster
+are refused, so test from one of those.
+
 A pod that is deleted and recreated comes back without the label, and so without
 the quarantine: the new pod is not the one that was contained.
 
