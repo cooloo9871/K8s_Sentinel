@@ -38,6 +38,10 @@ type Config struct {
 	Registries      *registry.Store
 	RegistryScans   *registry.Scanner
 	VulnGate        *vulngate.Gate
+	// Active Directory, and where its settings are kept. Left out, a tree has
+	// one that is switched off.
+	Directory         Directory
+	DirectorySettings *auth.DirectoryStore
 	// Shared secret for the kube-apiserver audit webhook. When set, the webhook
 	// requires it as a bearer token; when empty, the endpoint stays open — the
 	// route predates the token and existing apiserver configs carry none.
@@ -50,6 +54,12 @@ func New(cfg Config) http.Handler {
 	// A tree built without a role store has the two built-in roles.
 	if cfg.Roles == nil {
 		cfg.Roles = auth.NewRoleStore("")
+	}
+	if cfg.DirectorySettings == nil {
+		cfg.DirectorySettings = auth.NewDirectoryStore("")
+	}
+	if cfg.Directory == nil {
+		cfg.Directory = auth.NewDirectory(cfg.DirectorySettings)
 	}
 	// Five failed logins per source IP a minute, then a brief block; slows brute
 	// force without letting an attacker lock a real user out.
@@ -68,7 +78,7 @@ func New(cfg Config) http.Handler {
 	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
 
 	// Public auth
-	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Secret, loginLimiter, cfg.Audit))
+	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
 	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret))
 
 	// Authenticated routes
@@ -253,9 +263,10 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/roles", listRolesHandler(cfg.Roles, cfg.Users))
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
 			r.Get("/api/settings/internal-networks", getInternalNetworks(cfg.Store))
+			r.Get("/api/settings/directory", getDirectorySettings(cfg.DirectorySettings))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaSystem, manage), audited)
-				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles))
+				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles, cfg.DirectorySettings, cfg.Directory))
 				r.Put("/api/users/{username}/namespaces", setUserNamespacesHandler(cfg.Users))
 				r.Put("/api/users/{username}/role", setUserRoleHandler(cfg.Users, cfg.Roles))
 				r.Delete("/api/users/{username}", deleteUserHandler(cfg.Users))
@@ -267,6 +278,8 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
 				r.Put("/api/network-topology/retention", setTopologyHistoryConfig(cfg.Store))
 				r.Put("/api/settings/internal-networks", setInternalNetworks(cfg.Store))
+				r.Put("/api/settings/directory", setDirectorySettings(cfg.DirectorySettings, cfg.Roles, cfg.Users))
+				r.Post("/api/settings/directory/test", testDirectorySettings(cfg.DirectorySettings, cfg.Directory))
 			})
 		})
 	})

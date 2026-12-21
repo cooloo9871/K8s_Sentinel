@@ -9,6 +9,7 @@ import { AuthProvider, useAuth } from './layout/AuthContext'
 import type { Area } from './api/client'
 import { basePath, withBase } from './utils/base'
 import { RolesPage } from './pages/RolesPage'
+import { DirectoryPage } from './pages/DirectoryPage'
 import { LoginPage } from './pages/LoginPage'
 import { ForcePasswordChangePage } from './pages/ForcePasswordChangePage'
 import { DashboardPage } from './pages/DashboardPage'
@@ -98,6 +99,7 @@ function AppRoutes() {
           <Route path="/security/rsyslog" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/new" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/:id/edit" element={page('notifications', <RsyslogPage />, true)} />
+          <Route path="/settings/directory" element={page('system', <DirectoryPage />, true)} />
           <Route path="/settings/retention" element={page('system', <SecurityRetentionPage />, true)} />
           <Route path="/settings/networks" element={page('system', <InternalNetworksPage />, true)} />
           <Route path="/settings/audit" element={page('system', <AuditLogPage />, true)} />

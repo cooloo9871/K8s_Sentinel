@@ -61,6 +61,7 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 			}
 			claims.Role = u.Role
 			claims.Namespaces = u.Namespaces
+			claims.Source = u.Source
 			// A role that is no longer there grants nothing: the account can
 			// sign in and change its password, and that is all.
 			if def, ok := roles.Get(u.Role); ok {
@@ -72,7 +73,7 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 	}
 }
 
-func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
+func loginHandler(users *auth.UserStore, directory Directory, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
 		// The rate-limit check comes first, and a blocked attempt is NOT audited:
@@ -94,9 +95,23 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
+		action, source := "Sign in", ""
 		u, ok := users.Authenticate(body.Username, body.Password)
+		// A name that is a local account's is that account's alone: it is not
+		// tried against Active Directory, where another could answer to it.
+		if local, exists := users.Get(body.Username); !ok && directory.Enabled() && !(exists && local.Source == "") {
+			action, source = "Sign in (Active Directory)", auth.SourceDirectory
+			var status int
+			var refusal string
+			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password); status != http.StatusOK {
+				recordLogin(auditStore, action, source, body.Username, ip, status)
+				http.Error(w, refusal, status)
+				return
+			}
+			ok = true
+		}
 		if !ok {
-			recordLogin(auditStore, body.Username, ip, http.StatusUnauthorized)
+			recordLogin(auditStore, action, source, body.Username, ip, http.StatusUnauthorized)
 			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
 		}
@@ -116,10 +131,11 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 			SameSite: http.SameSiteStrictMode,
 			MaxAge:   users.GetSessionTTL(),
 		})
-		recordLogin(auditStore, u.Username, ip, http.StatusOK)
+		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           u.Username,
 			"role":               u.Role,
+			"source":             u.Source,
 			"namespaces":         nonNil(u.Namespaces),
 			"mustChangePassword": u.MustChangePassword,
 		})
@@ -127,16 +143,17 @@ func loginHandler(users *auth.UserStore, secret []byte, limiter *auth.LoginLimit
 }
 
 // recordLogin logs a sign-in attempt: the account it was for, the source IP as
-// the target, and the outcome as the status (200 ok, 401 wrong credentials, 429
-// rate-limited). Failed attempts are the point — the log answers "who tried to
+// the target, and the outcome as the status (200 ok, 401 wrong credentials, and
+// through Active Directory 403 in no mapped group, 503 not reachable). Failed attempts are the point — the log answers "who tried to
 // sign in as whom, from where". The password is never recorded.
-func recordLogin(store *audit.Store, username, ip string, status int) {
+func recordLogin(store *audit.Store, action, source, username, ip string, status int) {
 	if store == nil {
 		return
 	}
 	store.Record(audit.Entry{
 		User:   username,
-		Action: "Sign in",
+		Source: source,
+		Action: action,
 		Target: ip,
 		Method: http.MethodPost,
 		Path:   "/api/auth/login",
@@ -224,6 +241,7 @@ func meHandler(users *auth.UserStore) http.HandlerFunc {
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           claims.Username,
 			"role":               claims.Role,
+			"source":             claims.Source,
 			"permissions":        permissionsOf(claims),
 			"namespaces":         nonNil(claims.Namespaces),
 			"mustChangePassword": users.RequiresPasswordChange(claims.Username),
@@ -278,7 +296,11 @@ func permissionsOf(c *auth.Claims) auth.Permissions {
 // role and the whole cluster. Whatever would take that from it is refused, so
 // there is always an account that can manage the others.
 func lastFullAdmin(users *auth.UserStore, username string) bool {
-	full := func(u auth.User) bool { return u.Role == auth.RoleAdmin && len(u.Namespaces) == 0 }
+	// A local one: an account from Active Directory is nobody while the
+	// directory cannot be reached.
+	full := func(u auth.User) bool {
+		return u.Role == auth.RoleAdmin && len(u.Namespaces) == 0 && u.Source == ""
+	}
 	target, ok := users.Get(username)
 	if !ok || !full(target) {
 		return false
@@ -302,28 +324,35 @@ func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
 			Role       auth.Role `json:"role"`
 			Namespaces []string  `json:"namespaces"`
 			CreatedAt  string    `json:"createdAt"`
+			// "ad" for an account from Active Directory. Assigned: its role
+			// was given to it by name; unset, by one of its groups.
+			Source   string `json:"source"`
+			Assigned bool   `json:"assigned"`
 		}
 		resp := make([]userResp, 0, len(all))
 		for _, u := range all {
-			resp = append(resp, userResp{Username: u.Username, Role: u.Role, Namespaces: nonNil(u.Namespaces), CreatedAt: u.CreatedAt})
+			resp = append(resp, userResp{Username: u.Username, Role: u.Role, Namespaces: nonNil(u.Namespaces), CreatedAt: u.CreatedAt, Source: u.Source, Assigned: u.Assigned})
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
 }
 
-func createUserHandler(users *auth.UserStore, roles *auth.RoleStore) http.HandlerFunc {
+func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *auth.DirectoryStore, directory Directory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Username   string    `json:"username"`
 			Password   string    `json:"password"`
 			Role       auth.Role `json:"role"`
 			Namespaces []string  `json:"namespaces"`
+			// "ad": an account from Active Directory, which has no password here.
+			Source string `json:"source"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		if body.Username == "" || body.Password == "" {
+		fromDirectory := body.Source == auth.SourceDirectory
+		if body.Username == "" || (body.Password == "" && !fromDirectory) {
 			http.Error(w, "username and password required", http.StatusBadRequest)
 			return
 		}
@@ -337,6 +366,10 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handle
 		namespaces, err := cleanNamespaces(body.Namespaces)
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		if fromDirectory {
+			addDirectoryUser(w, users, settings, directory, body.Username, body.Role, namespaces)
 			return
 		}
 		if err := users.Create(body.Username, body.Password, body.Role, namespaces); err != nil {
@@ -440,6 +473,9 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 		// whole cluster to set: anyone else could otherwise take over any account.
 		if claims.Username != username && (!can(r, auth.AreaSystem, auth.LevelManage) || len(claims.Namespaces) > 0) {
 			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		if refuseDirectoryAccount(w, users, username) {
 			return
 		}
 		var body struct {

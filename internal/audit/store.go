@@ -15,9 +15,11 @@ import (
 
 // Entry is one recorded admin action.
 type Entry struct {
-	ID     string `json:"id"`
-	Time   string `json:"time"`
-	User   string `json:"user"`
+	ID   string `json:"id"`
+	Time string `json:"time"`
+	User string `json:"user"`
+	// "ad" when the account is one from Active Directory; empty for a local one.
+	Source string `json:"source,omitempty"`
 	Action string `json:"action"` // human-readable, e.g. "Quarantine pod"
 	Target string `json:"target,omitempty"`
 	Method string `json:"method"`

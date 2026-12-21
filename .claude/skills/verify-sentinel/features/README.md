@@ -36,6 +36,7 @@ Each feature file has an H1, one paragraph on what the user sees, and four H2 se
 | [network-policy.md](network-policy.md) | Network Policy: Cilium and Kubernetes policies in one list, a form for each | `np-create` on 2026-11-30, when this map was made. The other sub-features were driven by hand the same day, before these recipes existed. |
 | [security-events.md](security-events.md) | Security Events: what Tetragon and Cilium report, live | `ev-list` on 2026-11-30. |
 | [users-and-access.md](users-and-access.md) | Users: accounts limited to namespaces | `access-limited` through the API on 2026-11-30. The page was not driven. |
+| [active-directory.md](active-directory.md) | Active Directory: sign-in with AD accounts, a role per account or per group | Every sub-feature through the page on 2026-12-21, against a Windows Server 2019 domain controller. |
 
 ## Not mapped yet
 
