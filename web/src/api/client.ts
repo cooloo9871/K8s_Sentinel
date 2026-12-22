@@ -18,6 +18,8 @@ export const SESSION_ENDED = 'sentinel:session-ended'
 // looks to an EventSource: it cannot see the status code, so the session is
 // asked about instead.
 export const SESSION_CHECK = 'sentinel:session-check'
+// Fired when a change is refused because the audit log cannot be written.
+export const AUDIT_FULL = 'sentinel:audit-full'
 
 api.interceptors.response.use(
   (res) => res,
@@ -35,6 +37,11 @@ api.interceptors.response.use(
     // sign-in form is also a 401, and is that form's to report.
     if (err?.response?.status === 401 && !String(err?.config?.url ?? '').includes('/auth/login')) {
       window.dispatchEvent(new Event(SESSION_ENDED))
+    }
+    // Refused because the audit log has no room: every page that changes
+    // something can be answered so, and not every page shows why it failed.
+    if (err?.response?.status === 507 && detail) {
+      window.dispatchEvent(new CustomEvent(AUDIT_FULL, { detail }))
     }
     return Promise.reject(err)
   }
@@ -329,6 +336,17 @@ export const clusterApi = {
     api.get('/cluster/cidr').then((r) => r.data),
 }
 
+// One field an action changed. `before` is absent for a field that was not
+// there, `after` for one that no longer is.
+export interface AuditChange {
+  path: string
+  before?: string
+  after?: string
+  // For a field whose value is never recorded: only that it was set, changed
+  // or removed.
+  secret?: 'set' | 'changed' | 'removed'
+}
+
 export interface AuditEntry {
   id: string
   time: string
@@ -340,10 +358,47 @@ export interface AuditEntry {
   method: string
   path: string
   status: number
+  // What follows is not in an entry recorded before v0.96.
+  ip?: string
+  kind?: string
+  verb?: string
+  namespace?: string
+  name?: string
+  reason?: string
+  // How many times the same thing happened, and when it last did.
+  count?: number
+  until?: string
+  // What it changed is only in an entry asked for by ID, as is the thing
+  // whole, as YAML.
+  changes?: AuditChange[]
+  changesOmitted?: number
+  before?: string
+  after?: string
+  objects?: 'kept' | 'too large' | 'not read'
+}
+
+export interface AuditUsage {
+  bytes: number
+  free: number
+  total: number
+  // Why the log cannot take an entry now.
+  blocked?: string
+}
+
+export interface AuditList {
+  entries: AuditEntry[]
+  // Where the entries after these start; absent after the oldest.
+  next?: string
+  accounts: string[]
+  kinds: string[]
+  verbs: string[]
+  usage: AuditUsage
 }
 
 export const auditApi = {
-  list: (): Promise<AuditEntry[]> => api.get('/audit').then((r) => r.data ?? []),
+  list: (params: URLSearchParams): Promise<AuditList> => api.get('/audit', { params }).then((r) => r.data),
+  get: (id: string): Promise<AuditEntry> => api.get('/audit', { params: { id } }).then((r) => r.data),
+  exportURL: (params: URLSearchParams): string => withBase(`/api/audit/export?${params}`),
 }
 
 export const settingsApi = {
