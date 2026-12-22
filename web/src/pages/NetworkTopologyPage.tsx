@@ -20,6 +20,7 @@ import { ScopeFilter } from '../components/ScopeFilter'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { stillOnNetwork } from '../utils/quarantine'
 import { filterByTraffic, hideQuietDeleted, hideSystemNamespace, TRAFFIC_FILTERS, type TrafficFilter } from '../utils/topologyScope'
+import { matchesSearch } from '../utils/topologySearch'
 import { missingNodesMessage } from '../utils/ingestion'
 import { withBase } from '../utils/base'
 
@@ -40,6 +41,10 @@ interface TopologyNode {
     detail?: string
     hops?: { kind: string; name: string }[]
   }[]
+  // What the pod belongs to; absent on a pod nothing owns
+  workload?: { kind: string; name: string }
+  // The Services that select the pod
+  services?: string[]
   // Cut off from the network by Sentinel, container left running
   quarantined?: boolean
   // Whether Cilium has applied the quarantine yet; absent where unknown
@@ -155,7 +160,7 @@ function PodNode({ data }: { data: TopologyNode }) {
           alongside whichever network state the other corner is showing. */}
       {(data.criticalVulns ?? 0) > 0 && <IconBug size={12} className="absolute left-1 top-1 text-red-600" />}
       <div className="text-[10px] text-muted-foreground mb-0.5">{data.namespace}</div>
-      <div className="text-xs font-medium truncate max-w-[140px]" title={data.pod}>{data.pod}</div>
+      <div className="text-xs font-medium truncate max-w-[140px]" title={data.pod}>{data.workload?.name ?? data.pod}</div>
       <Handle type="source" position={Position.Right} className="!bg-primary" />
     </div>
   )
@@ -513,7 +518,7 @@ export function NetworkTopologyPage() {
 
   // Apply search filters and re-layout
   useEffect(() => {
-    const podQ = podSearch.trim().toLowerCase()
+    const podQ = podSearch.trim()
 
     const visibleEdges = rawEdges.filter(isVisibleEdge)
 
@@ -534,13 +539,7 @@ export function NetworkTopologyPage() {
       if (n.kind !== 'pod') return false
       if (nsFilter.length > 0 && !nsFilter.includes(n.namespace)) return false
       if (exposedOnly && !(n.exposures?.length)) return false
-      if (podQ) {
-        const nameMatch =
-          n.pod.toLowerCase().includes(podQ) ||
-          n.label.toLowerCase().includes(podQ)
-        if (!nameMatch) return false
-      }
-      return true
+      return matchesSearch(n, podQ)
     }
 
     // When no filter is active, all pods are primary
@@ -669,12 +668,12 @@ export function NetworkTopologyPage() {
   }, [hoverId, hoverEdgeId, selectedNode, setEdges, setNodes])
 
   const matchCount = useMemo(() => {
-    const podQ = podSearch.trim().toLowerCase()
+    const podQ = podSearch.trim()
     if (nsFilter.length === 0 && !podQ) return null
     return rawNodes.filter(n =>
       n.kind === 'pod' &&
       (nsFilter.length === 0 || nsFilter.includes(n.namespace)) &&
-      (!podQ || n.pod.toLowerCase().includes(podQ) || n.label.toLowerCase().includes(podQ))
+      matchesSearch(n, podQ)
     ).length
   }, [rawNodes, nsFilter, podSearch])
 
@@ -753,10 +752,10 @@ export function NetworkTopologyPage() {
         <div className="relative">
           <IconSearch size={14} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-muted-foreground" />
           <Input
-            placeholder="Pod name..."
+            placeholder="Pod, workload, Service..."
             value={podSearch}
             onChange={e => setPodSearch(e.target.value)}
-            className="h-8 w-44 pl-8 text-sm"
+            className="h-8 w-52 pl-8 text-sm"
           />
         </div>
         {/* Four toggles took more of the bar than the filters they sit beside, so
@@ -1018,6 +1017,15 @@ export function NetworkTopologyPage() {
                           <span className="text-muted-foreground">Pod</span>
                           <div className="mt-0.5 font-mono font-medium break-all">{selectedNode.label}</div>
                         </div>
+                        {selectedNode.workload && (
+                          <div>
+                            <span className="text-muted-foreground">Workload</span>
+                            <div className="mt-0.5 break-all">
+                              {selectedNode.workload.kind}{' '}
+                              <span className="font-mono font-medium">{selectedNode.workload.name}</span>
+                            </div>
+                          </div>
+                        )}
                         <div>
                           <span className="text-muted-foreground">Namespace</span>
                           <div className="mt-0.5 font-mono">{selectedNode.namespace}</div>
@@ -1036,24 +1044,15 @@ export function NetworkTopologyPage() {
                                 <span className="ml-1">· {selectedNode.exposures.length} ways in</span>
                               )}
                             </span>
-                            {/* Said out loud because the heading alone reads as
-                                "how the traffic you are looking at arrived", and
-                                it is not that: it is every way in from outside,
-                                read from configuration. A ClusterIP Service is
-                                absent on purpose — it is not reachable from
-                                outside — which looks like an omission until this
-                                line says otherwise. */}
-                            <p className="mt-0.5 text-[10px] leading-snug text-muted-foreground">
-                              Ways in from outside the cluster, read from configuration rather than
-                              from traffic. A ClusterIP Service is not one of them.
-                            </p>
                             <div className="mt-1.5 flex flex-col gap-1">
                               {/* The path as a chain, outermost first, each hop
                                   naming a Kubernetes object — those are what an
                                   operator edits to close the path, and a single
                                   joined-up line read as prose and could not be
                                   acted on. Two lines per hop rather than columns,
-                                  so a long namespace/name is not squeezed. */}
+                                  so a long namespace/name is not squeezed. Every
+                                  kind of way in ends the same way, on the
+                                  workload this pod belongs to. */}
                               {selectedNode.exposures.map((x, i) => (
                                 <div key={i} className="rounded border border-amber-500/30 bg-amber-500/5 px-2.5 py-2">
                                   <span className="rounded bg-amber-500/15 px-1 py-0.5 text-[9px] font-medium uppercase text-amber-700">
@@ -1070,6 +1069,13 @@ export function NetworkTopologyPage() {
                                       <div className="break-all font-mono text-[11px]">{h.name}</div>
                                     </div>
                                   ))}
+                                  {selectedNode.workload && (
+                                    <div>
+                                      <div className="py-0.5 text-[11px] leading-none text-amber-600/70">↓</div>
+                                      <div className="text-[10px] text-muted-foreground">{selectedNode.workload.kind}</div>
+                                      <div className="break-all font-mono text-[11px]">{selectedNode.workload.name}</div>
+                                    </div>
+                                  )}
                                 </div>
                               ))}
                             </div>

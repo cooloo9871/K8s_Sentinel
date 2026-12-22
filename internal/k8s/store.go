@@ -119,6 +119,11 @@ type Store struct {
 	exposureData   map[string][]Exposure
 	exposureExpiry time.Time
 
+	// Which workload each pod belongs to: see CachedPodWorkloads.
+	workloadMu     sync.Mutex
+	workloadData   map[string]Workload
+	workloadExpiry time.Time
+
 	// Policy attribution cache (CNP selectors + pod labels), used to name the
 	// policy behind a denial Hubble could not correlate
 	attrMu     sync.RWMutex

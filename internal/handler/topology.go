@@ -26,6 +26,11 @@ type TopologyNode struct {
 	// rewritten on the way, so the UI can say the IP is not the client's.
 	ViaNode   string         `json:"viaNode,omitempty"`
 	Exposures []k8s.Exposure `json:"exposures,omitempty"` // static attack-surface paths (pod nodes only)
+	// What the pod belongs to, a Deployment or the like. Absent on a pod nothing
+	// owns, and on one that no longer exists.
+	Workload *k8s.Workload `json:"workload,omitempty"`
+	// The Services that select the pod, so it can be found by their names.
+	Services []string `json:"services,omitempty"`
 	// Cut off from the network by Sentinel. Its edges are all denials, so without
 	// saying so the graph shows a pod nothing can reach and gives no reason.
 	Quarantined bool `json:"quarantined,omitempty"`
@@ -584,9 +589,15 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 		k8sStore.PruneCiliumTopo(staleKeys)
 	}
 
+	workloads := k8sStore.CachedPodWorkloads(ctx)
+	services := k8sStore.PodServiceNames(ctx)
 	nodes := make([]TopologyNode, 0, len(nodeSet))
 	for _, n := range nodeSet {
 		if n.Kind == "pod" {
+			if w, ok := workloads[n.ID]; ok {
+				n.Workload = &w
+			}
+			n.Services = services[n.ID]
 			if exp := exposures[n.ID]; len(exp) > 0 {
 				n.Exposures = exp
 			}
