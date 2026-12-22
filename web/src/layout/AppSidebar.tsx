@@ -55,8 +55,6 @@ const GROUPS: NavGroup[] = [
     items: [
       { to: '/security/events', label: 'Security Events', area: 'events' },
       { to: '/security/admission', label: 'Admission Events', area: 'events' },
-      // Read-only records like the events above, not a setting.
-      { to: '/settings/audit', label: 'Audit Log', area: 'system', clusterOnly: true },
     ],
   },
   {
@@ -69,6 +67,7 @@ const GROUPS: NavGroup[] = [
       { to: '/settings/users', label: 'Users', area: 'system', clusterOnly: true },
       { to: '/settings/roles', label: 'Roles', area: 'system', clusterOnly: true },
       { to: '/settings/directory', label: 'Active Directory', area: 'system', clusterOnly: true },
+      { to: '/settings/audit', label: 'Audit Log', area: 'system', clusterOnly: true },
       { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true, first: true },
       { to: '/security/rsyslog', label: 'Syslog', area: 'notifications', clusterOnly: true },
       { to: '/settings/retention', label: 'Event Retention', area: 'system', clusterOnly: true, first: true },
