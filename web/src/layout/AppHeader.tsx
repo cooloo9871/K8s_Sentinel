@@ -42,6 +42,7 @@ const ROUTE_LABELS: Record<string, string> = {
   users: 'Users',
   roles: 'Roles',
   directory: 'Active Directory',
+  audit: 'Audit Log',
   quarantine: 'Quarantine',
   bindings: 'Bindings',
 }
@@ -68,10 +69,6 @@ const PATH_OVERRIDES: Record<string, { label: string; to?: string }[]> = {
   '/security/admission': [
     { label: 'Events' },
     { label: 'Admission Events' },
-  ],
-  '/settings/audit': [
-    { label: 'Events' },
-    { label: 'Audit Log' },
   ],
   '/network/topology': [
     { label: 'Network Topology' },
