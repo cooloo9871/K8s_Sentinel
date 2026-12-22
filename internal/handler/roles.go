@@ -70,6 +70,7 @@ func createRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
 		}
+		auditOf(r).target("", strings.TrimSpace(string(body.Name)))
 		if err := roles.Create(auth.RoleDef{Name: body.Name, Permissions: body.Permissions}); err != nil {
 			roleError(w, err)
 			return

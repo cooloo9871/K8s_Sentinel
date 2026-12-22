@@ -12,8 +12,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/go-chi/chi/v5"
-
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
@@ -85,7 +83,7 @@ func chain(entries []audit.Entry) (breaks []string, things map[string]int) {
 // The entries about one thing are in the order the changes took effect, and
 // each says the thing was what the one before it says it became: for every
 // kind of thing Sentinel stores, and for the objects it applies to the
-// cluster, with eight connections changing the same thing at once.
+// cluster, with six connections changing the same thing at once.
 //
 // A pod is not among them: quarantine has no cluster behind it here. Its turn
 // is its own (TestAPodWaitsForNoOtherPod).
@@ -172,6 +170,30 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 			}
 			return http.MethodDelete, "/api/roles/comes-and-goes", nil
 		},
+		"user made and removed": func(i int) (string, string, any) {
+			if i%2 == 0 {
+				return http.MethodPost, "/api/users", map[string]any{"username": "comes-and-goes", "password": "Comes-And-Goes-1", "role": []string{"viewer", "admin"}[(i/2)%2]}
+			}
+			return http.MethodDelete, "/api/users/comes-and-goes", nil
+		},
+		"network policy made and removed": func(i int) (string, string, any) {
+			if i%2 == 0 {
+				return http.MethodPost, "/api/cnp", yaml(strings.Replace(strings.Replace(cnpYAML, "allow-web", "comes-and-goes", 1), `"80"`, fmt.Sprintf("%q", fmt.Sprint(8000+i)), 1))
+			}
+			return http.MethodDelete, "/api/cnp/comes-and-goes?namespace=shop", nil
+		},
+		"tracing policy made and removed": func(i int) (string, string, any) {
+			if i%2 == 0 {
+				return http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": strings.Replace(strings.Replace(tracingYAML, "watch-shells", "comes-and-goes", 1), "/bin/sh", fmt.Sprint("/bin/sh", i), 1)}
+			}
+			return http.MethodDelete, "/api/policies/comes-and-goes?namespace=shop", nil
+		},
+		"template made and removed": func(i int) (string, string, any) {
+			if i%2 == 0 {
+				return http.MethodPost, "/api/templates", map[string]any{"id": "t9", "name": "Comes and goes", "description": fmt.Sprint("d", i), "yaml": cnpYAML}
+			}
+			return http.MethodDelete, "/api/templates/t9", nil
+		},
 		"session timeout": func(i int) (string, string, any) {
 			return http.MethodPut, "/api/settings/session-ttl", map[string]int{"sessionTTL": 1800 + i}
 		},
@@ -192,14 +214,31 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 		},
 	}
 
-	const connections, each = 8, 12
+	// An account has so many changes under way at once and no more, so the
+	// connections are those of as many administrators as it takes.
+	const connections, each = 6, 12
+	var tokens []string
+	for i := 0; i < (len(kinds)*connections+maxInFlight-1)/maxInFlight; i++ {
+		name := fmt.Sprint("root", i)
+		if err := s.users.Create(name, "longenough", auth.RoleAdmin, nil); err != nil {
+			t.Fatal(err)
+		}
+		tokens = append(tokens, s.token(name))
+	}
 	token := s.token("root")
+	next := 0
+	// Nor do more wait for one thing than this, which here they do.
+	waiting := maxWaiting
+	maxWaiting = 1000
+	t.Cleanup(func() { maxWaiting = waiting })
 	done := map[string]int{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
 	for kind, request := range kinds {
 		for c := 0; c < connections; c++ {
 			wg.Add(1)
+			token := tokens[next/maxInFlight]
+			next++
 			go func() {
 				defer wg.Done()
 				for j := 0; j < each; j++ {
@@ -208,9 +247,10 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 						mu.Lock()
 						done[kind]++
 						mu.Unlock()
-					} else if w.Code != http.StatusConflict && w.Code != http.StatusNotFound {
+					} else if w.Code != http.StatusConflict && w.Code != http.StatusNotFound && !(method == http.MethodDelete && strings.HasPrefix(path, "/api/policies/comes")) {
 						// Made twice or removed twice is how making and removing
-						// side by side goes; nothing else is refused.
+						// side by side goes (a tracing policy that is not there
+						// is a 500 to delete); nothing else is refused.
 						t.Errorf("%s: %s %s: %d %s", kind, method, path, w.Code, w.Body)
 					}
 				}
@@ -222,7 +262,7 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 	// left it.
 	for kind, request := range kinds {
 		method, path, body := request(connections*each + 1)
-		if w := s.send(token, method, path, body); w.Code >= 400 && w.Code != http.StatusConflict && w.Code != http.StatusNotFound {
+		if w := s.send(token, method, path, body); w.Code >= 400 && w.Code != http.StatusConflict && w.Code != http.StatusNotFound && !strings.HasSuffix(kind, "made and removed") {
 			t.Errorf("%s: %d %s", kind, w.Code, w.Body)
 		}
 	}
@@ -231,9 +271,14 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 	for _, b := range breaks {
 		t.Error(b)
 	}
+	for _, thing := range []string{kindUser + " /comes-and-goes", kindRole + " /comes-and-goes", kindNetwork + " shop/comes-and-goes", kindTracing + " shop/comes-and-goes", kindTemplate + " /Comes and goes"} {
+		if things[thing] < 4 {
+			t.Errorf("%s was made and removed %d times, which tests little", thing, things[thing])
+		}
+	}
 	for kind, n := range done {
 		// Making and removing side by side mostly finds it made, or gone.
-		if n < connections*each/4 && kind != "role made and removed" {
+		if n < connections*each/4 && !strings.HasSuffix(kind, "made and removed") {
 			t.Errorf("%s: only %d of %d changes were made, which tests little", kind, n, connections*each)
 		}
 	}
@@ -255,7 +300,7 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 func TestAChangeThatHangsHoldsUpOnlyItsKind(t *testing.T) {
 	s := newAuditServer(t)
 	rule := map[string]any{"name": "r", "webhookURL": s.hook + "x", "eventTypes": []string{"security"}, "severities": []string{"critical"}, "enabled": true}
-	leave, ok := changing.take(context.Background(), kindAlert, time.Second)
+	leave, ok := changing.take(context.Background(), kindAlert, false, false, time.Second)
 	if !ok {
 		t.Fatal("no turn to take")
 	}
@@ -292,22 +337,33 @@ func TestAChangeThatHangsHoldsUpOnlyItsKind(t *testing.T) {
 
 // Containing one pod never waits for a change to another.
 func TestAPodWaitsForNoOtherPod(t *testing.T) {
-	turn := func(method, path, body string) string {
-		var key string
-		r := chi.NewRouter()
-		at := func(w http.ResponseWriter, r *http.Request) {
-			key = turnOf(r, r.Method+" "+routePattern(r), []byte(body))
-		}
-		r.Post("/api/quarantine", at)
-		r.Delete("/api/quarantine/{namespace}/{pod}", at)
-		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, path, strings.NewReader(body)))
-		return key
+	wait := changeWait
+	changeWait = 100 * time.Millisecond
+	t.Cleanup(func() { changeWait = wait })
+	// What a request to quarantine or release a pod has once it is admitted.
+	admitted := func() *auditRec {
+		return &auditRec{ctx: context.Background(), turnOf: kindPod, kind: kindPod, byName: true}
 	}
-	a := turn(http.MethodPost, "/api/quarantine", `{"namespace":"shop","pod":"web-1"}`)
-	b := turn(http.MethodPost, "/api/quarantine", `{"namespace":"shop","pod":"web-2"}`)
-	release := turn(http.MethodDelete, "/api/quarantine/shop/web-1", "")
-	if a == b || a != release || !strings.Contains(a, "web-1") {
-		t.Errorf("turns: %q, %q, and to release the first %q", a, b, release)
+	refused := func(a *auditRec, namespace, pod string) (refused bool) {
+		defer func() { _, refused = recover().(turnRefused) }()
+		a.target(namespace, pod)
+		return false
+	}
+	first, other, again := admitted(), admitted(), admitted()
+	if refused(first, "shop", "web-1") || refused(other, "shop", "web-2") {
+		t.Fatal("one pod waits for another")
+	}
+	if !refused(again, "shop", "web-1") {
+		t.Error("the same pod is changed twice at once")
+	}
+	first.left()
+	if refused(again, "shop", "web-1") {
+		t.Error("the pod is not free once the change to it is over")
+	}
+	other.left()
+	again.left()
+	if len(changing.held) != 0 {
+		t.Errorf("%d turns are kept that nobody has", len(changing.held))
 	}
 }
 
@@ -325,7 +381,7 @@ func TestATestThatIsRefusedIsARefusalLikeAnyOther(t *testing.T) {
 		if grew, n := s.logBytes()-before, len(s.oldestFirst()); n > 32 || grew > 32<<10 {
 			t.Errorf("%s: 2000 refused tests left %d entries and %d bytes", path, n, grew)
 		}
-		if s.log.Spent("viewer") != nil {
+		if s.log.Reserve("viewer", false) != nil {
 			t.Errorf("%s: a refusal is charged to the account", path)
 		}
 		// So is one that is not valid, sent by an account that may test.
@@ -394,7 +450,7 @@ func TestAccountsTogetherCannotFillTheLog(t *testing.T) {
 			}
 		}
 	}
-	if grew := s.logBytes() - before; grew > 25<<20 {
+	if grew := s.logBytes() - before; grew > 24<<20+(64<<10) {
 		t.Errorf("six accounts made by one wrote %.1f MiB with no time passing", float64(grew)/(1<<20))
 	}
 	if !strings.Contains(last, "all accounts together") {

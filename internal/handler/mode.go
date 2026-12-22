@@ -34,6 +34,7 @@ func setMode(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Only Monitoring can be set for all policies at once. Set Protect on each policy."})
 			return
 		}
+		auditOf(r).turn()
 		// Which policies this changes: the ones that were not in Monitoring.
 		was, now := map[string]string{}, map[string]string{}
 		if records, err := store.List(r.Context()); err == nil {

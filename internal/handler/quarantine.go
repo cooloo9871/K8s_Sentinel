@@ -30,10 +30,10 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "namespace and pod are required")
 			return
 		}
-		auditOf(r).target(body.Namespace, body.Pod)
 		if refuseOutside(w, r, body.Namespace) {
 			return
 		}
+		auditOf(r).target(body.Namespace, body.Pod)
 		if err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username); err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
@@ -46,10 +46,10 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 func releasePod(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ns, pod := chi.URLParam(r, "namespace"), chi.URLParam(r, "pod")
-		auditOf(r).target(ns, pod)
 		if refuseOutside(w, r, ns) {
 			return
 		}
+		auditOf(r).target(ns, pod)
 		if err := store.Release(r.Context(), ns, pod); err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())

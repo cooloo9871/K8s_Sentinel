@@ -34,6 +34,7 @@ func setSecurityRetention(store *security.Store) http.HandlerFunc {
 			return
 		}
 		a := auditOf(r)
+		a.turn()
 		a.target("", "Security events")
 		a.was(store.GetRetention())
 		store.SetRetention(cfg)
@@ -64,6 +65,7 @@ func setAdmissionRetention(store *admission.Store) http.HandlerFunc {
 			return
 		}
 		a := auditOf(r)
+		a.turn()
 		a.target("", "Admission events")
 		a.was(store.GetRetention())
 		store.SetRetention(cfg)

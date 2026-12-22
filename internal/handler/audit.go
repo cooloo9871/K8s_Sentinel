@@ -5,18 +5,19 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"reflect"
 	"regexp"
 	"strings"
-	"sync"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
 // What the middleware reads of a request's body, to name what a request that
@@ -40,7 +41,7 @@ var stillAllowed = map[string]string{
 
 // cannotWait are the ones among them that an account may still do when it has
 // written more to the log than one account may, or all accounts together have
-// (see audit.Store.Spent). The
+// (see audit.Store.Reserve). The
 // others are allowed on a full volume because they free room on it, which is
 // no reason to let an account past its budget.
 var cannotWait = map[string]bool{
@@ -81,9 +82,13 @@ func whenTheLogCannotBeWritten(route string) (refuse bool) {
 // is held until the entry is written (see statusRecorder).
 //
 // gated are the routes that have logGate in front of them, after their
-// permission checks: on those a refusal because of the log is the gate's to
-// give, so that an account that may not do the thing anyway is told that. On
-// any other route it is given here, before anything else.
+// permission checks: on those the request is admitted there, so that an
+// account that may not do the thing anyway is told that and waits for nobody.
+// On any other route it is admitted here.
+//
+// What is done here, before any check, is what costs nothing to refuse: an
+// account's requests under way are counted, and a body longer than the route
+// takes is refused by its length, unread.
 func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,65 +96,100 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 				next.ServeHTTP(w, r)
 				return
 			}
-			if _, reads := unauditedWrites[r.Method+" "+routePattern(r)]; reads {
+			route := r.Method + " " + routePattern(r)
+			user := usernameFromCtx(r)
+			if _, reads := unauditedWrites[route]; reads {
+				// Nothing to record, but it has a body, and is held to what a
+				// change is: so many at once, and so long.
+				if !inFlight.enter(user) {
+					writeError(w, http.StatusTooManyRequests, tooManyAtOnce)
+					return
+				}
+				defer inFlight.leave(user)
+				if r.ContentLength > maxManifestBody {
+					writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", maxManifestBody>>10))
+					return
+				}
+				r.Body = http.MaxBytesReader(w, r.Body, maxManifestBody)
 				next.ServeHTTP(w, r)
 				return
-			}
-
-			// The start of the body is kept so the target can be read from it
-			// (a create names its subject in the body, not the URL) and the
-			// handler still gets all of it.
-			var body []byte
-			if r.Body != nil {
-				body, _ = io.ReadAll(io.LimitReader(r.Body, auditPeek+1))
-				r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
 			}
 
 			detail := &auditRec{}
 			r = r.WithContext(context.WithValue(r.Context(), auditKey{}, detail))
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
-			route := r.Method + " " + routePattern(r)
-			// The change and the writing of its entry are one turn: see changing.
-			detail.enter = func() bool {
-				key := turnOf(r, route, body)
-				if key == "" || detail.leave != nil {
-					return true
-				}
-				leave, ok := changing.take(r.Context(), key, changeWait)
-				detail.leave = leave
-				return ok
-			}
+			var body []byte
+			flying := false
 			// A handler that panics has failed, and that is recorded too.
 			defer func() {
 				p := recover()
+				if _, busy := p.(turnRefused); busy {
+					writeError(rec, http.StatusServiceUnavailable, stillChanging)
+					p = nil
+				}
 				if p != nil {
 					rec.status = http.StatusInternalServerError
 				}
-				store.Record(auditEntry(r, routePattern(r), body, rec, detail))
+				if detail.turnOf != "" && !detail.taken && rec.status < 400 {
+					unturned(route)
+				}
+				e := auditEntry(r, routePattern(r), body, rec, detail)
+				e.Reserved, e.Apart = detail.reserved, detail.always
+				store.Record(e)
 				detail.left()
+				if flying {
+					inFlight.leave(user)
+				}
 				if p != nil {
 					panic(p)
 				}
 				rec.release()
 			}()
-			var refusal *logRefusal
-			if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(route) {
-				refusal = &logRefusal{http.StatusInsufficientStorage, "The audit log cannot be written (" + err.Error() + "), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume."}
-			} else if err := store.Spent(usernameFromCtx(r)); errors.Is(err, audit.ErrCeiling) && !cannotWait[route] {
-				refusal = &logRefusal{http.StatusTooManyRequests, "More changes have been made, by all accounts together, than the audit log takes in so short a time. Try again in a few minutes."}
-			} else if err != nil && !cannotWait[route] {
-				refusal = &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
-			}
-			if refusal != nil && !gated[route] {
-				writeError(rec, refusal.status, refusal.message)
+			// Before anything of the request is read or waited for: an account
+			// has a handful of changes under way at most.
+			if flying = inFlight.enter(user); !flying {
+				writeError(rec, http.StatusTooManyRequests, tooManyAtOnce)
 				return
 			}
-			if refusal != nil {
-				r = r.WithContext(context.WithValue(r.Context(), logRefusalKey{}, refusal))
-			}
-			if !gated[route] && !detail.enter() {
-				writeError(rec, http.StatusServiceUnavailable, stillChanging)
+			limit := bodyLimit(route)
+			if r.ContentLength > limit {
+				writeError(rec, http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", limit>>10))
 				return
+			}
+			// The start of the body is kept so the target can be read from it
+			// (a create names its subject in the body, not the URL) and the
+			// handler still gets all of it, up to what the route takes.
+			if r.Body != nil {
+				r.Body = http.MaxBytesReader(w, r.Body, limit)
+				body, _ = io.ReadAll(io.LimitReader(r.Body, auditPeek+1))
+				r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
+			}
+			detail.admit = func() *logRefusal {
+				if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(route) {
+					return &logRefusal{http.StatusInsufficientStorage, "The audit log cannot be written (" + err.Error() + "), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume."}
+				}
+				always := takesAway[route] && administers(r)
+				if !cannotWait[route] {
+					// Room for its entry is set aside now, so that however many
+					// requests are under way at once they cannot together
+					// write more than there is room for.
+					if err := store.Reserve(user, always); errors.Is(err, audit.ErrCeiling) {
+						return &logRefusal{http.StatusTooManyRequests, "More changes have been made, by all accounts together, than the audit log takes in so short a time. Try again in a few minutes."}
+					} else if err != nil {
+						return &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
+					}
+					detail.reserved = true
+				}
+				if !detail.enter(r.Context(), route, always) {
+					return &logRefusal{http.StatusServiceUnavailable, stillChanging}
+				}
+				return nil
+			}
+			if !gated[route] {
+				if refusal := detail.admit(); refusal != nil {
+					writeError(rec, refusal.status, refusal.message)
+					return
+				}
 			}
 			next.ServeHTTP(rec, r)
 		})
@@ -162,104 +202,131 @@ type logRefusal struct {
 	message string
 }
 
-type logRefusalKey struct{}
-
-// logGate is where a request that the audit log cannot take is refused. It
-// goes last among the checks of a group of routes, so that the account's role
-// and namespaces have had their say first: an account that may not do the
-// thing is told so (403), whatever the state of the log.
+// logGate is where a request is admitted: where it is refused if the audit
+// log cannot take its entry, and room for the entry is set aside. It goes last among the checks of a group of
+// routes, so that the account's role and namespaces have had their say first:
+// an account that may not do the thing is told so (403), whatever the state of
+// the log, and waits for nobody.
 func logGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if refusal, ok := r.Context().Value(logRefusalKey{}).(*logRefusal); ok {
-			writeError(w, refusal.status, refusal.message)
-			return
-		}
-		// Its turn is taken here, after the checks, so that a request that is
-		// refused anyway waits for nobody.
-		if a := auditOf(r); a.enter != nil && !a.enter() {
-			writeError(w, http.StatusServiceUnavailable, stillChanging)
-			return
+		if a := auditOf(r); a.admit != nil {
+			if refusal := a.admit(); refusal != nil {
+				writeError(w, refusal.status, refusal.message)
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
 }
 
-// changing gives each change its turn: for the things of one kind, a change
-// and the writing of its entry are done before the next change is begun. So
-// the entries about a thing are in the order the changes took effect, and each
-// says the thing was, before, what the entry before it says it became.
+// takesAway is how an administrator takes from an account the means to do
+// harm: by deleting it, giving it another role, or setting its password. For
+// an account that manages the accounts of the whole cluster these are not
+// refused because all accounts together have written too much, nor because
+// too many wait for the same turn. They are recorded like any change, and
+// refused like any when the volume is full.
+var takesAway = map[string]bool{
+	"DELETE /api/users/{username}":       true,
+	"PUT /api/users/{username}/role":     true,
+	"PUT /api/users/{username}/password": true,
+}
+
+// administers reports whether the account manages the accounts of the whole
+// cluster.
+func administers(r *http.Request) bool {
+	c := claimsFromCtx(r)
+	return c != nil && len(c.Namespaces) == 0 && can(r, auth.AreaSystem, auth.LevelManage)
+}
+
+const tooManyAtOnce = "This account has too many changes under way at once. Try again when they are done."
+
+// What the body of a request that changes something may be. One that carries a
+// manifest is larger than any other; a manifest the cluster would take is
+// well under this.
+const (
+	maxBody         = 256 << 10
+	maxManifestBody = 2 << 20
+)
+
+var carriesManifest = map[string]bool{kindTracing: true, kindTemplate: true, kindNetwork: true, kindAdmission: true, kindBinding: true}
+
+func bodyLimit(route string) int64 {
+	if spec, ok := auditRoutes[route]; ok && !carriesManifest[spec.kind] {
+		return maxBody
+	}
+	return maxManifestBody
+}
+
+// thingsOf are the kinds whose things each have a turn of their own (see
+// changing), and whether a thing is known by its name (true) or by an ID.
+var thingsOf = map[string]bool{
+	kindTracing: true, kindNetwork: true, kindAdmission: true, kindBinding: true,
+	kindUser: true, kindRole: true, kindPod: true,
+	kindTemplate: false, kindRegistry: false, kindAlert: false, kindSyslog: false,
+}
+
+// everyThing are the routes that change every thing of such a kind at once.
+var everyThing = map[string]bool{"PUT /api/mode": true}
+
+// turnRefused is what a handler is stopped with when its turn is not free in
+// time: see auditRec.on.
+type turnRefused struct{}
+
+// unturned is told of a change that was made without its turn, which no
+// handler should do.
+var unturned = func(route string) { log.Printf("audit: %s changed something without taking its turn", route) }
+
+// enter works out whose turn the request will take: the setting's that the
+// route changes; or the kind's, alone when the route changes every thing of
+// the kind and shared when it changes one, and then that thing's. It is not
+// taken yet. The handler takes it once it has found the request well-formed,
+// just before it reads what it is about to change: see on and turn. So a
+// request that is refused for what it says waits for nobody.
 //
-// A turn is a kind's and not one thing's, because a thing is not known by one
-// name to every route (a rule is made by its name and changed by its ID) and
-// some routes change every thing of a kind at once. A pod is the exception:
-// each has a turn of its own, so that containing one never waits for another.
-// A test changes nothing and takes no turn.
-//
-// This orders what is changed through this Sentinel. What something else
-// changes in the cluster (kubectl, another replica) takes no turn here: see
-// audit.Entry.ResourceVersion.
-var changing = &turns{held: map[string]*turn{}}
-
-// How long a change waits for its turn before it is refused instead. A change
-// that hangs (a cluster that does not answer) holds up the next of its kind
-// for this long and no longer.
-var changeWait = 30 * time.Second
-
-const stillChanging = "Another change of the same kind is still being carried out. Try again shortly."
-
-type turns struct {
-	mu   sync.Mutex
-	held map[string]*turn
-}
-
-type turn struct {
-	one   chan struct{}
-	users int
-}
-
-// take waits for the turn of a key, and gives back how to give it up.
-func (t *turns) take(ctx context.Context, key string, wait time.Duration) (leave func(), ok bool) {
-	t.mu.Lock()
-	h := t.held[key]
-	if h == nil {
-		h = &turn{one: make(chan struct{}, 1)}
-		t.held[key] = h
-	}
-	h.users++
-	t.mu.Unlock()
-	forget := func() {
-		t.mu.Lock()
-		if h.users--; h.users == 0 {
-			delete(t.held, key)
-		}
-		t.mu.Unlock()
-	}
-	timer := time.NewTimer(wait)
-	defer timer.Stop()
-	select {
-	case h.one <- struct{}{}:
-		return func() { <-h.one; forget() }, true
-	case <-ctx.Done():
-	case <-timer.C:
-	}
-	forget()
-	return nil, false
-}
-
-// turnOf is whose turn a request waits for; "" when it needs none.
-func turnOf(r *http.Request, route string, body []byte) string {
+// A route that is not in auditRoutes says nothing of what it changes, and
+// takes a turn of its own here.
+func (a *auditRec) enter(ctx context.Context, route string, always bool) bool {
+	a.ctx, a.always = ctx, always
 	spec, ok := auditRoutes[route]
+	byName, things := thingsOf[spec.kind]
 	switch {
 	case !ok:
-		return route
+		return a.take(route, false)
 	case spec.verb == verbTest:
-		return ""
-	case spec.kind == kindPod:
-		namespace, name := auditTarget(r, body)
-		return spec.kind + "\x00" + namespace + "\x00" + name
+	case !things:
+		a.turnOf, a.alone = route, true
+	case everyThing[route]:
+		a.turnOf, a.alone = spec.kind, true
+	default:
+		a.turnOf, a.kind, a.byName = spec.kind, spec.kind, byName
 	}
-	return spec.kind
+	return true
 }
+
+func (a *auditRec) take(key string, shared bool) bool {
+	leave, ok := changing.take(a.ctx, key, shared, a.always, changeWait)
+	if ok {
+		a.leave = append(a.leave, leave)
+	}
+	return ok
+}
+
+// on takes the request's turn, for the thing it changes. A handler says it
+// before it reads the thing as it is: by naming it (target) where a thing is
+// known by its name, by its ID where it is known by that. When the turn is
+// not free in time the request ends here, refused.
+func (a *auditRec) on(thing string) {
+	if a.turnOf == "" || a.taken {
+		return
+	}
+	if !a.take(a.turnOf, !a.alone) || !a.alone && !a.take(thingKey(a.kind, thing), false) {
+		panic(turnRefused{})
+	}
+	a.taken = true
+}
+
+// turn is on for a request that changes a setting, or every thing of a kind.
+func (a *auditRec) turn() { a.on("") }
 
 // gatedRoutes are the routes of a router that have logGate in front of them.
 func gatedRoutes(r chi.Routes) map[string]bool {
@@ -300,10 +367,21 @@ type auditRec struct {
 	outbound bool
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
-	// enter takes the request's turn among the changes of its kind, and leave
-	// gives it up: see changing.
-	enter func() bool
-	leave func()
+	// admit is what the gate asks before the handler runs: see logGate.
+	admit func() *logRefusal
+	// Room for the entry was set aside: see audit.Store.Reserve.
+	reserved bool
+	// Whose turn the request takes, and whether alone; of what kind its
+	// thing is and whether naming it takes the turn; whether it is taken; and
+	// the turns it has, to give up. See enter and on.
+	turnOf string
+	alone  bool
+	kind   string
+	byName bool
+	taken  bool
+	leave  []func()
+	ctx    context.Context
+	always bool
 }
 
 type auditKey struct{}
@@ -320,6 +398,9 @@ func auditOf(r *http.Request) *auditRec {
 // target names the thing acted on; namespace is "" for what has none.
 func (a *auditRec) target(namespace, name string) {
 	a.namespace, a.name, a.named = namespace, name, true
+	if a.byName {
+		a.on(namespace + "/" + name)
+	}
 }
 
 // was is the thing as it was before the request, and now as it is after.
@@ -342,12 +423,12 @@ func (a *auditRec) nowManifest(raw string) {
 	a.version = audit.ResourceVersion(raw)
 }
 
-// left gives up the turn the request took, if it took one.
+// left gives up the turns the request took, the last first.
 func (a *auditRec) left() {
-	if a.leave != nil {
-		a.leave()
-		a.leave = nil
+	for i := len(a.leave) - 1; i >= 0; i-- {
+		a.leave[i]()
 	}
+	a.leave = nil
 }
 
 // cause is the error a request failed with, when it is one the cluster, a

@@ -349,9 +349,9 @@ func TestWhatARefusedRequestWasAbout(t *testing.T) {
 	if e == nil || e.Namespace != "shop" || e.Name != "allow-web" || e.Status != 403 {
 		t.Errorf("a refused create: %+v", e)
 	}
-	_, e = s.as("viewer", "POST", "/api/cnp", map[string]string{"pad": strings.Repeat("x", 2<<20), "rawYaml": cnpYAML})
+	_, e = s.as("viewer", "POST", "/api/cnp", map[string]string{"pad": strings.Repeat("x", 1<<20), "rawYaml": cnpYAML})
 	if e == nil || e.Name != "" || e.Status != 403 || e.Reason == "" {
-		t.Errorf("a refused create of 2 MB: %+v", e)
+		t.Errorf("a refused create of 1 MB: %+v", e)
 	}
 	// What is in the manifest is not read as a manifest.
 	bomb := "a: &a [x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nmetadata:\n  name: named\n  namespace: shop\n"

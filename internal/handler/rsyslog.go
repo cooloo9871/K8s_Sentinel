@@ -72,6 +72,7 @@ func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 		}
 		cfg.ID = fmt.Sprintf("rsyslog-%d", time.Now().UnixMilli())
 		auditOf(r).target("", cfg.Name)
+		auditOf(r).on(cfg.ID)
 		if err := store.Create(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
@@ -96,6 +97,7 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 			return
 		}
 		cfg.ID = id
+		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).was(old)
 		}
@@ -114,6 +116,7 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 func deleteRsyslog(store *rsyslog.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).target("", old.Name)
 			auditOf(r).was(old)

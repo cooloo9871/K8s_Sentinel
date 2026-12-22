@@ -42,10 +42,10 @@ func directorySignIn(users *auth.UserStore, directory Directory, username, passw
 		log.Printf("auth: Active Directory sign-in of %q refused: %v", username, err)
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
 	}
-	// A sign-in can change the account, so it takes its turn among the changes
-	// of accounts, from here until its entry is written: see changing.
-	var free bool
-	if detail.leave, free = changing.take(context.Background(), kindUser, changeWait); !free {
+	// A sign-in can change the account, so it takes the account's turn, from
+	// here until its entry is written: see changing.
+	detail.ctx = context.Background()
+	if !detail.take(kindUser, true) || !detail.take(thingKey(kindUser, "/"+du.Username), false) {
 		return auth.User{}, http.StatusServiceUnavailable, stillChanging
 	}
 	// What was typed was not a local account's name, but the account it
@@ -95,6 +95,7 @@ func addDirectoryUser(w http.ResponseWriter, r *http.Request, users *auth.UserSt
 		http.Error(w, fmt.Sprintf("Active Directory has no account named %q", username), http.StatusNotFound)
 		return
 	}
+	auditOf(r).target("", du.Username)
 	if !onRole(roles, role, func() { err = users.AddDirectoryUser(du.Username, role, namespaces) }) {
 		http.Error(w, fmt.Sprintf("there is no role named %q", role), http.StatusBadRequest)
 		return
@@ -170,6 +171,7 @@ func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, use
 		}
 		// From the check that each mapping's role exists to the save, no role
 		// is deleted.
+		auditOf(r).turn()
 		roleUse.Lock()
 		auditOf(r).was(store.Get())
 		c, err := cleanDirectoryConfig(body, roles)

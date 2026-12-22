@@ -73,6 +73,7 @@ func createTemplate(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditOf(r).target("", t.Name)
+		auditOf(r).on(t.ID)
 		if !store.Templates.Add(t) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "a template with this id already exists"})
 			return
@@ -91,6 +92,7 @@ func updateTemplate(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		t.ID = id
+		auditOf(r).on(id)
 		// Both what it is and what it would become are the account's to manage.
 		old, found := store.Templates.Get(id)
 		if !found {
@@ -119,6 +121,7 @@ func updateTemplate(store *k8s.Store) http.HandlerFunc {
 func deleteTemplate(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		auditOf(r).on(id)
 		old, found := store.Templates.Get(id)
 		if found {
 			auditOf(r).target("", old.Name)

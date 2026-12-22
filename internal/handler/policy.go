@@ -84,6 +84,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 		// a workload, so a second "Create Policy" swapped a tuned, enforcing
 		// policy for a new monitoring one.
 		if name, ns, ok := newPolicyIdentity(req); ok {
+			auditOf(r).target(ns, name)
 			if _, err := store.Get(r.Context(), name, ns); err == nil {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": fmt.Sprintf(
 					"a policy named %q already exists; open it to edit it, or choose another name", name)})

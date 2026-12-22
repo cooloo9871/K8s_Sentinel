@@ -103,7 +103,7 @@ func New(cfg Config) http.Handler {
 		// the forms need to offer choices. Each of these answers with what is in
 		// the account's namespaces; see scope.go.
 		r.Get("/api/auth/me", meHandler(cfg.Users))
-		r.Put("/api/users/{username}/password", changePasswordHandler(cfg.Users, cfg.Secret))
+		r.With(ownOrAdministered, logGate).Put("/api/users/{username}/password", changePasswordHandler(cfg.Users, cfg.Secret))
 		r.Get("/api/namespaces", listNamespaces(cfg.Store))
 		r.Get("/api/pods/{namespace}/{pod}/labels", getPodLabels(cfg.Store))
 		r.Post("/api/selector-preview", selectorPreview(cfg.Store))

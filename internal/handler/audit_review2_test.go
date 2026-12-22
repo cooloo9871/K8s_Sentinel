@@ -531,12 +531,6 @@ func TestTheRoleIsAskedBeforeTheLog(t *testing.T) {
 		root, _ := s.as("root", method, path, map[string]string{})
 		_, allowed := stillAllowed[route]
 		switch {
-		case route == "PUT /api/users/{username}/password":
-			// Open to every account for its own password: it has no role to
-			// ask, and is refused for the log's sake at once.
-			if viewer.Code != http.StatusInsufficientStorage {
-				t.Errorf("%s as the viewer: %d", route, viewer.Code)
-			}
 		case viewer.Code != http.StatusForbidden:
 			t.Errorf("%s as an account that may not: %d %s, want 403", route, viewer.Code, viewer.Body)
 		case allowed && root.Code == http.StatusInsufficientStorage:

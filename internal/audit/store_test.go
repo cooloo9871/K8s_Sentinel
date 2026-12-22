@@ -40,6 +40,18 @@ type testLog struct {
 	space Space
 }
 
+// Spent reports whether there is no room left for one more entry of the
+// account's, without taking any.
+func (l *testLog) Spent(user string) error {
+	err := l.Reserve(user, false)
+	if err == nil {
+		l.mu.Lock()
+		l.giveBack(user, false, l.opts.Now())
+		l.mu.Unlock()
+	}
+	return err
+}
+
 func newLog(t *testing.T) *testLog {
 	t.Helper()
 	l := &testLog{t: t, path: filepath.Join(t.TempDir(), "audit.json"), clock: &clock{t: time.Date(2026, 3, 1, 9, 0, 0, 0, time.UTC)}}

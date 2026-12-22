@@ -262,6 +262,7 @@ func setInternalNetworks(k8sStore *k8s.Store) http.HandlerFunc {
 			return
 		}
 		a := auditOf(r)
+		a.turn()
 		a.was(map[string]any{"networks": k8sStore.InternalNetworks()})
 		saved, err := k8sStore.SetInternalNetworks(body.Networks)
 		if errors.Is(err, k8s.ErrInvalidInternalNetworks) {
@@ -295,6 +296,7 @@ func setTopologyHistoryConfig(k8sStore *k8s.Store) http.HandlerFunc {
 			return
 		}
 		a := auditOf(r)
+		a.turn()
 		a.target("", "Topology history")
 		a.was(k8sStore.TopologyHistoryConfig())
 		if err := k8sStore.SetTopologyHistoryConfig(cfg); err != nil {

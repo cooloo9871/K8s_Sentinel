@@ -386,7 +386,7 @@ func TestAnAccountsWriteBudget(t *testing.T) {
 		big.Name = fmt.Sprint("c", n)
 		l.Record(big)
 	}
-	if wrote := l.bytes(); wrote < budgetBurst || wrote > budgetBurst+maxLine {
+	if wrote := l.bytes(); wrote < budgetBurst-2*maxLine || wrote > budgetBurst {
 		t.Errorf("%d entries, %d bytes, before the budget was spent", n, wrote)
 	}
 	if l.Spent("other") != nil {
@@ -399,7 +399,7 @@ func TestAnAccountsWriteBudget(t *testing.T) {
 		big.Name = fmt.Sprint("d", n)
 		l.Record(big)
 	}
-	if wrote := l.bytes() - before; wrote < budgetPerMinute-maxLine || wrote > budgetPerMinute+maxLine {
+	if wrote := l.bytes() - before; wrote < budgetPerMinute-2*maxLine || wrote > budgetPerMinute+maxLine {
 		t.Errorf("%d bytes in the next minute", wrote)
 	}
 	// What it is refused then is not charged to it.

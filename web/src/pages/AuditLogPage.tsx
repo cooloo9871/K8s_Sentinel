@@ -242,7 +242,7 @@ export function AuditLogPage() {
       )}
       {usage?.ceiling && (
         <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">
-          More has been written to the audit log than it takes in so short a time. Changes are refused for a few minutes, except to quarantine and release a pod.
+          More has been written to the audit log than it takes in so short a time. Changes are refused for a few minutes, except to quarantine and release a pod, and for an administrator to delete a user or set the role or password of one.
         </p>
       )}
       {usage?.blocked && (

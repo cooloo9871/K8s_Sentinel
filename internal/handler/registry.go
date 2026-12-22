@@ -74,6 +74,7 @@ func createRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 		if !typeMatches(w, r, c) {
 			return
 		}
+		auditOf(r).on(c.ID)
 		store.Create(c)
 		auditOf(r).target("", c.Name)
 		auditOf(r).now(c)
@@ -89,6 +90,7 @@ func updateRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 			return
 		}
 		c.ID = chi.URLParam(r, "id")
+		auditOf(r).on(c.ID)
 		if old, found := store.Get(c.ID); found {
 			auditOf(r).target("", old.Name)
 			auditOf(r).was(old)
@@ -149,6 +151,7 @@ func keepPassword(store *registry.Store, c *registry.Config, w http.ResponseWrit
 func deleteRegistry(store *registry.Store, scans *registry.Scanner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).target("", old.Name)
 			auditOf(r).was(old)
@@ -164,6 +167,7 @@ func deleteRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 
 func scanRegistry(store *registry.Store, scans *registry.Scanner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		auditOf(r).on(chi.URLParam(r, "id"))
 		if c, found := store.Get(chi.URLParam(r, "id")); found {
 			auditOf(r).target("", c.Name)
 		}

@@ -104,6 +104,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 			return time.Now()
 		},
 	})
+	unturned = func(route string) { t.Errorf("%s changed something without taking its thing's turn", route) }
 	s.h = New(Config{
 		Store: cluster, Users: users, Roles: auth.NewRoleStore(at("roles.json")), Secret: s.secret,
 		Alerts: alerts, Dispatcher: alert.NewDispatcher(alerts, events, admissions),

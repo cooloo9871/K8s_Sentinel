@@ -215,6 +215,7 @@ func setSessionTTLHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "sessionTTL must be a positive integer (seconds)", http.StatusBadRequest)
 			return
 		}
+		auditOf(r).turn()
 		auditOf(r).was(map[string]int{"sessionTTL": users.GetSessionTTL()})
 		users.SetSessionTTL(body.SessionTTL)
 		auditOf(r).now(map[string]int{"sessionTTL": users.GetSessionTTL()})
@@ -410,6 +411,7 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *a
 			addDirectoryUser(w, r, users, roles, settings, directory, body.Username, body.Role, namespaces)
 			return
 		}
+		auditOf(r).target("", body.Username)
 		if !onRole(roles, body.Role, func() { err = users.Create(body.Username, body.Password, body.Role, namespaces) }) {
 			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
 			return
@@ -518,16 +520,26 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 	}
 }
 
+// How many current passwords are checked at once: see changePasswordHandler.
+var proving = make(chan struct{}, 2)
+
+// ownOrAdministered lets through a change of the account's own password, and
+// of another's by whoever manages the accounts of the whole cluster: anyone
+// else could otherwise take over any account.
+func ownOrAdministered(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if claimsFromCtx(r).Username != chi.URLParam(r, "username") && !administers(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
 func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		claims := claimsFromCtx(r)
 		username := chi.URLParam(r, "username")
-		// Another account's password is for whoever manages the accounts of the
-		// whole cluster to set: anyone else could otherwise take over any account.
-		if claims.Username != username && (!can(r, auth.AreaSystem, auth.LevelManage) || len(claims.Namespaces) > 0) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
 		if refuseDirectoryAccount(w, users, username) {
 			return
 		}
@@ -547,7 +559,18 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 		// bootstrap password, which is public knowledge anyway, so asking for
 		// it again protects nothing.
 		if claims.Username == username && !users.RequiresPasswordChange(username) {
-			if _, ok := users.Authenticate(username, body.CurrentPassword); !ok {
+			// The check costs a hash, so few are made at once, and it is made
+			// before the account's turn is taken: one that fails holds up
+			// nobody's change.
+			select {
+			case proving <- struct{}{}:
+			case <-r.Context().Done():
+				http.Error(w, "the request was given up", http.StatusServiceUnavailable)
+				return
+			}
+			_, ok := users.Authenticate(username, body.CurrentPassword)
+			<-proving
+			if !ok {
 				http.Error(w, "current password is incorrect", http.StatusForbidden)
 				return
 			}

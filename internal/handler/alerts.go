@@ -97,6 +97,7 @@ func createAlert(store *alert.Store) http.HandlerFunc {
 		}
 		rule.ID = fmt.Sprintf("alert-%d", time.Now().UnixMilli())
 		auditOf(r).target("", rule.Name)
+		auditOf(r).on(rule.ID)
 		if err := store.Create(rule); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
@@ -119,6 +120,7 @@ func updateAlert(store *alert.Store) http.HandlerFunc {
 			return
 		}
 		rule.ID = id
+		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).was(old)
 		}
@@ -135,6 +137,7 @@ func updateAlert(store *alert.Store) http.HandlerFunc {
 func deleteAlert(store *alert.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).target("", old.Name)
 			auditOf(r).was(old)
