@@ -29,7 +29,7 @@ const AREA_INFO: Record<Area, { label: string; pages: string }> = {
   events: { label: 'Events', pages: 'Security Events, Admission Events, Event Sources' },
   vulnerabilities: { label: 'Vulnerabilities', pages: 'Workloads, Registries' },
   notifications: { label: 'Notifications', pages: 'Alerts, Syslog' },
-  system: { label: 'System', pages: 'Users, Roles, Audit Log, Event Retention, Session Timeout' },
+  system: { label: 'System', pages: 'Users, Roles, Active Directory, Audit Log, Event Retention, Internal Networks, Session Timeout' },
 }
 
 const LEVELS: { value: Level; label: string }[] = [
