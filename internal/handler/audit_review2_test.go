@@ -433,6 +433,10 @@ func TestAPrivateKeyPastedIntoACertificateFieldIsNotWritten(t *testing.T) {
 // small. What cannot wait is not held up.
 func TestAnAccountCannotFillTheLogByChangingThings(t *testing.T) {
 	s := newAuditServer(t)
+	// The log's clock stands still, so that what a minute gives back is given
+	// when the test says a minute has passed.
+	at := time.Now()
+	s.frozen = &at
 	s.do("POST", "/api/users", map[string]any{"username": "erin", "password": "longenough-1", "role": "admin"})
 	// As large a change as there is: a policy of 15 KB, every line of it
 	// changed each time.
@@ -463,8 +467,7 @@ func TestAnAccountCannotFillTheLogByChangingThings(t *testing.T) {
 	wrote := s.logBytes() - before
 	t.Logf("one account, as fast as it can: %d changes, %.1f MiB in %s, then refused; after that %d KiB a minute",
 		n, float64(wrote)/(1<<20), time.Since(started).Round(time.Millisecond), 512)
-	// What a minute gives back while it is at it is its to write too.
-	if wrote > 8<<20+256<<10+int64(time.Since(started).Minutes()*(512<<10)) {
+	if wrote > 8<<20+256<<10 {
 		t.Errorf("%d bytes before the account was held", wrote)
 	}
 	// It goes on being refused, and that adds next to nothing.
@@ -498,6 +501,19 @@ func TestAnAccountCannotFillTheLogByChangingThings(t *testing.T) {
 		t.Errorf("another account: %d %s", w.Code, w.Body)
 	}
 	s.get("/api/audit")
+	// A minute later it may write what a minute gives, and is held again.
+	at = at.Add(time.Minute)
+	before = s.logBytes()
+	for i := 0; ; i++ {
+		if w, _ := s.as("root", "PUT", "/api/cnp/allow-web?namespace=shop", policy(9000+i)); w.Code == http.StatusTooManyRequests {
+			break
+		} else if w.Code >= 300 || i > 100 {
+			t.Fatalf("a minute later, change %d: %d %s", i, w.Code, w.Body)
+		}
+	}
+	if grew := s.logBytes() - before; grew < 256<<10 || grew > 512<<10+256<<10 {
+		t.Errorf("%d bytes written in the minute after", grew)
+	}
 }
 
 // Should-fix 5. The permission check comes before the gate: an account that

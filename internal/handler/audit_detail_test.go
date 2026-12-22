@@ -39,6 +39,7 @@ type auditServer struct {
 	log      *audit.Store
 	dir      string
 	space    *audit.Space // the volume the log believes it is on
+	frozen   *time.Time   // the time the log believes it is, when not now
 	users    *auth.UserStore
 	dyn      *dynfake.FakeDynamicClient
 	registry string // the URL of a registry that answers
@@ -91,10 +92,18 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 	space := &audit.Space{Free: 10 << 30, Total: 20 << 30}
 	s := &auditServer{
 		t: t, dyn: dyn, dir: dir, space: space,
-		log:   audit.NewStoreWith(at("audit.json"), audit.Options{Old: DescribeOldAuditEntry, Reserve: 64 << 10, Space: func(string) (audit.Space, error) { return *space, nil }}),
 		users: users, registry: answers.URL, hook: answers.URL + "/services/T0/B0/",
 		secret: []byte("0123456789abcdef0123456789abcdef"),
 	}
+	s.log = audit.NewStoreWith(at("audit.json"), audit.Options{
+		Old: DescribeOldAuditEntry, Reserve: 64 << 10, Space: func(string) (audit.Space, error) { return *space, nil },
+		Now: func() time.Time {
+			if s.frozen != nil {
+				return *s.frozen
+			}
+			return time.Now()
+		},
+	})
 	s.h = New(Config{
 		Store: cluster, Users: users, Roles: auth.NewRoleStore(at("roles.json")), Secret: s.secret,
 		Alerts: alerts, Dispatcher: alert.NewDispatcher(alerts, events, admissions),
