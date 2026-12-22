@@ -43,6 +43,7 @@ const ROUTE_LABELS: Record<string, string> = {
   roles: 'Roles',
   directory: 'Active Directory',
   audit: 'Audit Log',
+  networks: 'Internal Networks',
   quarantine: 'Quarantine',
   bindings: 'Bindings',
 }
