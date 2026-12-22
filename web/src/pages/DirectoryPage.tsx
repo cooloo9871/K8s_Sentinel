@@ -119,12 +119,12 @@ export function DirectoryPage() {
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-url" className="text-xs">Server URL</Label>
-                <Input id="ad-url" className="h-8 font-mono text-sm" placeholder="ldaps://dc01.example.com:636"
+                <Input id="ad-url" className="h-8 font-mono text-sm"
                   value={form.url} disabled={!canManage} onChange={e => set({ url: e.target.value })} />
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-tls-name" className="text-xs">Certificate name (optional)</Label>
-                <Input id="ad-tls-name" className="h-8 font-mono text-sm" placeholder="dc01.example.com"
+                <Input id="ad-tls-name" className="h-8 font-mono text-sm"
                   value={form.tlsServerName} disabled={!canManage} onChange={e => set({ tlsServerName: e.target.value })} />
               </div>
             </div>
@@ -138,7 +138,7 @@ export function DirectoryPage() {
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-bind" className="text-xs">Bind account</Label>
-                <Input id="ad-bind" className="h-8 font-mono text-sm" placeholder="svc-sentinel@example.com"
+                <Input id="ad-bind" className="h-8 font-mono text-sm"
                   value={form.bindDN} disabled={!canManage} onChange={e => set({ bindDN: e.target.value })} />
               </div>
               <div className="flex flex-col gap-1">
@@ -150,7 +150,7 @@ export function DirectoryPage() {
             </div>
             <div className="flex flex-col gap-1">
               <Label htmlFor="ad-base" className="text-xs">Base DN</Label>
-              <Input id="ad-base" className="h-8 font-mono text-sm" placeholder="DC=example,DC=com"
+              <Input id="ad-base" className="h-8 font-mono text-sm"
                 value={form.baseDN} disabled={!canManage} onChange={e => set({ baseDN: e.target.value })} />
             </div>
           </CardContent>

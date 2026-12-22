@@ -387,10 +387,9 @@ export function UsersPage() {
 
       {/* Access dialog */}
       <AlertDialog open={!!accessTarget} onOpenChange={(open) => !open && setAccessTarget(null)}>
-        <AlertDialogContent>
+        <AlertDialogContent aria-describedby={undefined}>
           <AlertDialogHeader>
-            <AlertDialogTitle>Access</AlertDialogTitle>
-            <AlertDialogDescription>What "{accessTarget}" may reach. Takes effect at once.</AlertDialogDescription>
+            <AlertDialogTitle>Access: {accessTarget}</AlertDialogTitle>
           </AlertDialogHeader>
           <div className="flex flex-col gap-1">
             <Label className="text-xs">Role</Label>
@@ -408,10 +407,9 @@ export function UsersPage() {
 
       {/* Change password dialog */}
       <AlertDialog open={!!pwTarget} onOpenChange={(open) => { if (!open) { setPwTarget(null); setNewPw(''); setCurrentPw('') } }}>
-        <AlertDialogContent>
+        <AlertDialogContent aria-describedby={undefined}>
           <AlertDialogHeader>
-            <AlertDialogTitle>Change Password</AlertDialogTitle>
-            <AlertDialogDescription>Set a new password for "{pwTarget}".</AlertDialogDescription>
+            <AlertDialogTitle>Change Password: {pwTarget}</AlertDialogTitle>
           </AlertDialogHeader>
           {changingOwn && (
             <div className="flex flex-col gap-1.5 py-2">
