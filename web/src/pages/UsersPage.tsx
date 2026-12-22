@@ -3,7 +3,7 @@ import { useMatch, useNavigate } from 'react-router-dom'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { Field, FormActions, FORM_WIDTH, RowAction } from '../components/SettingsLayout'
+import { CELL_WRAP, Field, FormActions, FORM_WIDTH, RowAction, RowActions } from '../components/SettingsLayout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -273,7 +273,7 @@ export function UsersPage() {
               <Button variant="outline" size="sm" onClick={closeForm} disabled={creating}>Cancel</Button>
               <Button size="sm" onClick={handleCreate}
                 disabled={creating || !newUsername.trim() || (!newPassword && !newFromDirectory) || (newLimited && newNamespaces.length === 0)}>
-                {creating ? (newFromDirectory ? 'Adding...' : 'Creating...') : (newFromDirectory ? 'Add' : 'Create')}
+                {creating ? (newFromDirectory ? 'Adding…' : 'Creating…') : (newFromDirectory ? 'Add' : 'Create')}
               </Button>
             </div>
           </CardContent>
@@ -308,18 +308,18 @@ export function UsersPage() {
             <TableBody>
               {users.map(u => (
                 <TableRow key={u.username}>
-                  <TableCell className="font-medium">
-                    <div className="flex items-center gap-2">
+                  <TableCell className={`font-medium ${CELL_WRAP}`}>
+                    <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       {u.username}
                       {u.source === 'ad' && <Badge variant="outline" className="text-[10px]">AD</Badge>}
                       {u.source === 'ad' && !u.assigned && <Badge variant="outline" className="text-[10px]">By group</Badge>}
                       {u.username === me?.username && <Badge variant="outline" className="text-[10px]">You</Badge>}
                     </div>
                   </TableCell>
-                  <TableCell>
-                    <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
+                  <TableCell className={CELL_WRAP}>
+                    <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`h-auto whitespace-normal text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
                   </TableCell>
-                  <TableCell className="text-muted-foreground">
+                  <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>
                     {u.namespaces.length === 0 ? 'Whole cluster' : (
                       <div className="flex flex-wrap gap-1">
                         {u.namespaces.map(ns => <Badge key={ns} variant="outline" className="font-mono text-[10px]">{ns}</Badge>)}
@@ -328,7 +328,7 @@ export function UsersPage() {
                   </TableCell>
                   <TableCell className="text-muted-foreground">{new Date(u.createdAt).toLocaleDateString()}</TableCell>
                   <TableCell className="text-right">
-                    <div className="flex justify-end gap-1">
+                    <RowActions>
                       {(canManage || u.username === me?.username) && u.source !== 'ad' && (
                         <RowAction onClick={() => { setPwTarget(u.username); setNewPw('') }}>Change Password</RowAction>
                       )}
@@ -343,7 +343,7 @@ export function UsersPage() {
                       {canManage && u.username !== me?.username && (
                         <RowAction destructive onClick={() => setDeleteTarget(u.username)}>Delete</RowAction>
                       )}
-                    </div>
+                    </RowActions>
                   </TableCell>
                 </TableRow>
               ))}
@@ -352,6 +352,7 @@ export function UsersPage() {
         </CardContent>
       </Card>
 
+      {/* Session Timeout */}
       <Card className={`mt-6 ${FORM_WIDTH}`}>
         <CardHeader className="border-b pb-3">
           <CardTitle className="text-sm font-medium">Session Timeout</CardTitle>

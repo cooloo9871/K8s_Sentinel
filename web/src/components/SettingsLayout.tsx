@@ -30,8 +30,19 @@ export function Field({ label, htmlFor, required, className, children }: {
   )
 }
 
-export function FormActions({ children, className }: { children: ReactNode; className?: string }) {
-  return <div className={cn('flex justify-end gap-2', className)}>{children}</div>
+export function FormActions({ children }: { children: ReactNode }) {
+  return <div className="flex justify-end gap-2">{children}</div>
+}
+
+// A cell of a list whose text can be any length: a name, an address, a list of
+// namespaces. It wraps, and a word longer than its column breaks, so the
+// columns after it, the row's actions last, stay on the page. It keeps a width
+// that can still be read; a window too narrow for that scrolls the table.
+export const CELL_WRAP = 'min-w-24 whitespace-normal wrap-anywhere'
+
+// The actions of a row: side by side where there is room, else on two lines.
+export function RowActions({ children }: { children: ReactNode }) {
+  return <div className="flex min-w-32 flex-wrap justify-end gap-1 2xl:flex-nowrap">{children}</div>
 }
 
 // An action on a row of a list.
@@ -76,12 +87,12 @@ export function EventFilterFields({ value, onChange }: { value: EventFilter; onC
         <Ticks value={value.severities} onChange={severities => onChange({ severities })}
           options={[{ value: 'warning', label: 'Warning' }, { value: 'critical', label: 'Critical' }]} />
       </Field>
-      <Field label="Namespaces" className="col-span-2">
-        <CommaListInput className="h-8 font-mono text-xs" placeholder="All namespaces"
+      <Field label="Namespaces (comma-separated)" className="col-span-2">
+        <CommaListInput names className="h-8 font-mono text-xs" placeholder="All namespaces"
           value={value.namespaces} onChange={namespaces => onChange({ namespaces })} />
       </Field>
-      <Field label="Policies" className="col-span-2">
-        <CommaListInput className="h-8 font-mono text-xs" placeholder="All policies"
+      <Field label="Policies (comma-separated)" className="col-span-2">
+        <CommaListInput names className="h-8 font-mono text-xs" placeholder="All policies"
           value={value.policies} onChange={policies => onChange({ policies })} />
       </Field>
     </>
@@ -90,7 +101,7 @@ export function EventFilterFields({ value, onChange }: { value: EventFilter; onC
 
 export function SeverityBadges({ severities }: { severities: string[] }) {
   return (
-    <div className="flex gap-1">
+    <div className="flex flex-wrap gap-1">
       {severities.map(s => (
         <Badge key={s} variant={s === 'critical' ? 'destructive' : 'outline'} className="text-[10px] capitalize">{s}</Badge>
       ))}
@@ -100,7 +111,7 @@ export function SeverityBadges({ severities }: { severities: string[] }) {
 
 export function StatusBadges({ enabled, delivery }: { enabled: boolean; delivery?: DeliveryStatus }) {
   return (
-    <div className="flex gap-1">
+    <div className="flex flex-wrap gap-1">
       <Badge variant={enabled ? 'default' : 'secondary'} className="text-[10px]">{enabled ? 'Enabled' : 'Disabled'}</Badge>
       <DeliveryBadge delivery={delivery} />
     </div>

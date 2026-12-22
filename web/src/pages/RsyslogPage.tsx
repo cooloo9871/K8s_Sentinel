@@ -3,7 +3,7 @@ import { useMatch, useNavigate, useParams } from 'react-router-dom'
 import { Card, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { EventFilterFields, Field, FormActions, FORM_WIDTH, RowAction, SeverityBadges, StatusBadges } from '../components/SettingsLayout'
+import { EventFilterFields, CELL_WRAP, Field, FormActions, FORM_WIDTH, RowAction, RowActions, SeverityBadges, StatusBadges } from '../components/SettingsLayout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 
@@ -211,25 +211,25 @@ export function RsyslogPage() {
               <TableBody>
                 {configs.map(cfg => (
                   <TableRow key={cfg.id} className={cfg.enabled ? '' : 'opacity-60'}>
-                    <TableCell className="font-medium">{cfg.name}</TableCell>
-                    <TableCell className="font-mono text-xs text-muted-foreground">
+                    <TableCell className={`font-medium ${CELL_WRAP}`}>{cfg.name}</TableCell>
+                    <TableCell className={`font-mono text-xs text-muted-foreground ${CELL_WRAP}`}>
                       {cfg.host}:{cfg.port}
                       <Badge variant="outline" className="ml-2 font-sans text-[10px] uppercase">{cfg.protocol}</Badge>
                     </TableCell>
                     <TableCell><SeverityBadges severities={cfg.severities} /></TableCell>
-                    <TableCell className="text-muted-foreground">{cfg.namespaces.length ? cfg.namespaces.join(', ') : 'All'}</TableCell>
-                    <TableCell className="text-muted-foreground">{cfg.policies.length ? cfg.policies.join(', ') : 'All'}</TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.namespaces.length ? cfg.namespaces.join(', ') : 'All'}</TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.policies.length ? cfg.policies.join(', ') : 'All'}</TableCell>
                     <TableCell><StatusBadges enabled={cfg.enabled} delivery={cfg.delivery} /></TableCell>
                     {isAdmin && (
                       <TableCell className="text-right">
-                        <div className="flex justify-end gap-1">
+                        <RowActions>
                           <RowAction onClick={() => handleTest(cfg)} disabled={testing === cfg.id}>
                             {testing === cfg.id ? 'Sending…' : 'Test'}
                           </RowAction>
                           <RowAction onClick={() => navigate(`/security/rsyslog/${cfg.id}/edit`)}>Edit</RowAction>
                           <RowAction onClick={() => handleToggle(cfg)}>{cfg.enabled ? 'Disable' : 'Enable'}</RowAction>
                           <RowAction destructive onClick={() => setDeleteTarget(cfg)}>Delete</RowAction>
-                        </div>
+                        </RowActions>
                       </TableCell>
                     )}
                   </TableRow>
