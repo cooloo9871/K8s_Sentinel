@@ -68,6 +68,10 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 			if def, ok := roles.Get(u.Role); ok {
 				claims.Perms = def.Permissions
 			}
+			if c := ConnOf(r.Context()); c != nil && !c.Serve(claims.Username) {
+				writeError(w, http.StatusTooManyRequests, tooManyUnderWay)
+				return
+			}
 			ctx := context.WithValue(r.Context(), claimsKey, claims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -135,6 +139,7 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			MaxAge:   users.GetSessionTTL(),
 		})
 		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK, "", detail)
+		takenAway.set(takenAway.password, u.Username, false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           u.Username,
 			"role":               u.Role,
@@ -377,6 +382,65 @@ func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
 
 // auditUser says which account a request is about, and gives the account as
 // it stands to one side of the entry: was, before the change, or now, after.
+// takenAway is what has been taken from each account and cannot be taken
+// again until it has been given back. An administrator's deleting an account,
+// taking from it every role that manages something, and setting its password
+// are how an account that is misused is stopped, and they are never refused
+// for the log's sake: not at the ceiling of all accounts, and not when
+// administrators together have written more than they may (see takesAway),
+// which other administrators can bring about. What bounds them instead is
+// that each can be done to an account only once before something that is
+// limited is done to it: an account is created before it is deleted, is given
+// a role that manages something before that is taken from it, and signs in
+// before its password is set to any purpose (nobody is signed in to an
+// account that has not signed in since it was made, or since its password
+// was last set). Whatever else these three routes do (give a role, take one
+// that managed nothing, set a password a second time) needs room in the log
+// like any change of an administrator's.
+//
+// It is kept in memory: after a restart each can be done once more.
+var takenAway = &takenOnce{role: map[string]bool{}, password: map[string]bool{}}
+
+type takenOnce struct {
+	mu             sync.Mutex
+	role, password map[string]bool
+}
+
+func (t *takenOnce) is(what map[string]bool, account string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return what[strings.ToLower(account)]
+}
+
+func (t *takenOnce) set(what map[string]bool, account string, taken bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if taken {
+		what[strings.ToLower(account)] = true
+	} else {
+		delete(what, strings.ToLower(account))
+	}
+}
+
+// manages says whether a role lets an account change anything.
+func manages(roles *auth.RoleStore, role auth.Role) bool {
+	def, _ := roles.Get(role)
+	for _, level := range def.Permissions {
+		if level == auth.LevelManage {
+			return true
+		}
+	}
+	return false
+}
+
+// refusedRoom answers a request for whose entry there is no room.
+func refusedRoom(w http.ResponseWriter, refusal *logRefusal) bool {
+	if refusal != nil {
+		writeError(w, refusal.status, refusal.message)
+	}
+	return refusal != nil
+}
+
 func auditUser(r *http.Request, users *auth.UserStore, username string, side func(*auditRec, any)) {
 	a := auditOf(r)
 	a.target("", username)
@@ -429,6 +493,8 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *a
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		// Nobody has signed in to it yet: see takenAway.
+		takenAway.set(takenAway.password, body.Username, true)
 		auditUser(r, users, body.Username, (*auditRec).now)
 		w.WriteHeader(http.StatusCreated)
 	}
@@ -493,6 +559,11 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 			return
 		}
 		auditUser(r, users, username, (*auditRec).was)
+		before, _ := users.Get(username)
+		demotes := manages(roles, before.Role) && !manages(roles, body.Role)
+		if refusedRoom(w, auditOf(r).takes(demotes && !takenAway.is(takenAway.role, username))) {
+			return
+		}
 		anAdminIsKept.Lock()
 		defer anAdminIsKept.Unlock()
 		if body.Role != auth.RoleAdmin && lastFullAdmin(users, username) {
@@ -507,6 +578,11 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 		if !found {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
+		}
+		if demotes {
+			takenAway.set(takenAway.role, username, true)
+		} else if manages(roles, body.Role) {
+			takenAway.set(takenAway.role, username, false)
 		}
 		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
@@ -531,6 +607,8 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		takenAway.set(takenAway.role, username, false)
+		takenAway.set(takenAway.password, username, false)
 		// Its sessions are over, and so is whatever they were still sending.
 		inFlight.ended(username, "")
 		w.WriteHeader(http.StatusNoContent)
@@ -593,6 +671,9 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 			}
 		}
 		auditUser(r, users, username, (*auditRec).was)
+		if refusedRoom(w, auditOf(r).takes(!takenAway.is(takenAway.password, username))) {
+			return
+		}
 		if err := users.ChangePassword(username, body.Password); err != nil {
 			status := http.StatusBadRequest
 			if err.Error() == "user not found" {
@@ -600,6 +681,9 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 			}
 			http.Error(w, err.Error(), status)
 			return
+		}
+		if auditOf(r).room != nil {
+			takenAway.set(takenAway.password, username, true)
 		}
 		auditUser(r, users, username, (*auditRec).now)
 		// The change ends every session of that account, and with them the

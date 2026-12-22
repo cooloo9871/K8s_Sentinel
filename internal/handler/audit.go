@@ -184,19 +184,31 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 				}
 				administrator := administers(r)
 				detail.apart = takesAway[route] && administrator
-				if !cannotWait[route] {
-					// Room for its entry is set aside now, so that however many
-					// requests are under way at once they cannot together
-					// write more than there is room for.
+				// Room for its entry is set aside now, so that however many
+				// requests are under way at once they cannot together write
+				// more than there is room for.
+				room := func() *logRefusal {
 					switch err := store.Reserve(user, detail.apart); {
 					case errors.Is(err, audit.ErrCeiling):
 						return &logRefusal{http.StatusTooManyRequests, "More changes have been made, by all accounts together, than the audit log takes in so short a time. Try again in a few minutes."}
 					case errors.Is(err, audit.ErrApart):
-						return &logRefusal{http.StatusTooManyRequests, "More users have been deleted or given a role or a password, on top of every other change, than the audit log takes in so short a time. Try again in a few minutes."}
+						return &logRefusal{http.StatusTooManyRequests, "More users have been given a role or a password, on top of every other change, than the audit log takes in so short a time. Try again in a few minutes. Deleting a user, and taking from one every role that manages something, are not refused for this."}
 					case err != nil:
 						return &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
 					}
 					detail.reserved = true
+					return nil
+				}
+				switch {
+				case detail.apart:
+					// Whether it needs room is the handler's to say, once it
+					// has the account's turn and knows what it takes from the
+					// account: see auditRec.takes.
+					detail.room = room
+				case !cannotWait[route]:
+					if refusal := room(); refusal != nil {
+						return refusal
+					}
 				}
 				// It is admitted, and only now is its body read: all of it, so
 				// that none is left in the connection whatever becomes of the
@@ -365,7 +377,8 @@ func logGate(next http.Handler) http.Handler {
 // an account that manages the accounts of the whole cluster these are not
 // refused because all accounts together have written too much: they have room
 // of their own in the log, apart from every other change (see
-// audit.Store.Reserve). They are recorded like any change, and refused like
+// audit.Store.Reserve), and what stops an account for good needs no room at
+// all (see takenAway). They are recorded like any change, and refused like
 // any when the volume is full.
 var takesAway = map[string]bool{
 	"DELETE /api/users/{username}":       true,
@@ -511,6 +524,9 @@ type auditRec struct {
 	outbound bool
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
+	// room sets room aside for the entry of an administrator's taking an
+	// account away, when that needs room: see takes.
+	room func() *logRefusal
 	// admit is what the gate asks before the handler runs: see logGate.
 	admit func(*http.Request) *logRefusal
 	// Room for the entry was set aside: see audit.Store.Reserve.
@@ -540,6 +556,17 @@ func auditOf(r *http.Request) *auditRec {
 		return a
 	}
 	return &auditRec{}
+}
+
+// takes is asked by the handler of what an administrator does to an account,
+// once it has the account's turn: free is true for what cannot be done to the
+// account again until something limited has been (see takenAway), and that
+// needs no room. Anything else is refused when there is none.
+func (a *auditRec) takes(free bool) *logRefusal {
+	if free || a.room == nil {
+		return nil
+	}
+	return a.room()
 }
 
 // target names the thing acted on; namespace is "" for what has none.

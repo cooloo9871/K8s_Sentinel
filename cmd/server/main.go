@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -248,6 +249,14 @@ func main() {
 	ln, err := listen(ctx, srv.Addr)
 	if err != nil {
 		log.Fatalf("listen: %v", err)
+	}
+	few := ln.(*fewListener)
+	srv.Handler, srv.ConnState = few.served(mux), few.state
+	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if p, ok := c.(*placedConn); ok {
+			return handler.WithConn(ctx, p)
+		}
+		return ctx
 	}
 	go func() {
 		log.Printf("starting sentinel on :8080")

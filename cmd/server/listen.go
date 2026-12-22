@@ -3,8 +3,12 @@ package main
 import (
 	"context"
 	"net"
+	"net/http"
 	"sync"
 	"syscall"
+	"time"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/handler"
 )
 
 // What Sentinel holds for a connection is counted against the Pod's memory
@@ -25,9 +29,19 @@ const (
 	// hundred and thirty round trips, where it took a handful.
 	receiveBuffer = 16 << 10
 	// A browser holds a few connections for a signed-in user, the streams of
-	// the page it shows among them. Past this many, a new connection waits in
-	// the kernel's queue until one is closed, and is served then.
+	// the page it shows among them. When this many are open and another
+	// arrives, one that nobody is waiting on is closed for it: see makeRoom.
 	maxConnections = 1024
+	// How many of them one account may have a request under way on at once,
+	// the streams of its pages included. Those are never closed to make room,
+	// so this is what one account can keep from everybody else.
+	maxPerAccount = 64
+	// How long a connection whose request has been answered is left alone
+	// before it may be closed to make room: the answer is on its way.
+	answering = 100 * time.Millisecond
+	// How long a connection that waits for a request counts as in use: just
+	// opened, or just done with one.
+	inUse = time.Second
 )
 
 func listen(ctx context.Context, addr string) (net.Listener, error) {
@@ -46,34 +60,178 @@ func listen(ctx context.Context, addr string) (net.Listener, error) {
 	if err != nil {
 		return nil, err
 	}
-	return &fewListener{Listener: ln, places: make(chan struct{}, maxConnections)}, nil
+	return &fewListener{Listener: ln, places: make(chan struct{}, maxConnections), open: map[*placedConn]struct{}{}, serving: map[string]int{}}, nil
 }
 
-// fewListener accepts a connection when fewer than it has places for are open.
+// fewListener has so many places for connections. With all of them taken, a
+// new connection is given the place of one that can be closed without loss;
+// only when there is none does it wait, unread, for one to close. So connections that are opened and left idle, by anyone and however
+// many, keep nobody out: each new one takes the place of the oldest of them.
 type fewListener struct {
 	net.Listener
 	places chan struct{}
+
+	mu   sync.Mutex
+	open map[*placedConn]struct{}
+	// How many connections each account has a request under way on.
+	serving map[string]int
 }
 
+// What a connection is doing, as far as making room goes.
+const (
+	waiting  = iota // for a request: new, or kept open between two
+	serving         // a request is under way
+	answered        // the request's handler is done
+)
+
 func (l *fewListener) Accept() (net.Conn, error) {
-	l.places <- struct{}{}
 	c, err := l.Listener.Accept()
 	if err != nil {
-		<-l.places
 		return nil, err
 	}
-	return &placedConn{Conn: c, leave: func() { <-l.places }}, nil
+	// It is here: now a place is found for it. Until there is one it is not
+	// read, and it is the only one kept so.
+	for {
+		select {
+		case l.places <- struct{}{}:
+			p := &placedConn{Conn: c, l: l, since: time.Now()}
+			l.mu.Lock()
+			l.open[p] = struct{}{}
+			l.mu.Unlock()
+			return p, nil
+		default:
+		}
+		if !l.makeRoom() {
+			time.Sleep(20 * time.Millisecond)
+		}
+	}
+}
+
+// makeRoom closes one connection, and says whether it found one to close. It
+// takes the one whose loss costs least, and of several such the oldest:
+//
+//   - one whose request was answered a moment ago and that is still open:
+//     the server is waiting for the rest of a body it will not read, or for
+//     the answer to arrive before it closes;
+//   - one that has waited for a request for some time: nobody is using it,
+//     and whoever holds it can open another;
+//   - one with a request under way that is nobody's: none of those takes
+//     long, and what is not signed in cannot be told from what holds a place
+//     on purpose;
+//   - one that has only just been opened, or just had a request: its owner is
+//     about to use it, so it goes last.
+//
+// What a signed-in account has under way is never closed here: a change is
+// not cut off halfway, and an account can have only so many (maxPerAccount).
+func (l *fewListener) makeRoom() bool {
+	l.mu.Lock()
+	var found *placedConn
+	now := time.Now()
+	rank := func(c *placedConn) int {
+		switch {
+		case c.doing == answered && now.Sub(c.since) >= answering:
+			return 4
+		case c.doing == waiting && now.Sub(c.since) >= inUse:
+			return 3
+		case c.doing == serving && c.account == "":
+			return 2
+		case c.doing == waiting:
+			return 1
+		}
+		return 0
+	}
+	for c := range l.open {
+		if r := rank(c); r > 0 && (found == nil || r > rank(found) || r == rank(found) && c.since.Before(found.since)) {
+			found = c
+		}
+	}
+	l.mu.Unlock()
+	if found == nil {
+		return false
+	}
+	found.Close()
+	return true
+}
+
+// state is the server's word on a connection: http.Server.ConnState.
+func (l *fewListener) state(c net.Conn, state http.ConnState) {
+	p, ok := c.(*placedConn)
+	if !ok {
+		return
+	}
+	switch state {
+	case http.StateNew, http.StateIdle:
+		p.does(waiting)
+	case http.StateActive:
+		p.does(serving)
+	}
+}
+
+// served wraps the server's handler, to know when a request's is done.
+func (l *fewListener) served(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if p, ok := handler.ConnOf(r.Context()).(*placedConn); ok {
+				p.does(answered)
+			}
+		}()
+		next.ServeHTTP(w, r)
+	})
 }
 
 type placedConn struct {
 	net.Conn
-	once  sync.Once
-	leave func()
+	l    *fewListener
+	once sync.Once
+	// These are the listener's, under its lock.
+	doing   int
+	since   time.Time
+	account string
+}
+
+func (c *placedConn) does(what int) {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	c.doing, c.since = what, time.Now()
+	c.forget()
+}
+
+// forget is called when the request an account had under way here is done.
+func (c *placedConn) forget() {
+	if c.account == "" {
+		return
+	}
+	if c.l.serving[c.account]--; c.l.serving[c.account] <= 0 {
+		delete(c.l.serving, c.account)
+	}
+	c.account = ""
+}
+
+// Serve is told whose request is under way on the connection, and says
+// whether that account may have one more: handler.Conn.
+func (c *placedConn) Serve(account string) bool {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	if c.account != "" {
+		return true
+	}
+	if c.l.serving[account] >= maxPerAccount {
+		return false
+	}
+	c.l.serving[account]++
+	c.account = account
+	return true
 }
 
 func (c *placedConn) Close() error {
 	err := c.Conn.Close()
-	c.once.Do(c.leave)
+	c.once.Do(func() {
+		c.l.mu.Lock()
+		c.forget()
+		delete(c.l.open, c)
+		c.l.mu.Unlock()
+		<-c.l.places
+	})
 	return err
 }
 

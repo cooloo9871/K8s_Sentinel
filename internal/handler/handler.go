@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
@@ -332,6 +333,26 @@ func sameOriginWrites(next http.Handler) http.Handler {
 		next.ServeHTTP(w, r)
 	})
 }
+
+// Conn is the connection a request arrived on, as the server that accepted it
+// knows it. Serve tells it whose request is under way, and is false when that
+// account has as many under way as it may: the server never closes those to
+// make room for a new connection, so there are only so many.
+type Conn interface{ Serve(account string) bool }
+
+type connKey struct{}
+
+// WithConn is for the server's http.Server.ConnContext.
+func WithConn(ctx context.Context, c Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+func ConnOf(ctx context.Context) Conn {
+	c, _ := ctx.Value(connKey{}).(Conn)
+	return c
+}
+
+const tooManyUnderWay = "This account has too many requests under way at once. Close the pages that are not in use, or try again shortly."
 
 // unreadBodies gives what is left of a request's body, once the request has
 // been answered, two seconds to arrive. The server reads the rest of a short

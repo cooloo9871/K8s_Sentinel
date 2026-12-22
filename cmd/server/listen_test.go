@@ -3,58 +3,170 @@ package main
 import (
 	"context"
 	"net"
+	"net/http"
 	"testing"
 	"time"
 )
 
-// No more connections are served at once than there are places for; the next
-// is served when one closes.
-func TestConnectionsAreServedAFewAtATime(t *testing.T) {
+// listening is a listener with so many places, and the connections it
+// accepts as they come.
+func listening(t *testing.T, places int) (*fewListener, chan *placedConn, func()) {
+	t.Helper()
 	ln, err := listen(context.Background(), "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer ln.Close()
+	t.Cleanup(func() { ln.Close() })
 	few := ln.(*fewListener)
-	few.places = make(chan struct{}, 2)
-	accepted := make(chan net.Conn, 3)
+	few.places = make(chan struct{}, places)
+	accepted := make(chan *placedConn, 16)
 	go func() {
 		for {
 			c, err := ln.Accept()
 			if err != nil {
 				return
 			}
-			accepted <- c
+			accepted <- c.(*placedConn)
 		}
 	}()
-	dial := func() net.Conn {
+	dial := func() {
 		c, err := net.Dial("tcp", ln.Addr().String())
 		if err != nil {
 			t.Fatal(err)
 		}
 		t.Cleanup(func() { c.Close() })
-		return c
 	}
+	return few, accepted, dial
+}
+
+func next(t *testing.T, accepted chan *placedConn, what string) *placedConn {
+	t.Helper()
+	select {
+	case c := <-accepted:
+		return c
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s: not served", what)
+		return nil
+	}
+}
+
+// since puts back the time a connection has been doing what it does.
+func (c *placedConn) ago(d time.Duration) {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	c.since = time.Now().Add(-d)
+}
+
+func (l *fewListener) has(c *placedConn) bool {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	_, open := l.open[c]
+	return open
+}
+
+// Connections that are opened and left idle keep nobody out: with every place
+// taken, a new connection is given the place of the one idle longest.
+func TestANewConnectionTakesThePlaceOfAnIdleOne(t *testing.T) {
+	few, accepted, dial := listening(t, 3)
 	dial()
+	first := next(t, accepted, "the first")
 	dial()
-	first, second := <-accepted, <-accepted
+	second := next(t, accepted, "the second")
+	// The first has since had a request, and both have waited a while.
+	few.state(first, http.StateActive)
+	few.state(first, http.StateIdle)
+	first.ago(time.Minute)
+	second.ago(2 * time.Minute)
+	// One that has just been opened: its request is on its way.
+	dial()
+	fresh := next(t, accepted, "the third")
+	dial()
+	next(t, accepted, "one more than there are places for").ago(time.Hour)
+	if few.has(second) || !few.has(first) || !few.has(fresh) {
+		t.Errorf("idle longest, still open: %v; idle, still open: %v; just opened, still open: %v", few.has(second), few.has(first), few.has(fresh))
+	}
+	for i := 0; i < 20; i++ {
+		dial()
+		c := next(t, accepted, "one more")
+		few.state(c, http.StateActive) // a probe, say
+		few.state(c, http.StateIdle)
+		c.ago(time.Minute)
+	}
+	if few.has(first) {
+		t.Error("the idle connection is still open")
+	}
+	first.Close() // closed twice, it gives its place back once
+	if n := len(few.places); n > 3 {
+		t.Errorf("%d places are taken", n)
+	}
+}
+
+// What a signed-in account has under way is not closed to make room; what
+// has been answered is, and so is a request of nobody's.
+func TestWhatIsUnderWayIsNotClosedToMakeRoom(t *testing.T) {
+	few, accepted, dial := listening(t, 2)
+	var held []*placedConn
+	for i := 0; i < 2; i++ {
+		dial()
+		c := next(t, accepted, "a stream")
+		few.state(c, http.StateActive)
+		if !c.Serve("viewer") {
+			t.Fatal("the account may not have two requests under way")
+		}
+		held = append(held, c)
+	}
 	dial()
 	select {
 	case <-accepted:
-		t.Fatal("a third connection was served while two were open")
-	case <-time.After(200 * time.Millisecond):
+		t.Fatal("a connection was served in the place of a request under way")
+	case <-time.After(300 * time.Millisecond):
 	}
-	first.Close()
-	first.Close() // closed twice, it gives its place back once
-	select {
-	case third := <-accepted:
-		third.Close()
-	case <-time.After(5 * time.Second):
-		t.Fatal("the third was not served once one had closed")
+	// One of them is answered, and stays open: it is closed for the next.
+	held[0].does(answered)
+	nobodys := next(t, accepted, "after one was answered")
+	if few.has(held[0]) || !few.has(held[1]) {
+		t.Errorf("answered and still open: %v; under way and still open: %v", few.has(held[0]), few.has(held[1]))
 	}
-	second.Close()
-	if len(few.places) > 1 {
-		t.Errorf("%d places are taken with no connection open", len(few.places))
+	// A request that is nobody's, under way: it makes room too.
+	few.state(nobodys, http.StateActive)
+	dial()
+	next(t, accepted, "in the place of a request of nobody's")
+	if few.has(nobodys) || !few.has(held[1]) {
+		t.Errorf("nobody's request still open: %v; the account's: %v", few.has(nobodys), few.has(held[1]))
+	}
+}
+
+// One account has so many requests under way at once, streams included.
+func TestAnAccountHasSoManyRequestsUnderWay(t *testing.T) {
+	few, accepted, dial := listening(t, maxPerAccount+8)
+	var conns []*placedConn
+	for i := 0; i < maxPerAccount+2; i++ {
+		dial()
+		c := next(t, accepted, "a connection")
+		few.state(c, http.StateActive)
+		conns = append(conns, c)
+	}
+	for i, c := range conns {
+		if got, want := c.Serve("viewer"), i < maxPerAccount; got != want {
+			t.Fatalf("request %d of the account: under way %v, want %v", i+1, got, want)
+		}
+	}
+	if !conns[maxPerAccount].Serve("another") {
+		t.Error("another account is refused for the first one's requests")
+	}
+	// One is done, and its connection kept: the account may have another.
+	few.state(conns[0], http.StateIdle)
+	if !conns[maxPerAccount+1].Serve("viewer") {
+		t.Error("the account is refused with one fewer under way")
+	}
+	// One is closed while under way.
+	conns[1].Close()
+	few.state(conns[0], http.StateActive)
+	if !conns[0].Serve("viewer") {
+		t.Error("the account is refused after a connection closed")
+	}
+	if n := few.serving["viewer"]; n != maxPerAccount {
+		t.Errorf("%d are counted as under way for the account", n)
 	}
 }
 

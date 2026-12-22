@@ -455,8 +455,9 @@ func TestAnAdministratorTakesAccountsAwayAtTheCeiling(t *testing.T) {
 			t.Errorf("%s %s at the ceiling: %d %s; entry %+v", c.method, c.path, w.Code, w.Body, e)
 		}
 	}
-	// An account that has written all it may is refused at that, as ever.
-	if w, _ := s.as("mk1", http.MethodDelete, "/api/users/mk4", nil); w.Code != http.StatusTooManyRequests || strings.Contains(w.Body.String(), all) {
+	// An account that has written all it may is refused at that, as ever, for
+	// what needs room: giving a role. Deleting an account needs none.
+	if w, _ := s.as("mk1", http.MethodPut, "/api/users/mk4/role", map[string]string{"role": "admin"}); w.Code != http.StatusTooManyRequests || strings.Contains(w.Body.String(), all) {
 		t.Errorf("an account past its own budget: %d %s", w.Code, w.Body)
 	}
 	// A view-only account's own password is not an administrator's doing.

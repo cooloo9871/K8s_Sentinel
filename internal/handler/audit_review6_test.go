@@ -1,0 +1,158 @@
+package handler
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+)
+
+// The sixth review, should-fix 1. Administrators can together use up the room
+// their deleting users and setting roles and passwords has in the log, and
+// some of them may be doing it on purpose. Stopping an account is not refused
+// for that: deleting it, taking from it every role that manages something,
+// setting its password. Each is done to an account once, and again only after
+// something that does need room, or a sign-in.
+func TestAnAdministratorCanAlwaysTakeAnAccountAway(t *testing.T) {
+	takenAway = &takenOnce{role: map[string]bool{}, password: map[string]bool{}}
+	s := newAuditServer(t)
+	at := time.Now()
+	s.frozen = &at
+	s.admins("abuser", "thief", "third")
+	usedUp := func() {
+		t.Helper()
+		for s.log.Reserve("abuser", true) == nil {
+		}
+		if err := s.log.Reserve("someone", true); err != audit.ErrApart {
+			t.Fatalf("the room is not used up: %v", err)
+		}
+	}
+	usedUp()
+	put := func(path string, body any) *http.Response {
+		t.Helper()
+		w, _ := s.as("root", http.MethodPut, path, body)
+		return w.Result()
+	}
+	role := func(account, role string) int {
+		t.Helper()
+		return put("/api/users/"+account+"/role", map[string]string{"role": role}).StatusCode
+	}
+	password := func(account, to string) int {
+		t.Helper()
+		return put("/api/users/"+account+"/password", map[string]string{"password": to}).StatusCode
+	}
+	// What gives, or takes nothing, needs room, and there is none.
+	if w, _ := s.as("root", http.MethodPut, "/api/users/abuser/role", map[string]string{"role": "admin"}); w.Code != http.StatusTooManyRequests || !strings.Contains(w.Body.String(), "Deleting a user") {
+		t.Errorf("giving a role with the room used up: %d %s", w.Code, w.Body)
+	}
+	// Another change is not refused for it: that room is another.
+	if w, _ := s.as("root", http.MethodPut, "/api/settings/session-ttl", map[string]int{"sessionTTL": 1800}); w.Code != http.StatusNoContent {
+		t.Errorf("another change: %d %s", w.Code, w.Body)
+	}
+	// Taking the role that manages: always, once.
+	if got := role("abuser", "viewer"); got != http.StatusNoContent {
+		t.Errorf("taking an administrator's role: %d", got)
+	}
+	if got := role("abuser", "viewer"); got != http.StatusTooManyRequests {
+		t.Errorf("giving the same role again, which takes nothing: %d", got)
+	}
+	// Setting a password: once, and again once the account has signed in.
+	if got := password("thief", "Reset-By-Admin-1"); got != http.StatusNoContent {
+		t.Errorf("setting a password: %d", got)
+	}
+	if got := password("thief", "Reset-By-Admin-2"); got != http.StatusTooManyRequests {
+		t.Errorf("setting it again: %d", got)
+	}
+	if w := s.anonymous(http.MethodPost, "/api/auth/login", map[string]string{"username": "thief", "password": "Reset-By-Admin-1"}); w.Code != http.StatusOK {
+		t.Fatalf("the account signs in: %d %s", w.Code, w.Body)
+	}
+	if got := password("thief", "Reset-By-Admin-3"); got != http.StatusNoContent {
+		t.Errorf("setting a password after the account signed in: %d", got)
+	}
+	// An account that was made and has never signed in: nobody is in it.
+	at = at.Add(time.Hour)
+	if w, _ := s.as("root", http.MethodPost, "/api/users", map[string]any{"username": "unused", "password": "Never-Signed-In-1", "role": "viewer"}); w.Code != http.StatusCreated {
+		t.Fatalf("making an account: %d %s", w.Code, w.Body)
+	}
+	usedUp()
+	if got := password("unused", "Reset-By-Admin-5"); got != http.StatusTooManyRequests {
+		t.Errorf("setting the password of an account nobody has signed in to: %d", got)
+	}
+	if w, _ := s.as("root", http.MethodDelete, "/api/users/unused", nil); w.Code != http.StatusNoContent {
+		t.Errorf("deleting it: %d %s", w.Code, w.Body)
+	}
+	// One that failed took nothing: the next is not refused for it.
+	if got := password("third", "x"); got != http.StatusBadRequest {
+		t.Errorf("a password that is too short: %d", got)
+	}
+	if got := password("third", "Reset-By-Admin-4"); got != http.StatusNoContent {
+		t.Errorf("setting a password after one that was refused: %d", got)
+	}
+	// Deleting: always.
+	for _, account := range []string{"abuser", "thief", "third"} {
+		if w, e := s.as("root", http.MethodDelete, "/api/users/"+account, nil); w.Code != http.StatusNoContent || e == nil || e.Status != http.StatusNoContent {
+			t.Errorf("deleting %s: %d %s; entry %+v", account, w.Code, w.Body, e)
+		}
+	}
+	// With room again an account is given a managing role, and that can be
+	// taken from it once more when the room is gone.
+	s.admins("abuser")
+	if got := role("abuser", "viewer"); got != http.StatusNoContent {
+		t.Errorf("an account of the same name, made anew: %d", got)
+	}
+	at = at.Add(30 * time.Minute)
+	if got := role("abuser", "admin"); got != http.StatusNoContent {
+		t.Fatalf("giving a role with room: %d", got)
+	}
+	usedUp()
+	if got := role("abuser", "viewer"); got != http.StatusNoContent {
+		t.Errorf("taking the role it was given since: %d", got)
+	}
+	// A full volume refuses these as it refuses any change.
+	s.space.Free = 1 << 20
+	if w, _ := s.as("root", http.MethodDelete, "/api/users/abuser", nil); w.Code != http.StatusInsufficientStorage {
+		t.Errorf("deleting an account on a full volume: %d %s", w.Code, w.Body)
+	}
+}
+
+type connOf struct {
+	full   bool
+	served []string
+}
+
+func (c *connOf) Serve(account string) bool {
+	c.served = append(c.served, account)
+	return !c.full
+}
+
+// The sixth review, must-fix 1. The server is told whose request is under way
+// on a connection, once the session has been found good, and a request is
+// refused when it says the account has as many as it may. Nobody's request is
+// not counted to anybody.
+func TestTheServerIsToldWhoseRequestIsUnderWay(t *testing.T) {
+	s := newAuditServer(t)
+	get := func(c *connOf, token string) int {
+		req := httptest.NewRequest(http.MethodGet, "/api/audit?limit=1", nil)
+		if token != "" {
+			req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
+		}
+		w := httptest.NewRecorder()
+		s.h.ServeHTTP(w, req.WithContext(WithConn(req.Context(), c)))
+		return w.Code
+	}
+	c := &connOf{}
+	if got := get(c, s.token("root")); got != http.StatusOK || len(c.served) != 1 || c.served[0] != "root" {
+		t.Errorf("a signed-in request: %d, the server was told %v", got, c.served)
+	}
+	c = &connOf{}
+	if got := get(c, ""); got != http.StatusUnauthorized || len(c.served) != 0 {
+		t.Errorf("a request of nobody's: %d, the server was told %v", got, c.served)
+	}
+	c = &connOf{full: true}
+	if got := get(c, s.token("root")); got != http.StatusTooManyRequests {
+		t.Errorf("one more than the account may have under way: %d", got)
+	}
+}
