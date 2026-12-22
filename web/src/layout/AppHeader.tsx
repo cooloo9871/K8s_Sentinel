@@ -84,9 +84,7 @@ const PATH_OVERRIDES: Record<string, { label: string; to?: string }[]> = {
   ],
 }
 
-function useBreadcrumbs() {
-  const { pathname } = useLocation()
-
+export function breadcrumbs(pathname: string): { label: string; to?: string }[] {
   if (PATH_OVERRIDES[pathname]) {
     return [{ label: 'Home', to: '/dashboard' }, ...PATH_OVERRIDES[pathname]]
   }
@@ -104,10 +102,14 @@ function useBreadcrumbs() {
   ]
   segments.forEach((seg) => {
     // A rule's or a config's generated id names nothing; the page title has its name.
-    if (/^(alert|rsyslog)-\d+$/.test(seg)) return
+    if ((parent === '/security/alerts' || parent === '/security/rsyslog') && /^(alert|rsyslog)-\d+$/.test(seg)) return
     crumbs.push({ label: ROUTE_LABELS[seg] ?? seg })
   })
   return crumbs
+}
+
+function useBreadcrumbs() {
+  return breadcrumbs(useLocation().pathname)
 }
 
 interface Props {
