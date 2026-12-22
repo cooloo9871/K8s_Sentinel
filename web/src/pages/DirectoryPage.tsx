@@ -14,6 +14,7 @@ import {
 } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { FormActions, FORM_WIDTH } from '../components/SettingsLayout'
 
 const said = (err: unknown, fallback: string) =>
   err instanceof Error && err.message ? err.message : fallback
@@ -105,7 +106,7 @@ export function DirectoryPage() {
         <h4 className="text-xl font-semibold">Active Directory</h4>
       </div>
 
-      <div className="flex max-w-3xl flex-col gap-4">
+      <div className={`flex flex-col gap-4 ${FORM_WIDTH}`}>
         <Card>
           <CardHeader className="border-b pb-3">
             <CardTitle className="text-sm font-medium">Connection</CardTitle>
@@ -253,9 +254,9 @@ export function DirectoryPage() {
         )}
 
         {canManage && (
-          <div>
+          <FormActions>
             <Button size="sm" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
-          </div>
+          </FormActions>
         )}
       </div>
     </>

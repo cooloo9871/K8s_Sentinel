@@ -6,6 +6,7 @@ import { Input } from '@/components/ui/input'
 import { internalNetworksApi, type InternalNetwork } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { FormActions, FORM_WIDTH } from '../components/SettingsLayout'
 
 // The address ranges outside the cluster that are the organisation's own. The
 // Network Topology draws an address in one as that network's, not as the
@@ -47,8 +48,8 @@ export function InternalNetworksPage() {
         <h4 className="text-xl font-semibold">Internal Networks</h4>
       </div>
 
-      <Card className="max-w-2xl">
-        <CardContent className="pt-5 flex flex-col gap-3">
+      <Card className={FORM_WIDTH}>
+        <CardContent className="flex flex-col gap-3 pt-4">
           {failed ? (
             <div className="flex flex-col gap-3">
               <p className="text-sm text-destructive">Failed to load internal networks.</p>
@@ -58,7 +59,7 @@ export function InternalNetworksPage() {
             <div className="text-sm text-muted-foreground">Loading…</div>
           ) : (<>
             {rows.length > 0 && (
-              <div className="grid grid-cols-[1fr_1fr_2rem] gap-x-3 gap-y-2 items-center">
+              <div className="grid grid-cols-[1fr_1fr_auto] items-center gap-x-2 gap-y-2">
                 <span className="text-xs text-muted-foreground">Name</span>
                 <span className="text-xs text-muted-foreground">Address range (CIDR)</span>
                 <span />
@@ -96,16 +97,14 @@ export function InternalNetworksPage() {
             {rows.length === 0 && !isAdmin && (
               <div className="text-sm text-muted-foreground">No internal networks.</div>
             )}
-            {isAdmin && (
-              <div className="flex items-center gap-2 pt-1">
-                <Button size="sm" variant="outline" onClick={() => setRows(rs => [...(rs ?? []), { name: '', cidr: '' }])}>
-                  + Add Network
-                </Button>
-                <Button size="sm" onClick={save} disabled={saving}>
-                  {saving ? 'Saving…' : 'Save'}
-                </Button>
-              </div>
-            )}
+            {isAdmin && (<>
+              <Button size="sm" variant="outline" className="w-fit" onClick={() => setRows(rs => [...(rs ?? []), { name: '', cidr: '' }])}>
+                + Add Network
+              </Button>
+              <FormActions>
+                <Button size="sm" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+              </FormActions>
+            </>)}
           </>)}
         </CardContent>
       </Card>

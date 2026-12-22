@@ -2,6 +2,8 @@ import { useCallback, useEffect, useState } from 'react'
 import { useMatch, useNavigate } from 'react-router-dom'
 import { Card, CardHeader, CardTitle, CardContent } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { Field, FormActions, FORM_WIDTH, RowAction } from '../components/SettingsLayout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
@@ -236,7 +238,7 @@ export function UsersPage() {
         <div className="mb-6">
           <h4 className="text-xl font-semibold">New User</h4>
         </div>
-        <Card className="max-w-2xl">
+        <Card className={FORM_WIDTH}>
           <CardContent className="pt-4 flex flex-col gap-3">
             <div className="flex flex-col gap-1">
               <Label className="text-xs">Account</Label>
@@ -291,81 +293,78 @@ export function UsersPage() {
         )}
       </div>
 
-      <div className="flex flex-col gap-2">
-        {users.map(u => (
-          <Card key={u.username}>
-            <CardContent className="flex flex-wrap items-center justify-between gap-2 py-3">
-              <div className="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1">
-                <span className="font-medium text-sm">{u.username}</span>
-                <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
-                {u.source === 'ad' && (
-                  <Badge variant="outline" className="text-[10px]">AD</Badge>
-                )}
-                {u.source === 'ad' && !u.assigned && (
-                  <Badge variant="outline" className="text-[10px]">By group</Badge>
-                )}
-                {u.username === me?.username && (
-                  <Badge variant="outline" className="text-[10px]">You</Badge>
-                )}
-                {u.namespaces.map(ns => (
-                  <Badge key={ns} variant="outline" className="font-mono text-[10px]">{ns}</Badge>
-                ))}
-              </div>
-              <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-                <span>{new Date(u.createdAt).toLocaleDateString()}</span>
-                {(canManage || u.username === me?.username) && u.source !== 'ad' && (
-                  <Button variant="ghost" size="sm" className="text-xs h-7"
-                    onClick={() => { setPwTarget(u.username); setNewPw('') }}>
-                    Change Password
-                  </Button>
-                )}
-                {canManage && u.username !== me?.username && (
-                  <Button variant="ghost" size="sm" className="text-xs h-7"
-                    onClick={() => {
-                      setAccessTarget(u.username)
-                      setAccessRole(u.role)
-                      setAccessLimited(u.namespaces.length > 0)
-                      setAccessNamespaces(u.namespaces)
-                    }}>
-                    Access
-                  </Button>
-                )}
-                {canManage && u.username !== me?.username && (
-                  <Button variant="ghost" size="sm" className="text-xs h-7 text-destructive hover:text-destructive"
-                    onClick={() => setDeleteTarget(u.username)}>
-                    Delete
-                  </Button>
-                )}
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+      <Card>
+        <CardContent className="p-0">
+          <Table>
+            <TableHeader>
+              <TableRow>
+                <TableHead>Name</TableHead>
+                <TableHead>Role</TableHead>
+                <TableHead>Access</TableHead>
+                <TableHead>Created</TableHead>
+                <TableHead className="text-right">Actions</TableHead>
+              </TableRow>
+            </TableHeader>
+            <TableBody>
+              {users.map(u => (
+                <TableRow key={u.username}>
+                  <TableCell className="font-medium">
+                    <div className="flex items-center gap-2">
+                      {u.username}
+                      {u.source === 'ad' && <Badge variant="outline" className="text-[10px]">AD</Badge>}
+                      {u.source === 'ad' && !u.assigned && <Badge variant="outline" className="text-[10px]">By group</Badge>}
+                      {u.username === me?.username && <Badge variant="outline" className="text-[10px]">You</Badge>}
+                    </div>
+                  </TableCell>
+                  <TableCell>
+                    <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">
+                    {u.namespaces.length === 0 ? 'Whole cluster' : (
+                      <div className="flex flex-wrap gap-1">
+                        {u.namespaces.map(ns => <Badge key={ns} variant="outline" className="font-mono text-[10px]">{ns}</Badge>)}
+                      </div>
+                    )}
+                  </TableCell>
+                  <TableCell className="text-muted-foreground">{new Date(u.createdAt).toLocaleDateString()}</TableCell>
+                  <TableCell className="text-right">
+                    <div className="flex justify-end gap-1">
+                      {(canManage || u.username === me?.username) && u.source !== 'ad' && (
+                        <RowAction onClick={() => { setPwTarget(u.username); setNewPw('') }}>Change Password</RowAction>
+                      )}
+                      {canManage && u.username !== me?.username && (
+                        <RowAction onClick={() => {
+                          setAccessTarget(u.username)
+                          setAccessRole(u.role)
+                          setAccessLimited(u.namespaces.length > 0)
+                          setAccessNamespaces(u.namespaces)
+                        }}>Access</RowAction>
+                      )}
+                      {canManage && u.username !== me?.username && (
+                        <RowAction destructive onClick={() => setDeleteTarget(u.username)}>Delete</RowAction>
+                      )}
+                    </div>
+                  </TableCell>
+                </TableRow>
+              ))}
+            </TableBody>
+          </Table>
+        </CardContent>
+      </Card>
 
-      {/* Session Timeout */}
-      <Card className="mt-6">
+      <Card className={`mt-6 ${FORM_WIDTH}`}>
         <CardHeader className="border-b pb-3">
           <CardTitle className="text-sm font-medium">Session Timeout</CardTitle>
         </CardHeader>
-        <CardContent className="pt-4">
-          <div className="flex items-center gap-3">
-            <div className="flex flex-col gap-1">
-              <Label className="text-xs text-muted-foreground">Timeout (seconds)</Label>
-              <div className="flex items-center gap-2">
-                <Input
-                  className="h-8 text-sm w-32"
-                  value={ttlInput}
-                  onChange={e => setTtlInput(e.target.value)}
-                  disabled={!canManage}
-                  onKeyDown={e => e.key === 'Enter' && handleSaveTTL()}
-                />
-              </div>
-            </div>
-            {canManage && (
-              <Button size="sm" className="mt-4" onClick={handleSaveTTL}>Save</Button>
-            )}
-          </div>
-          <p className="mt-2 text-xs text-muted-foreground">Changes take effect on the next login. Active sessions are not affected.</p>
+        <CardContent className="flex flex-col gap-4 pt-4">
+          <Field label="Timeout (seconds)" htmlFor="session-ttl">
+            <Input id="session-ttl" className="h-8 w-36 text-sm" value={ttlInput}
+              onChange={e => setTtlInput(e.target.value)} disabled={!canManage}
+              onKeyDown={e => e.key === 'Enter' && handleSaveTTL()} />
+          </Field>
+          {canManage && (
+            <FormActions><Button size="sm" onClick={handleSaveTTL}>Save</Button></FormActions>
+          )}
         </CardContent>
       </Card>
 
