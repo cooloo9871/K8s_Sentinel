@@ -103,11 +103,6 @@ export function DirectoryPage() {
     <>
       <div className="mb-6">
         <h4 className="text-xl font-semibold">Active Directory</h4>
-        <p className="mt-1 max-w-3xl text-sm text-muted-foreground">
-          People sign in on the same form with their Active Directory name and password. Local accounts
-          keep working and are tried first, so a local admin can still sign in when Active Directory
-          cannot be reached.
-        </p>
       </div>
 
       <div className="flex max-w-3xl flex-col gap-4">
@@ -126,15 +121,11 @@ export function DirectoryPage() {
                 <Label htmlFor="ad-url" className="text-xs">Server URL</Label>
                 <Input id="ad-url" className="h-8 font-mono text-sm" placeholder="ldaps://dc01.example.com:636"
                   value={form.url} disabled={!canManage} onChange={e => set({ url: e.target.value })} />
-                <p className="text-[11px] text-muted-foreground">LDAPS only: passwords are never sent unencrypted.</p>
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-tls-name" className="text-xs">Certificate name (optional)</Label>
                 <Input id="ad-tls-name" className="h-8 font-mono text-sm" placeholder="dc01.example.com"
                   value={form.tlsServerName} disabled={!canManage} onChange={e => set({ tlsServerName: e.target.value })} />
-                <p className="text-[11px] text-muted-foreground">
-                  The name on the server's certificate, when the URL has an IP address or another name.
-                </p>
               </div>
             </div>
             <div className="flex flex-col gap-1">
@@ -143,19 +134,12 @@ export function DirectoryPage() {
                 className="rounded-md border bg-transparent px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
                 placeholder="-----BEGIN CERTIFICATE-----"
                 value={form.caCert} onChange={e => set({ caCert: e.target.value })} />
-              <p className="text-[11px] text-muted-foreground">
-                The certificate authority that issued the domain controller's certificate. The server's
-                certificate is always checked.
-              </p>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-bind" className="text-xs">Bind account</Label>
                 <Input id="ad-bind" className="h-8 font-mono text-sm" placeholder="svc-sentinel@example.com"
                   value={form.bindDN} disabled={!canManage} onChange={e => set({ bindDN: e.target.value })} />
-                <p className="text-[11px] text-muted-foreground">
-                  An ordinary account Sentinel reads the directory with. It needs no special rights.
-                </p>
               </div>
               <div className="flex flex-col gap-1">
                 <Label htmlFor="ad-bind-password" className="text-xs">Bind password</Label>
@@ -168,7 +152,6 @@ export function DirectoryPage() {
               <Label htmlFor="ad-base" className="text-xs">Base DN</Label>
               <Input id="ad-base" className="h-8 font-mono text-sm" placeholder="DC=example,DC=com"
                 value={form.baseDN} disabled={!canManage} onChange={e => set({ baseDN: e.target.value })} />
-              <p className="text-[11px] text-muted-foreground">Where accounts and groups are searched for.</p>
             </div>
           </CardContent>
         </Card>
@@ -178,16 +161,11 @@ export function DirectoryPage() {
             <CardTitle className="text-sm font-medium">Group access</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3 pt-4">
-            <p className="text-xs text-muted-foreground">
-              Members of a group, nested groups included, sign in with the role and namespaces given here.
-              For someone in several, the first from the top applies. A role given to one account on the
-              Users page wins over these. An account with neither is refused.
-            </p>
             {form.mappings.length > 0 && (
               <div className="grid grid-cols-[1.4fr_10rem_1.2fr_auto] items-center gap-x-2 gap-y-2">
                 <span className="text-xs text-muted-foreground">AD group (name or DN)</span>
                 <span className="text-xs text-muted-foreground">Role</span>
-                <span className="text-xs text-muted-foreground">Namespaces (empty: whole cluster)</span>
+                <span className="text-xs text-muted-foreground">Namespaces</span>
                 <span />
                 {form.mappings.map((m, i) => (
                   // Rows have no identity but their place, and are edited in place.
@@ -224,7 +202,7 @@ export function DirectoryPage() {
               </div>
             )}
             {form.mappings.length === 0 && (
-              <p className="text-sm text-muted-foreground">No groups. Only accounts added on the Users page can sign in.</p>
+              <p className="text-sm text-muted-foreground">No groups.</p>
             )}
             {canManage && (
               <Button size="sm" variant="outline" className="w-fit"
@@ -241,10 +219,6 @@ export function DirectoryPage() {
               <CardTitle className="text-sm font-medium">Test</CardTitle>
             </CardHeader>
             <CardContent className="flex flex-col gap-3 pt-4">
-              <p className="text-xs text-muted-foreground">
-                Tries the settings above as they are now, saved or not. With a username it also shows which
-                groups that account is in and what they give it. Nobody's password is asked for.
-              </p>
               <div className="flex items-end gap-2">
                 <div className="flex flex-col gap-1">
                   <Label htmlFor="ad-test-user" className="text-xs">Username (optional)</Label>
