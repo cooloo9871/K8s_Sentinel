@@ -5,6 +5,8 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
+	"sync"
 
 	"github.com/go-chi/chi/v5"
 
@@ -86,9 +88,22 @@ func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 	}
 }
 
+// roleUse is held while a role is deleted and while the group mappings are
+// saved. Each looks at what the other writes, and between its look and its
+// write the other must not get in: that would leave a group on a role that is
+// gone.
+var roleUse sync.Mutex
+
 func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *auth.DirectoryStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := auth.Role(chi.URLParam(r, "name"))
+		// Said first: moving accounts and groups off it would not help.
+		if d, ok := roles.Get(name); ok && d.BuiltIn {
+			roleError(w, auth.ErrRoleBuiltIn)
+			return
+		}
+		roleUse.Lock()
+		defer roleUse.Unlock()
 		// An account left on a role that is gone could do nothing at all.
 		n := 0
 		for _, u := range users.List() {
@@ -105,14 +120,14 @@ func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *
 			return
 		}
 		// Nor would whoever signs in through a group that is mapped to it,
-		// whether or not anyone has yet.
-		n = 0
+		// whether or not anyone has yet. A group may have several rows.
+		groups := map[string]bool{}
 		for _, m := range directory.Get().Mappings {
 			if m.Role == name {
-				n++
+				groups[strings.ToLower(m.Group)] = true
 			}
 		}
-		if n > 0 {
+		if n := len(groups); n > 0 {
 			msg := fmt.Sprintf("%d Active Directory groups have this role. Give them another role first.", n)
 			if n == 1 {
 				msg = "1 Active Directory group has this role. Give it another role first."

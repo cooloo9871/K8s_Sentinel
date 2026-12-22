@@ -149,10 +149,14 @@ func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, use
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
 		}
+		// From the check that each mapping's role exists to the save, no role
+		// is deleted.
+		roleUse.Lock()
 		c, err := cleanDirectoryConfig(body, roles)
 		if err == nil {
 			err = store.Save(c)
 		}
+		roleUse.Unlock()
 		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
