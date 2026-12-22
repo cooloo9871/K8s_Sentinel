@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -226,5 +227,95 @@ func TestARoleAGroupIsMappedToIsNotDeleted(t *testing.T) {
 	}
 	if w := do(h, root, http.MethodDelete, "/api/roles/auditor", ""); w.Code != http.StatusConflict {
 		t.Errorf("delete the role still mapped: %d", w.Code)
+	}
+}
+
+// rolesAndGroups is a handler tree over its own stores with an admin signed
+// in, and a helper that saves the group mappings.
+func rolesAndGroups(t *testing.T) (http.Handler, *http.Cookie, *auth.RoleStore, *auth.DirectoryStore) {
+	t.Helper()
+	users := auth.NewUserStore(filepath.Join(t.TempDir(), "users.json"))
+	roles := auth.NewRoleStore(filepath.Join(t.TempDir(), "roles.json"))
+	settings := auth.NewDirectoryStore(filepath.Join(t.TempDir(), "directory.json"))
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	users.Delete("admin")
+	if err := users.Create("root", "longenough", auth.RoleAdmin, nil); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := users.Get("root")
+	token, err := auth.SignToken(secret, u, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := New(Config{Users: users, Roles: roles, Secret: secret, DirectorySettings: settings})
+	return h, &http.Cookie{Name: "sentinel_token", Value: token}, roles, settings
+}
+
+// What is wrong with deleting a built-in role is that it is built in; told to
+// move the groups first, an administrator would do so and be refused again.
+func TestABuiltInRoleIsRefusedAsBuiltInWhoeverHasIt(t *testing.T) {
+	h, root, _, _ := rolesAndGroups(t)
+	if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"Readers","role":"viewer"}]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("save mappings: %d %s", w.Code, w.Body.String())
+	}
+	for _, name := range []string{"viewer", "admin"} {
+		if w := do(h, root, http.MethodDelete, "/api/roles/"+name, ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "A built-in role cannot be changed.") {
+			t.Errorf("delete %s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+}
+
+// The refusal counts groups. One group may have several rows, each for other
+// namespaces.
+func TestAGroupMappedTwiceIsCountedOnce(t *testing.T) {
+	h, root, _, _ := rolesAndGroups(t)
+	if w := do(h, root, http.MethodPost, "/api/roles", `{"name":"netops","permissions":{"events":"view"}}`); w.Code != http.StatusCreated {
+		t.Fatalf("create: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"Net Ops","role":"netops","namespaces":["shop"]},{"group":"Net Ops","role":"netops","namespaces":["payments"]}]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("save mappings: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(h, root, http.MethodDelete, "/api/roles/netops", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "1 Active Directory group has this role. Give it another role first.") {
+		t.Errorf("delete: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// A group mapped to a role at the very moment the role is deleted: one of the
+// two is refused. Both going through would leave a group on a role that is
+// gone, which is what the refusal is there to prevent.
+func TestAMappingSavedWhileItsRoleIsDeletedLeavesNoGroupOnAMissingRole(t *testing.T) {
+	h, root, roles, settings := rolesAndGroups(t)
+	for i := 0; i < 500; i++ {
+		if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[]}`); w.Code != http.StatusNoContent {
+			t.Fatalf("clear mappings: %d %s", w.Code, w.Body.String())
+		}
+		if w := do(h, root, http.MethodPost, "/api/roles", `{"name":"racer","permissions":{"events":"view"}}`); w.Code != http.StatusCreated && w.Code != http.StatusConflict {
+			t.Fatalf("create: %d %s", w.Code, w.Body.String())
+		}
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		var mapped, deleted int
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			<-start
+			mapped = do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"G","role":"racer"}]}`).Code
+		}()
+		go func() {
+			defer wg.Done()
+			<-start
+			deleted = do(h, root, http.MethodDelete, "/api/roles/racer", "").Code
+		}()
+		close(start)
+		wg.Wait()
+
+		_, exists := roles.Get("racer")
+		onRacer := len(settings.Get().Mappings) == 1
+		if onRacer && !exists {
+			t.Fatalf("round %d: the mapping was saved (%d) and the role deleted (%d): a group is left on a role that is gone", i, mapped, deleted)
+		}
+		if mapped != http.StatusNoContent && deleted != http.StatusNoContent {
+			t.Fatalf("round %d: both were refused (%d, %d); one of them should go through", i, mapped, deleted)
+		}
 	}
 }
