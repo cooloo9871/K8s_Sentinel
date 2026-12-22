@@ -1,4 +1,4 @@
-import { useState } from 'react'
+import { Fragment, useState } from 'react'
 import { useLocation, NavLink } from 'react-router-dom'
 import { IconChevronRight } from '@tabler/icons-react'
 import logoUrl from '../assets/sentinel-logo-black.svg'
@@ -22,7 +22,9 @@ import {
 // area: the part of the product the page belongs to. It is listed for an
 // account whose role lets it view that area.
 // A page of several areas is listed for an account that views any of them.
-type NavItem = { to: string; label: string; area: Area | Area[]; clusterOnly?: boolean }
+// first: the first entry of a set within its group. A thin line is drawn above
+// it, so the sets are told apart without being named.
+type NavItem = { to: string; label: string; area: Area | Area[]; clusterOnly?: boolean; first?: boolean }
 type NavGroup = { label: string; items: NavItem[] }
 
 // The collapsible groups, as data: the open/closed state is keyed by label, so
@@ -67,9 +69,9 @@ const GROUPS: NavGroup[] = [
       { to: '/settings/users', label: 'Users', area: 'system', clusterOnly: true },
       { to: '/settings/roles', label: 'Roles', area: 'system', clusterOnly: true },
       { to: '/settings/directory', label: 'Active Directory', area: 'system', clusterOnly: true },
-      { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true },
+      { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true, first: true },
       { to: '/security/rsyslog', label: 'Syslog', area: 'notifications', clusterOnly: true },
-      { to: '/settings/retention', label: 'Event Retention', area: 'system', clusterOnly: true },
+      { to: '/settings/retention', label: 'Event Retention', area: 'system', clusterOnly: true, first: true },
       { to: '/settings/networks', label: 'Internal Networks', area: 'system', clusterOnly: true },
     ],
   },
@@ -162,12 +164,15 @@ export function AppSidebar() {
                   <SidebarMenu>
                     {group.items
                       .filter(shown)
-                      .map(item => (
-                      <SidebarMenuItem key={item.to}>
-                        <SidebarMenuButton asChild isActive={isActive(item.to)} className={GROUP_ITEM_CLASS}>
-                          <NavLink to={item.to}>{item.label}</NavLink>
-                        </SidebarMenuButton>
-                      </SidebarMenuItem>
+                      .map((item, i) => (
+                      <Fragment key={item.to}>
+                        {item.first && i > 0 && <li role="separator" className="mx-2 my-1.5 h-px bg-sidebar-border" />}
+                        <SidebarMenuItem>
+                          <SidebarMenuButton asChild isActive={isActive(item.to)} className={GROUP_ITEM_CLASS}>
+                            <NavLink to={item.to}>{item.label}</NavLink>
+                          </SidebarMenuButton>
+                        </SidebarMenuItem>
+                      </Fragment>
                     ))}
                   </SidebarMenu>
                 </SidebarGroupContent>
