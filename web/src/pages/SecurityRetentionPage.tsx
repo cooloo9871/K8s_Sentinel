@@ -12,6 +12,9 @@ import { useToast } from '../layout/AppToaster'
 import { useSecurityEvents } from '../layout/SecurityEventsProvider'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
 import { Field, FormActions, FORM_WIDTH } from '../components/SettingsLayout'
+import { changed, saveChanged, summary, type Part } from '../utils/retentionSave'
+
+const SECURITY = 'Security Events', ADMISSION = 'Admission Events', TOPOLOGY = 'Network Topology'
 
 // A whole number within its range. The range is in the label, the units too.
 function NumberField({ label, value, min, max, disabled, onChange }: {
@@ -25,8 +28,8 @@ function NumberField({ label, value, min, max, disabled, onChange }: {
   )
 }
 
-function Section({ title, failed, loading, onRetry, children }: {
-  title: string; failed: boolean; loading: boolean; onRetry: () => void; children: React.ReactNode
+function Section({ title, failed, loading, error, onRetry, children }: {
+  title: string; failed: boolean; loading: boolean; error?: string; onRetry: () => void; children: React.ReactNode
 }) {
   return (
     <Card>
@@ -42,7 +45,10 @@ function Section({ title, failed, loading, onRetry, children }: {
         ) : loading ? (
           <div className="text-sm text-muted-foreground">Loading…</div>
         ) : (
-          <div className="grid grid-cols-3 gap-3">{children}</div>
+          <div className="flex flex-col gap-3">
+            <div className="grid grid-cols-3 gap-3">{children}</div>
+            {error && <p role="alert" className="text-sm text-destructive">Not saved: {error}</p>}
+          </div>
         )}
       </CardContent>
     </Card>
@@ -56,45 +62,57 @@ export function SecurityRetentionPage() {
   const { applyRetention } = useSecurityEvents()
   const { applyRetention: applyAdmissionRetention } = useAdmissionEvents()
 
+  // For each kind: what the form holds, and what the server last said it holds.
   const [security, setSecurity] = useState<SecurityRetention | null>(null)
   const [admission, setAdmission] = useState<AdmissionRetention | null>(null)
   const [topology, setTopology] = useState<TopologyRetention | null>(null)
+  const [saved, setSaved] = useState<{ security: SecurityRetention | null; admission: AdmissionRetention | null; topology: TopologyRetention | null }>({ security: null, admission: null, topology: null })
   const [secError, setSecError] = useState(false)
   const [admError, setAdmError] = useState(false)
   const [topoError, setTopoError] = useState(false)
+  const [notSaved, setNotSaved] = useState<Record<string, string>>({})
   const [saving, setSaving] = useState(false)
 
   const fetchAll = () => {
-    setSecError(false); setAdmError(false); setTopoError(false)
-    securityRetentionApi.get().then(setSecurity).catch(() => setSecError(true))
-    admissionRetentionApi.get().then(setAdmission).catch(() => setAdmError(true))
-    topologyRetentionApi.get().then(setTopology).catch(() => setTopoError(true))
+    setSecError(false); setAdmError(false); setTopoError(false); setNotSaved({})
+    securityRetentionApi.get().then(v => { setSecurity(v); setSaved(s => ({ ...s, security: v })) }).catch(() => setSecError(true))
+    admissionRetentionApi.get().then(v => { setAdmission(v); setSaved(s => ({ ...s, admission: v })) }).catch(() => setAdmError(true))
+    topologyRetentionApi.get().then(v => { setTopology(v); setSaved(s => ({ ...s, topology: v })) }).catch(() => setTopoError(true))
   }
 
   useEffect(() => { fetchAll() }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
-  // One Save for the page. Each kind is its own request, so one can be refused
-  // while the others are kept; the refusal names which.
+  // One Save for the page; see retentionSave.ts for which requests go out.
+  // What was kept shows what the server returned; what was not keeps what was
+  // typed and says so in its own card until it is saved.
+  const parts: Part[] = [
+    { name: SECURITY, value: security, saved: saved.security, set: v => securityRetentionApi.set(v as SecurityRetention) },
+    { name: ADMISSION, value: admission, saved: saved.admission, set: v => admissionRetentionApi.set(v as AdmissionRetention) },
+    { name: TOPOLOGY, value: topology, saved: saved.topology, set: v => topologyRetentionApi.set(v as TopologyRetention) },
+  ]
   const save = async () => {
     setSaving(true)
-    const failed: string[] = []
-    const attempt = async (name: string, run: () => Promise<void>) => {
-      try { await run() } catch (e) { failed.push(e instanceof Error && e.message ? `${name}: ${e.message}` : name) }
+    const outcomes = await saveChanged(parts)
+    const errors = { ...notSaved }
+    for (const o of outcomes) {
+      if (!o.ok) { errors[o.name] = o.error; continue }
+      delete errors[o.name]
+      if (o.name === SECURITY) {
+        const v = o.saved as SecurityRetention
+        setSecurity(v); setSaved(s => ({ ...s, security: v })); applyRetention(v.maxWarnings, v.maxCriticals)
+      } else if (o.name === ADMISSION) {
+        const v = o.saved as AdmissionRetention
+        setAdmission(v); setSaved(s => ({ ...s, admission: v })); applyAdmissionRetention(v.maxEvents, v.ttlDays)
+      } else {
+        const v = o.saved as TopologyRetention
+        setTopology(v); setSaved(s => ({ ...s, topology: v }))
+      }
     }
-    await Promise.all([
-      security && attempt('Security Events', async () => {
-        const updated = await securityRetentionApi.set(security)
-        setSecurity(updated); applyRetention(updated.maxWarnings, updated.maxCriticals)
-      }),
-      admission && attempt('Admission Events', async () => {
-        const updated = await admissionRetentionApi.set(admission)
-        setAdmission(updated); applyAdmissionRetention(updated.maxEvents, updated.ttlDays)
-      }),
-      topology && attempt('Network Topology', async () => { setTopology(await topologyRetentionApi.set(topology)) }),
-    ])
+    setNotSaved(errors)
     setSaving(false)
-    if (failed.length) toast.error(`Failed to update retention. ${failed.join('; ')}`)
-    else toast.success('Retention updated.')
+    const result = summary(outcomes)
+    if (result.ok) toast.success(result.text)
+    else toast.error(result.text)
   }
 
   return (
@@ -104,7 +122,7 @@ export function SecurityRetentionPage() {
       </div>
 
       <div className={`flex flex-col gap-4 ${FORM_WIDTH}`}>
-        <Section title="Security Events" failed={secError} loading={!security} onRetry={fetchAll}>
+        <Section title={SECURITY} error={notSaved[SECURITY]} failed={secError} loading={!security} onRetry={fetchAll}>
           {security && (<>
             <NumberField label="Keep for (1–90 days)" min={1} max={90} disabled={!isAdmin}
               value={security.ttlDays} onChange={ttlDays => setSecurity({ ...security, ttlDays })} />
@@ -115,7 +133,7 @@ export function SecurityRetentionPage() {
           </>)}
         </Section>
 
-        <Section title="Admission Events" failed={admError} loading={!admission} onRetry={fetchAll}>
+        <Section title={ADMISSION} error={notSaved[ADMISSION]} failed={admError} loading={!admission} onRetry={fetchAll}>
           {admission && (<>
             <NumberField label="Keep for (1–365 days)" min={1} max={365} disabled={!isAdmin}
               value={admission.ttlDays} onChange={ttlDays => setAdmission({ ...admission, ttlDays })} />
@@ -124,7 +142,7 @@ export function SecurityRetentionPage() {
           </>)}
         </Section>
 
-        <Section title="Network Topology" failed={topoError} loading={!topology} onRetry={fetchAll}>
+        <Section title={TOPOLOGY} error={notSaved[TOPOLOGY]} failed={topoError} loading={!topology} onRetry={fetchAll}>
           {topology && (<>
             <NumberField label="Keep for (1–7 days)" min={1} max={7} disabled={!isAdmin}
               value={topology.days} onChange={days => setTopology({ days })} />
@@ -133,7 +151,7 @@ export function SecurityRetentionPage() {
 
         {isAdmin && (
           <FormActions>
-            <Button size="sm" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+            <Button size="sm" onClick={save} disabled={saving || !parts.some(changed)}>{saving ? 'Saving…' : 'Save'}</Button>
           </FormActions>
         )}
       </div>
