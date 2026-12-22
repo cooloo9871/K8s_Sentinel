@@ -8,6 +8,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"sigs.k8s.io/yaml"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -108,6 +109,7 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 			} `json:"metadata"`
 		}
 		parsed := yaml.Unmarshal([]byte(body.RawYaml), &manifest) == nil
+		family, scope := manifestKind(manifest.Kind)
 		// The policy that isolates quarantined pods is Sentinel's to write. Edited
 		// here it could let them all back on the network while every page still
 		// called them quarantined, by an account whose role has no say over
@@ -136,7 +138,6 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 				}
 			}
 			if want := r.URL.Query().Get("scope"); want != "" && manifest.Kind != "" {
-				family, scope := manifestKind(manifest.Kind)
 				if family != policyKind(r) || (scope == "cluster") != (want == "cluster") {
 					writeError(w, http.StatusBadRequest, fmt.Sprintf(
 						"manifest kind %s does not match the policy being edited; changing it would leave the original in place. Create a new policy instead", manifest.Kind))
@@ -147,18 +148,38 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 		// A create under a name that is taken replaced that policy without a
 		// word, which for one that is enforcing is a rule swapped unseen.
 		if parsed && chi.URLParam(r, "name") == "" && manifest.Metadata.Name != "" {
-			family, scope := manifestKind(manifest.Kind)
 			if _, err := store.GetCNP(r.Context(), family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name); err == nil {
 				writeError(w, http.StatusConflict, fmt.Sprintf(
 					"A network policy named %q already exists. Choose another name.", manifest.Metadata.Name))
 				return
 			}
 		}
+		named := parsed && manifest.Metadata.Name != ""
+		if scope == "cluster" {
+			// A namespace written into a cluster-wide policy is not where it is.
+			manifest.Metadata.Namespace = ""
+		}
+		if named {
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).was)
+		}
 		if err := store.ApplyCNPRaw(r.Context(), body.RawYaml, claimsFromCtx(r).Username); err != nil {
+			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if named {
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).now)
+		}
 		w.WriteHeader(http.StatusNoContent)
+	}
+}
+
+// auditCNP is auditPolicy for a network policy.
+func auditCNP(r *http.Request, store *k8s.Store, family, scope, namespace, name string, side func(*auditRec, any)) {
+	a := auditOf(r)
+	a.target(namespace, name)
+	if rec, err := store.GetCNP(r.Context(), family, scope, namespace, name); err == nil {
+		side(a, audit.Manifest(rec.RawYAML))
 	}
 }
 
@@ -187,7 +208,9 @@ func deleteCNP(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "this policy is what isolates quarantined pods; release them on the Quarantine page instead")
 			return
 		}
+		auditCNP(r, store, kind, scope, ns, chi.URLParam(r, "name"), (*auditRec).was)
 		if err := store.DeleteCNP(r.Context(), kind, scope, ns, chi.URLParam(r, "name")); err != nil {
+			auditOf(r).cause(err)
 			writeError(w, http.StatusNotFound, err.Error())
 			return
 		}

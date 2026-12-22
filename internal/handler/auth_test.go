@@ -38,7 +38,7 @@ func TestLoggingOutRevokesTheToken(t *testing.T) {
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
 	w := httptest.NewRecorder()
-	logoutHandler(users, secret)(w, req)
+	logoutHandler(users, secret, nil)(w, req)
 
 	if w.Code != http.StatusNoContent {
 		t.Errorf("status = %d, want 204", w.Code)
@@ -56,7 +56,7 @@ func TestLoggingOutWithAnUnusableTokenStillClearsTheCookie(t *testing.T) {
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: "not-a-jwt"})
 	w := httptest.NewRecorder()
 
-	logoutHandler(users, []byte("0123456789abcdef0123456789abcdef"))(w, req)
+	logoutHandler(users, []byte("0123456789abcdef0123456789abcdef"), nil)(w, req)
 
 	if w.Code != http.StatusNoContent {
 		t.Errorf("status = %d, want 204", w.Code)
@@ -82,7 +82,7 @@ func TestLoggingOutIgnoresAForeignToken(t *testing.T) {
 
 	req := httptest.NewRequest(http.MethodPost, "/api/auth/logout", nil)
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: foreign})
-	logoutHandler(users, []byte("0123456789abcdef0123456789abcdef"))(httptest.NewRecorder(), req)
+	logoutHandler(users, []byte("0123456789abcdef0123456789abcdef"), nil)(httptest.NewRecorder(), req)
 
 	if users.IsTokenRevoked(claims.ID) {
 		t.Error("a token signed with another secret was added to the blocklist")

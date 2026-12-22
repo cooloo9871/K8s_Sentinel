@@ -144,11 +144,16 @@ func TestSignInsThroughADAreInTheAuditLog(t *testing.T) {
 	s.signIn("alice", adPassword)
 	s.signIn("alice", "wrong")
 	s.signIn("nora", adPassword)
+	do(s.h, sessionCookie(s.signIn("alice", adPassword+"")), http.MethodPost, "/api/auth/logout", "")
 	var got []string
 	for _, e := range s.audit.List() {
 		got = append(got, fmt.Sprintf("%s %s %d", e.Action, e.User, e.Status))
+		if e.Source != "ad" {
+			t.Errorf("%s by %s is not said to be an Active Directory account's", e.Action, e.User)
+		}
 	}
 	want := []string{
+		"Sign out alice 204",
 		"Sign in (Active Directory) alice 200",
 		"Sign in (Active Directory) alice 401",
 		"Sign in (Active Directory) nora 403",

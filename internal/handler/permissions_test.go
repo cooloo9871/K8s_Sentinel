@@ -145,6 +145,7 @@ var routePerms = map[string][]perm{
 	"DELETE /api/rsyslog/{id}": notifyM,
 
 	"GET /api/audit":                       systemV,
+	"GET /api/audit/export":                systemV,
 	"GET /api/users":                       systemV,
 	"GET /api/roles":                       systemV,
 	"GET /api/settings/session-ttl":        systemV,

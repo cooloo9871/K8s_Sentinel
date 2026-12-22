@@ -75,6 +75,8 @@ func createRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 			return
 		}
 		store.Create(c)
+		auditOf(r).target("", c.Name)
+		auditOf(r).now(c)
 		_ = scans.Start(c.ID)
 		writeJSON(w, http.StatusCreated, viewRegistry(c, scans))
 	}
@@ -87,6 +89,10 @@ func updateRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 			return
 		}
 		c.ID = chi.URLParam(r, "id")
+		if old, found := store.Get(c.ID); found {
+			auditOf(r).target("", old.Name)
+			auditOf(r).was(old)
+		}
 		if err := c.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
@@ -104,6 +110,8 @@ func updateRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 		// What is being scanned, or how, may have changed: start over.
 		scans.Restart(c.ID)
 		saved, _ := store.Get(c.ID)
+		auditOf(r).target("", saved.Name)
+		auditOf(r).now(saved)
 		writeJSON(w, http.StatusOK, viewRegistry(saved, scans))
 	}
 }
@@ -141,6 +149,10 @@ func keepPassword(store *registry.Store, c *registry.Config, w http.ResponseWrit
 func deleteRegistry(store *registry.Store, scans *registry.Scanner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		if old, found := store.Get(id); found {
+			auditOf(r).target("", old.Name)
+			auditOf(r).was(old)
+		}
 		if !store.Delete(id) {
 			writeError(w, http.StatusNotFound, "not found")
 			return
@@ -150,8 +162,11 @@ func deleteRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 	}
 }
 
-func scanRegistry(scans *registry.Scanner) http.HandlerFunc {
+func scanRegistry(store *registry.Store, scans *registry.Scanner) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if c, found := store.Get(chi.URLParam(r, "id")); found {
+			auditOf(r).target("", c.Name)
+		}
 		switch err := scans.Start(chi.URLParam(r, "id")); {
 		case errors.Is(err, registry.ErrNotFound):
 			writeError(w, http.StatusNotFound, "not found")
@@ -181,6 +196,8 @@ func testRegistry(store *registry.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditOf(r).target("", c.Name)
+		auditOf(r).now(c)
 		if !keepPassword(store, &c, w) {
 			return
 		}

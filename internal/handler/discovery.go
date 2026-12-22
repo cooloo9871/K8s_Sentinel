@@ -16,6 +16,8 @@ func getDiscoveryProfiles(store *k8s.Store) http.HandlerFunc {
 
 func clearDiscoveryProfiles(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		cleared := inScope(scopeOf(r), store.Discovery.All(), func(p *k8s.PodProfile) string { return p.Namespace })
+		auditOf(r).was(map[string]any{"profiles": len(cleared), "namespaces": []string(scopeOf(r))})
 		store.Discovery.Clear(scopeOf(r))
 		w.WriteHeader(http.StatusNoContent)
 	}

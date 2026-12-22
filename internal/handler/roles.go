@@ -51,6 +51,15 @@ func roleError(w http.ResponseWriter, err error) {
 	writeError(w, status, string(msg[0]-32)+msg[1:]+".")
 }
 
+// auditRole is auditUser for a role.
+func auditRole(r *http.Request, roles *auth.RoleStore, name auth.Role, side func(*auditRec, any)) {
+	a := auditOf(r)
+	a.target("", string(name))
+	if def, ok := roles.Get(name); ok {
+		side(a, def)
+	}
+}
+
 func createRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -65,6 +74,7 @@ func createRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 			roleError(w, err)
 			return
 		}
+		auditRole(r, roles, body.Name, (*auditRec).now)
 		w.WriteHeader(http.StatusCreated)
 	}
 }
@@ -80,19 +90,34 @@ func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
 		}
-		if err := roles.Update(auth.Role(chi.URLParam(r, "name")), body.Permissions); err != nil {
+		name := auth.Role(chi.URLParam(r, "name"))
+		auditRole(r, roles, name, (*auditRec).was)
+		if err := roles.Update(name, body.Permissions); err != nil {
 			roleError(w, err)
 			return
 		}
+		auditRole(r, roles, name, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-// roleUse is held while a role is deleted and while the group mappings are
-// saved. Each looks at what the other writes, and between its look and its
-// write the other must not get in: that would leave a group on a role that is
-// gone.
+// roleUse is held while a role is deleted, while the group mappings are saved
+// and while an account is given a role. Each looks at what the other writes,
+// and between its look and its write the other must not get in: that would
+// leave a group or an account on a role that is gone.
 var roleUse sync.Mutex
+
+// onRole runs give, which puts an account on the role, if the role is there,
+// and keeps it there meanwhile. It reports whether it was.
+func onRole(roles *auth.RoleStore, role auth.Role, give func()) bool {
+	roleUse.Lock()
+	defer roleUse.Unlock()
+	if _, ok := roles.Get(role); !ok {
+		return false
+	}
+	give()
+	return true
+}
 
 func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *auth.DirectoryStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
@@ -135,6 +160,7 @@ func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *
 			writeError(w, http.StatusConflict, msg)
 			return
 		}
+		auditRole(r, roles, name, (*auditRec).was)
 		if err := roles.Delete(name); err != nil {
 			roleError(w, err)
 			return

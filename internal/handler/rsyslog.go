@@ -71,9 +71,13 @@ func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 			return
 		}
 		cfg.ID = fmt.Sprintf("rsyslog-%d", time.Now().UnixMilli())
+		auditOf(r).target("", cfg.Name)
 		if err := store.Create(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
+		}
+		if saved, found := store.Get(cfg.ID); found {
+			auditOf(r).now(saved)
 		}
 		writeJSON(w, http.StatusCreated, cfg)
 	}
@@ -92,9 +96,16 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 			return
 		}
 		cfg.ID = id
+		if old, found := store.Get(id); found {
+			auditOf(r).was(old)
+		}
+		auditOf(r).target("", cfg.Name)
 		if !store.Update(cfg) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
+		}
+		if saved, found := store.Get(id); found {
+			auditOf(r).now(saved)
 		}
 		writeJSON(w, http.StatusOK, cfg)
 	}
@@ -103,6 +114,10 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 func deleteRsyslog(store *rsyslog.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		if old, found := store.Get(id); found {
+			auditOf(r).target("", old.Name)
+			auditOf(r).was(old)
+		}
 		if !store.Delete(id) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -128,6 +143,8 @@ func testRsyslog(disp *rsyslog.Dispatcher) http.HandlerFunc {
 		if cfg.Protocol == "" {
 			cfg.Protocol = "udp"
 		}
+		auditOf(r).target("", cfg.Name)
+		auditOf(r).now(cfg)
 		if err := disp.TestSend(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

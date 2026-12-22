@@ -100,7 +100,7 @@ func main() {
 	go securityStore.Run(ctx, store)
 
 	alerts := alert.NewStore(data("alerts.json"))
-	auditStore := audit.NewStore(data("audit.json"))
+	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
 
@@ -254,6 +254,8 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 	}
+	// What the audit log has counted and not yet written.
+	auditStore.Flush()
 	log.Printf("shutdown complete")
 }
 

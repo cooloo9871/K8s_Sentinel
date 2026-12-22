@@ -96,6 +96,7 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			return
 		}
 		action, source := "Sign in", ""
+		detail := &auditRec{}
 		u, ok := users.Authenticate(body.Username, body.Password)
 		// A name that is a local account's is that account's alone: it is not
 		// tried against Active Directory, where another could answer to it.
@@ -103,15 +104,15 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			action, source = "Sign in (Active Directory)", auth.SourceDirectory
 			var status int
 			var refusal string
-			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password); status != http.StatusOK {
-				recordLogin(auditStore, action, source, body.Username, ip, status)
+			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password, detail); status != http.StatusOK {
+				recordLogin(auditStore, action, source, body.Username, ip, status, refusal, detail)
 				http.Error(w, refusal, status)
 				return
 			}
 			ok = true
 		}
 		if !ok {
-			recordLogin(auditStore, action, source, body.Username, ip, http.StatusUnauthorized)
+			recordLogin(auditStore, action, source, body.Username, ip, http.StatusUnauthorized, "invalid credentials", detail)
 			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
 		}
@@ -131,7 +132,7 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			SameSite: http.SameSiteStrictMode,
 			MaxAge:   users.GetSessionTTL(),
 		})
-		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK)
+		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK, "", detail)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           u.Username,
 			"role":               u.Role,
@@ -145,20 +146,29 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 // recordLogin logs a sign-in attempt: the account it was for, the source IP as
 // the target, and the outcome as the status (200 ok, 401 wrong credentials, and
 // through Active Directory 403 in no mapped group, 503 not reachable). Failed attempts are the point — the log answers "who tried to
-// sign in as whom, from where". The password is never recorded.
-func recordLogin(store *audit.Store, action, source, username, ip string, status int) {
+// sign in as whom, from where". The password is never recorded. A sign-in
+// through Active Directory can change the account, by what its groups give it
+// now: detail has it as it was and as it is.
+func recordLogin(store *audit.Store, action, source, username, ip string, status int, reason string, detail *auditRec) {
 	if store == nil {
 		return
 	}
-	store.Record(audit.Entry{
+	e := audit.Entry{
 		User:   username,
 		Source: source,
 		Action: action,
+		Kind:   kindSession,
+		Verb:   verbSignIn,
 		Target: ip,
+		IP:     ip,
 		Method: http.MethodPost,
 		Path:   "/api/auth/login",
 		Status: status,
-	})
+		Reason: reason,
+	}
+	describeChange(&e, detail, auditKinds[kindSession])
+	e.Verb = verbSignIn
+	store.Record(e)
 }
 
 // clientIP is the source the login limiter keys on. By default it is the
@@ -203,12 +213,14 @@ func setSessionTTLHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "sessionTTL must be a positive integer (seconds)", http.StatusBadRequest)
 			return
 		}
+		auditOf(r).was(map[string]int{"sessionTTL": users.GetSessionTTL()})
 		users.SetSessionTTL(body.SessionTTL)
+		auditOf(r).now(map[string]int{"sessionTTL": users.GetSessionTTL()})
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func logoutHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
+func logoutHandler(users *auth.UserStore, secret []byte, auditStore *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// The cookie is parsed here rather than read from the request context,
 		// because this route is deliberately public — so that logging out works
@@ -219,7 +231,21 @@ func logoutHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
 		if c, err := r.Cookie("sentinel_token"); err == nil {
 			if claims, err := auth.ParseToken(secret, c.Value); err == nil &&
 				claims.ID != "" && claims.ExpiresAt != nil {
+				ended := !users.IsTokenRevoked(claims.ID)
 				users.RevokeToken(claims.ID, claims.ExpiresAt.Time)
+				// Only a session that was still good is one that was ended.
+				if auditStore != nil && ended {
+					ip := clientIP(r)
+					// Which kind of account it is, is not in the token.
+					source := claims.Source
+					if u, ok := users.Get(claims.Username); ok {
+						source = u.Source
+					}
+					auditStore.Record(audit.Entry{
+						User: claims.Username, Source: source, Action: "Sign out", Kind: kindSession, Verb: verbSignOut,
+						Target: ip, IP: ip, Method: http.MethodPost, Path: "/api/auth/logout", Status: http.StatusNoContent,
+					})
+				}
 			}
 		}
 		http.SetCookie(w, &http.Cookie{
@@ -337,6 +363,16 @@ func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
 	}
 }
 
+// auditUser says which account a request is about, and gives the account as
+// it stands to one side of the entry: was, before the change, or now, after.
+func auditUser(r *http.Request, users *auth.UserStore, username string, side func(*auditRec, any)) {
+	a := auditOf(r)
+	a.target("", username)
+	if u, ok := users.Get(username); ok {
+		side(a, u)
+	}
+}
+
 func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *auth.DirectoryStore, directory Directory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
@@ -369,13 +405,18 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *a
 			return
 		}
 		if fromDirectory {
-			addDirectoryUser(w, users, settings, directory, body.Username, body.Role, namespaces)
+			addDirectoryUser(w, r, users, roles, settings, directory, body.Username, body.Role, namespaces)
 			return
 		}
-		if err := users.Create(body.Username, body.Password, body.Role, namespaces); err != nil {
+		if !onRole(roles, body.Role, func() { err = users.Create(body.Username, body.Password, body.Role, namespaces) }) {
+			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
+			return
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		auditUser(r, users, body.Username, (*auditRec).now)
 		w.WriteHeader(http.StatusCreated)
 	}
 }
@@ -407,10 +448,12 @@ func setUserNamespacesHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
 		if !users.SetNamespaces(username, namespaces) {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -438,10 +481,17 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
-		if !users.SetRole(username, body.Role) {
+		auditUser(r, users, username, (*auditRec).was)
+		found := false
+		if !onRole(roles, body.Role, func() { found = users.SetRole(username, body.Role) }) {
+			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
+			return
+		}
+		if !found {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -457,6 +507,7 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
 		if !users.Delete(username) {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
@@ -499,6 +550,7 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 				return
 			}
 		}
+		auditUser(r, users, username, (*auditRec).was)
 		if err := users.ChangePassword(username, body.Password); err != nil {
 			status := http.StatusBadRequest
 			if err.Error() == "user not found" {
@@ -507,6 +559,7 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 			http.Error(w, err.Error(), status)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).now)
 		// The change ends every session of that account, this one included when
 		// it is the user's own, so they are given a new one.
 		if claims.Username == username {

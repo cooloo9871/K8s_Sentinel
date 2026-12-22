@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"sigs.k8s.io/yaml"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 )
@@ -56,6 +57,17 @@ func getPolicy(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
+// auditPolicy says which tracing policy a request is about, and gives the
+// policy as the cluster has it to one side of the entry: was, before the
+// change, or now, after.
+func auditPolicy(r *http.Request, store *k8s.Store, namespace, name string, side func(*auditRec, any)) {
+	a := auditOf(r)
+	a.target(namespace, name)
+	if rec, err := store.Get(r.Context(), name, namespace); err == nil {
+		side(a, audit.Manifest(rec.RawYAML))
+	}
+}
+
 func createPolicy(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req createPolicyRequest
@@ -81,8 +93,12 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 		}
 		if req.Source == "yaml" {
 			if err := store.ApplyRaw(r.Context(), req.RawYAML, createdBy); err != nil {
+				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
+			}
+			if name, ns, ok := newPolicyIdentity(req); ok {
+				auditPolicy(r, store, ns, name, (*auditRec).now)
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
 			return
@@ -105,6 +121,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
+		auditPolicy(r, store, req.Form.Namespace, req.Form.Name, (*auditRec).now)
 		writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
 	}
 }
@@ -136,6 +153,14 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 
+		// Where the policy is: as the URL says, or for a caller that does not
+		// say, as the body does.
+		ns := wantNs
+		if !nsPinned {
+			ns = policyNamespace(req)
+		}
+		auditOf(r).target(ns, urlName)
+
 		// The editor's name rides along so a policy created before the
 		// created-by annotation existed gets adopted on its first save here —
 		// the store never overwrites an author that is already recorded.
@@ -166,10 +191,13 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			if refuseImageLock(w, r, store, urlName, wantNs) {
 				return
 			}
+			auditPolicy(r, store, ns, urlName, (*auditRec).was)
 			if err := store.ApplyRaw(r.Context(), req.RawYAML, editor); err != nil {
+				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
+			auditPolicy(r, store, ns, urlName, (*auditRec).now)
 			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 			return
 		}
@@ -200,10 +228,12 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 		if refuseImageLock(w, r, store, urlName, wantNs) {
 			return
 		}
+		auditPolicy(r, store, ns, urlName, (*auditRec).was)
 		if err := store.Apply(r.Context(), tp, editor); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
+		auditPolicy(r, store, ns, urlName, (*auditRec).now)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 	}
 }
@@ -226,7 +256,9 @@ func deletePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 
+		auditPolicy(r, store, namespace, name, (*auditRec).was)
 		if err := store.Delete(r.Context(), name, namespace); err != nil {
+			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete policy"})
 			return
 		}
@@ -253,7 +285,13 @@ func setPolicyMode(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "mode must be Monitoring or Protect"})
 			return
 		}
+		a := auditOf(r)
+		a.target(namespace, name)
+		if rec, err := store.Get(r.Context(), name, namespace); err == nil {
+			a.was(map[string]string{"mode": rec.Mode})
+		}
 		if err := store.SetPolicyMode(r.Context(), name, namespace, req.Mode); err != nil {
+			auditOf(r).cause(err)
 			if errors.Is(err, k8s.ErrUnconditional) {
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "This policy has no conditions, so it matches every call it watches and stays in Monitoring. Protect would kill every process it sees."})
 				return
@@ -261,6 +299,7 @@ func setPolicyMode(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
+		a.now(map[string]string{"mode": req.Mode})
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 	}
 }

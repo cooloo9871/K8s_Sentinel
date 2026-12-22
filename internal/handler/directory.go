@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
@@ -30,7 +31,7 @@ const directoryNoAccess = "this Active Directory account has not been given acce
 // without one, the first group mapping it matches does; with neither it is
 // refused. On a refusal it returns the status and what to tell the browser;
 // why AD refused goes to the log only.
-func directorySignIn(users *auth.UserStore, directory Directory, username, password string) (auth.User, int, string) {
+func directorySignIn(users *auth.UserStore, directory Directory, username, password string, detail *auditRec) (auth.User, int, string) {
 	du, err := directory.Authenticate(username, password)
 	switch {
 	case errors.Is(err, auth.ErrDirectoryUnavailable):
@@ -50,6 +51,11 @@ func directorySignIn(users *auth.UserStore, directory Directory, username, passw
 	if exists && u.Assigned {
 		return u, http.StatusOK, ""
 	}
+	// From here the sign-in changes the account: what its groups give it now
+	// replaces what they gave it before, or takes it away.
+	if exists {
+		detail.was(u)
+	}
 	if !du.Mapped {
 		// It came in by a group before and is in none now.
 		if exists {
@@ -60,13 +66,14 @@ func directorySignIn(users *auth.UserStore, directory Directory, username, passw
 	}
 	users.PutDirectoryUser(du.Username, du.Role, du.Namespaces)
 	u, _ = users.Get(du.Username)
+	detail.now(u)
 	return u, http.StatusOK, ""
 }
 
 // addDirectoryUser gives an AD account a role by name. The account is looked
 // up in the directory first, so a name that is nobody's is not added, and it
 // is stored under the name AD has for it.
-func addDirectoryUser(w http.ResponseWriter, users *auth.UserStore, settings *auth.DirectoryStore, directory Directory, username string, role auth.Role, namespaces []string) {
+func addDirectoryUser(w http.ResponseWriter, r *http.Request, users *auth.UserStore, roles *auth.RoleStore, settings *auth.DirectoryStore, directory Directory, username string, role auth.Role, namespaces []string) {
 	c := settings.Get()
 	if !c.Enabled {
 		http.Error(w, "Active Directory is not set up; do that under Settings, Active Directory first", http.StatusBadRequest)
@@ -81,10 +88,15 @@ func addDirectoryUser(w http.ResponseWriter, users *auth.UserStore, settings *au
 		http.Error(w, fmt.Sprintf("Active Directory has no account named %q", username), http.StatusNotFound)
 		return
 	}
-	if err := users.AddDirectoryUser(du.Username, role, namespaces); err != nil {
+	if !onRole(roles, role, func() { err = users.AddDirectoryUser(du.Username, role, namespaces) }) {
+		http.Error(w, fmt.Sprintf("there is no role named %q", role), http.StatusBadRequest)
+		return
+	}
+	if err != nil {
 		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
+	auditUser(r, users, du.Username, (*auditRec).now)
 	w.WriteHeader(http.StatusCreated)
 }
 
@@ -152,6 +164,7 @@ func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, use
 		// From the check that each mapping's role exists to the save, no role
 		// is deleted.
 		roleUse.Lock()
+		auditOf(r).was(store.Get())
 		c, err := cleanDirectoryConfig(body, roles)
 		if err == nil {
 			err = store.Save(c)
@@ -161,6 +174,7 @@ func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, use
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditOf(r).now(store.Get())
 		// What the accounts from the directory may do was decided under the
 		// old settings, so they sign in again.
 		users.EndDirectorySessions()
@@ -180,6 +194,10 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
 		}
+		// What was tried: the settings on the form and the account looked up.
+		tried := audit.Tree(body.Config).(map[string]any)
+		tried["username"] = body.Username
+		auditOf(r).now(tried)
 		c := store.WithSavedPassword(body.Config)
 		c.Enabled = true
 		if err := c.Validate(); err != nil {

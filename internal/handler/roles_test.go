@@ -319,3 +319,87 @@ func TestAMappingSavedWhileItsRoleIsDeletedLeavesNoGroupOnAMissingRole(t *testin
 		}
 	}
 }
+
+// An account given a role at the very moment the role is deleted: one of the
+// two is refused. Both going through would leave an account on a role that is
+// gone, which can do nothing at all.
+func TestAnAccountGivenARoleWhileItIsDeletedIsNotLeftOnAMissingRole(t *testing.T) {
+	users := auth.NewUserStore(filepath.Join(t.TempDir(), "users.json"))
+	roles := auth.NewRoleStore(filepath.Join(t.TempDir(), "roles.json"))
+	settings := auth.NewDirectoryStore(filepath.Join(t.TempDir(), "directory.json"))
+	if err := settings.Save(auth.DirectoryConfig{Enabled: true, URL: "ldaps://dc.example.test", BindDN: "cn=reader,dc=example,dc=test", BindPassword: "x", BaseDN: "dc=example,dc=test"}); err != nil {
+		t.Fatal(err)
+	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	users.Delete("admin")
+	for _, name := range []string{"root", "mover"} {
+		if err := users.Create(name, "longenough", auth.RoleAdmin, nil); err != nil {
+			t.Fatal(err)
+		}
+	}
+	u, _ := users.Get("root")
+	token, err := auth.SignToken(secret, u, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := &http.Cookie{Name: "sentinel_token", Value: token}
+	h := New(Config{Users: users, Roles: roles, Secret: secret, DirectorySettings: settings, Directory: everyoneIsThere{}})
+
+	give := map[string]func() int{
+		"a new account": func() int {
+			return do(h, root, http.MethodPost, "/api/users", `{"username":"new","password":"longenough","role":"racer"}`).Code
+		},
+		"another role": func() int {
+			return do(h, root, http.MethodPut, "/api/users/mover/role", `{"role":"racer"}`).Code
+		},
+		"an Active Directory account": func() int {
+			return do(h, root, http.MethodPost, "/api/users", `{"username":"new","source":"ad","role":"racer"}`).Code
+		},
+	}
+	for name, giving := range give {
+		for i := 0; i < 300; i++ {
+			users.Delete("new")
+			users.SetRole("mover", auth.RoleAdmin)
+			if w := do(h, root, http.MethodPost, "/api/roles", `{"name":"racer","permissions":{"events":"view"}}`); w.Code != http.StatusCreated && w.Code != http.StatusConflict {
+				t.Fatalf("create: %d %s", w.Code, w.Body.String())
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var given, deleted int
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				given = giving()
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				deleted = do(h, root, http.MethodDelete, "/api/roles/racer", "").Code
+			}()
+			close(start)
+			wg.Wait()
+
+			_, exists := roles.Get("racer")
+			for _, u := range users.List() {
+				if u.Role == "racer" && !exists {
+					t.Fatalf("%s, round %d: %s was given the role (%d) and the role deleted (%d)", name, i, u.Username, given, deleted)
+				}
+			}
+			if given >= 300 && deleted != http.StatusNoContent {
+				t.Fatalf("%s, round %d: both were refused (%d, %d); one of them should go through", name, i, given, deleted)
+			}
+		}
+	}
+}
+
+type everyoneIsThere struct{}
+
+func (everyoneIsThere) Enabled() bool { return true }
+func (everyoneIsThere) Authenticate(string, string) (auth.DirectoryUser, error) {
+	return auth.DirectoryUser{}, auth.ErrDirectoryCredentials
+}
+
+func (everyoneIsThere) Lookup(_ auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
+	return auth.DirectoryUser{Username: username}, true, nil
+}

@@ -166,7 +166,7 @@ func TestRegistryRejectsWhatItCannotUse(t *testing.T) {
 		t.Errorf("test with bad credentials = %d %s", w.Code, w.Body)
 	}
 
-	if w = call(scanRegistry(scans), http.MethodPost, "/", nil, map[string]string{"id": "nope"}); w.Code != http.StatusNotFound {
+	if w = call(scanRegistry(store, scans), http.MethodPost, "/", nil, map[string]string{"id": "nope"}); w.Code != http.StatusNotFound {
 		t.Errorf("scan of an unknown registry = %d", w.Code)
 	}
 }
