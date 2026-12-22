@@ -249,12 +249,6 @@ export function UsersPage() {
               <div className="flex flex-col gap-1">
                 <Label htmlFor="new-username" className="text-xs">{newFromDirectory ? 'Active Directory username' : 'Username'} <span className="text-destructive">*</span></Label>
                 <Input id="new-username" className="h-8 text-sm" value={newUsername} onChange={e => setNewUsername(e.target.value)} />
-                {newFromDirectory && (
-                  <p className="text-[11px] text-muted-foreground">
-                    The account's logon name, such as jsmith or jsmith@example.com. It is looked up in
-                    Active Directory, and signs in with its password there: none is kept here.
-                  </p>
-                )}
               </div>
               {!newFromDirectory && (
                 <div className="flex flex-col gap-1">
@@ -305,10 +299,10 @@ export function UsersPage() {
                 <span className="font-medium text-sm">{u.username}</span>
                 <Badge variant={u.role === 'admin' ? 'default' : 'secondary'} className={`text-[10px] ${BUILT_IN.includes(u.role) ? 'capitalize' : ''}`}>{u.role}</Badge>
                 {u.source === 'ad' && (
-                  <Badge variant="outline" className="text-[10px]" title="Signs in through Active Directory">AD</Badge>
+                  <Badge variant="outline" className="text-[10px]">AD</Badge>
                 )}
                 {u.source === 'ad' && !u.assigned && (
-                  <Badge variant="outline" className="text-[10px]" title="Its role comes from an Active Directory group mapping. Changing its access here makes it this account's own.">By group</Badge>
+                  <Badge variant="outline" className="text-[10px]">By group</Badge>
                 )}
                 {u.username === me?.username && (
                   <Badge variant="outline" className="text-[10px]">You</Badge>

@@ -62,6 +62,16 @@ For multi-step tasks, state a brief plan:
 
 Strong success criteria let you loop independently. Weak criteria ("make it work") require constant clarification.
 
+## 5. UI Work
+
+The owner's rule: "Avoid unnecessary secondary labels and descriptions. Let the layout do the explaining."
+
+In practice:
+- No helper paragraphs, hints (tooltips included), captions or sub-labels under fields, headings, cards and buttons when the label, grouping, placeholder and order already say it.
+- When a hint carries real information, put it in the layout: a clearer label, a placeholder, grouping, order. Not another line of text.
+- Explanations of what a feature is or how it works belong in the documentation, not on the screen.
+- Keep what a user cannot do without: validation and error messages, the result of an action (such as a Test result), units or formats that cannot be shown as a placeholder, and warnings before destructive or irreversible actions.
+
 ---
 
 **These guidelines are working if:** fewer unnecessary changes in diffs, fewer rewrites due to overcomplication, and clarifying questions come before implementation rather than after mistakes.
