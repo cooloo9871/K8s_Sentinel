@@ -48,7 +48,12 @@ type auditServer struct {
 
 func newAuditServer(t *testing.T) *auditServer {
 	t.Helper()
-	dir := t.TempDir()
+	return newAuditServerIn(t, t.TempDir())
+}
+
+// newAuditServerIn is one over a directory that is given, and stays.
+func newAuditServerIn(t *testing.T, dir string) *auditServer {
+	t.Helper()
 	at := func(name string) string { return filepath.Join(dir, name) }
 	users := auth.NewUserStore(at("users.json"))
 	users.Delete("admin")
@@ -125,7 +130,7 @@ func (s *auditServer) as(account, method, path string, body any) (*httptest.Resp
 	req.RemoteAddr = "192.0.2.10:4711"
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
 	newest := func() string {
-		if p := s.log.Page(audit.Query{Limit: 1}); len(p.Entries) == 1 {
+		if p := s.log.Page(context.Background(), audit.Query{Limit: 1}); len(p.Entries) == 1 {
 			return p.Entries[0].ID
 		}
 		return ""

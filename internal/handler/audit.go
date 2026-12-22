@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"reflect"
 	"regexp"
 	"strings"
 
@@ -33,6 +34,15 @@ var stillAllowed = map[string]string{
 	"DELETE /api/discovery/profiles":           "removes what was learned",
 	"POST /api/quarantine":                     "containing a pod cannot wait for a disk",
 	"DELETE /api/quarantine/{namespace}/{pod}": "nor can undoing it",
+}
+
+// cannotWait are the ones among them that an account may still do when it has
+// written more to the log than one account may (see audit.Store.Spent). The
+// others are allowed on a full volume because they free room on it, which is
+// no reason to let an account past its budget.
+var cannotWait = map[string]bool{
+	"POST /api/quarantine":                     true,
+	"DELETE /api/quarantine/{namespace}/{pod}": true,
 }
 
 // whenTheLogCannotBeWritten is the one place that decides what a request that
@@ -63,7 +73,15 @@ func whenTheLogCannotBeWritten(route string) (refuse bool) {
 //
 // What it knows by itself is who, from where, which route and how it ended.
 // What was changed, field by field, is the handler's to say: see auditOf.
-func auditMiddleware(store *audit.Store) func(http.Handler) http.Handler {
+//
+// What was done is on file before the account is told it was done: the answer
+// is held until the entry is written (see statusRecorder).
+//
+// gated are the routes that have logGate in front of them, after their
+// permission checks: on those a refusal because of the log is the gate's to
+// give, so that an account that may not do the thing anyway is told that. On
+// any other route it is given here, before anything else.
+func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			if store == nil || r.Method == http.MethodGet || r.Method == http.MethodHead {
@@ -97,14 +115,62 @@ func auditMiddleware(store *audit.Store) func(http.Handler) http.Handler {
 				if p != nil {
 					panic(p)
 				}
+				rec.release()
 			}()
-			if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(r.Method+" "+routePattern(r)) {
-				writeError(rec, http.StatusInsufficientStorage, "The audit log cannot be written ("+err.Error()+"), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume.")
+			route := r.Method + " " + routePattern(r)
+			var refusal *logRefusal
+			if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(route) {
+				refusal = &logRefusal{http.StatusInsufficientStorage, "The audit log cannot be written (" + err.Error() + "), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume."}
+			} else if err := store.Spent(usernameFromCtx(r)); err != nil && !cannotWait[route] {
+				refusal = &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
+			}
+			if refusal != nil && !gated[route] {
+				writeError(rec, refusal.status, refusal.message)
 				return
+			}
+			if refusal != nil {
+				r = r.WithContext(context.WithValue(r.Context(), logRefusalKey{}, refusal))
 			}
 			next.ServeHTTP(rec, r)
 		})
 	}
+}
+
+// logRefusal is why a request is not carried out for the audit log's sake.
+type logRefusal struct {
+	status  int
+	message string
+}
+
+type logRefusalKey struct{}
+
+// logGate is where a request that the audit log cannot take is refused. It
+// goes last among the checks of a group of routes, so that the account's role
+// and namespaces have had their say first: an account that may not do the
+// thing is told so (403), whatever the state of the log.
+func logGate(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if refusal, ok := r.Context().Value(logRefusalKey{}).(*logRefusal); ok {
+			writeError(w, refusal.status, refusal.message)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// gatedRoutes are the routes of a router that have logGate in front of them.
+func gatedRoutes(r chi.Routes) map[string]bool {
+	gate := reflect.ValueOf(logGate).Pointer()
+	out := map[string]bool{}
+	_ = chi.Walk(r, func(method, route string, _ http.Handler, middlewares ...func(http.Handler) http.Handler) error {
+		for _, m := range middlewares {
+			if reflect.ValueOf(m).Pointer() == gate {
+				out[method+" "+route] = true
+			}
+		}
+		return nil
+	})
+	return out
 }
 
 // routePattern is the route a request was matched to, with its parameters
@@ -237,15 +303,21 @@ func describeChange(e *audit.Entry, detail *auditRec, schema audit.Schema) {
 
 // reasonWritten is why a request was refused or failed, as it is written down.
 //
-// It is what the account was told, with two things taken out of it. What the
+// It is what the account was told, with this taken out of it. What the
 // cluster said is not taken word for word: the API server refuses a manifest
 // by quoting the value it will not have, and a CEL expression by quoting the
 // expression. The entry says that the cluster refused it, as what, and which
-// fields. And where what the account was told quotes something the request
-// itself carried, the quotation is taken out: the account knows what it
-// sent, the log need not. The name of what was acted on stays, since the
-// entry has it anyway. On top of this the store scrubs every reason of what
-// reads like a credential: see audit.Scrub.
+// fields. A quotation of what the request carried under the name of a
+// credential (password, token, ...) is taken out. So is a quotation out of a
+// manifest the request carried, when it is four characters or more: a
+// manifest that cannot be read is refused by quoting the place, and the place
+// can be a secret's value. Any other quotation stays: a filter that is not
+// valid, the character that was expected. Words that are not quoted are never
+// taken out for being in the request: whoever is refused chose the request,
+// and would choose what the reason says. The
+// name of what was acted on stays, since the entry has it anyway. On top of
+// this the store scrubs every reason of what is shaped like a credential: see
+// audit.Scrub.
 func reasonWritten(said []byte, cause error, body []byte, known ...string) string {
 	var status apierrors.APIStatus
 	if errors.As(cause, &status) {
@@ -270,21 +342,56 @@ func reasonWritten(said []byte, cause error, body []byte, known ...string) strin
 	// A URL is cut to its host before anything else: quoted whole it would be
 	// taken out whole, host and all.
 	reason := audit.Scrub(refusalReason(said), true)
-	// A body that was not read to its end may hold what is quoted.
-	whole := len(body) <= auditPeek
-	return quoted.ReplaceAllStringFunc(reason, func(q string) string {
-		text := q[1 : len(q)-1]
+	isKnown := func(text string) bool {
 		for _, k := range known {
 			if text == k {
-				return q
+				return true
 			}
 		}
-		escaped, _ := json.Marshal(text)
-		if text == "" || whole && !bytes.Contains(body, []byte(text)) && !bytes.Contains(body, escaped[1:len(escaped)-1]) {
+		return false
+	}
+	// A body that was not read to its end may hold what is quoted.
+	whole := len(body) <= auditPeek
+	var sent any
+	manifest, credentials := "", map[string]bool{}
+	if whole && json.Unmarshal(body, &sent) == nil {
+		if m, ok := sent.(map[string]any); ok {
+			manifest, _ = m["rawYaml"].(string)
+		}
+		for _, c := range credentialsIn(sent, 0, nil) {
+			credentials[c] = true
+		}
+	}
+	return quoted.ReplaceAllStringFunc(reason, func(q string) string {
+		text := q[1 : len(q)-1]
+		if text == "" || isKnown(text) || whole && !credentials[text] && !(len(text) >= 4 && strings.Contains(manifest, text)) {
 			return q
 		}
 		return q[:1] + audit.Withheld + q[len(q)-1:]
 	})
+}
+
+// credentialsIn are the texts a request's body carries under the name of a
+// credential, as far down as a form goes.
+func credentialsIn(v any, depth int, out []string) []string {
+	if depth > 4 {
+		return out
+	}
+	switch t := v.(type) {
+	case map[string]any:
+		for k, e := range t {
+			if text, ok := e.(string); ok && audit.SecretKey(k) {
+				out = append(out, text)
+				continue
+			}
+			out = credentialsIn(e, depth+1, out)
+		}
+	case []any:
+		for _, e := range t {
+			out = credentialsIn(e, depth+1, out)
+		}
+	}
+	return out
 }
 
 // What a message quotes.
@@ -304,19 +411,33 @@ func refusalReason(said []byte) string {
 
 // statusRecorder captures the response status the audit entry records, and
 // for a refusal the start of what was said.
+//
+// It also holds the response back until the entry is written (release), so
+// that nobody is told a thing was done that the log does not yet have: a
+// process killed in between has then either both or the entry alone. A
+// response longer than maxHeld is not held past that, which no route that
+// changes something comes near.
 type statusRecorder struct {
 	http.ResponseWriter
-	status  int
-	written bool
-	said    bytes.Buffer
+	status   int
+	written  bool
+	said     bytes.Buffer
+	held     bytes.Buffer
+	headed   bool // WriteHeader was called
+	released bool
 }
+
+const maxHeld = 1 << 20
 
 func (s *statusRecorder) WriteHeader(code int) {
 	if !s.written {
 		s.status = code
 		s.written = true
 	}
-	s.ResponseWriter.WriteHeader(code)
+	s.headed = true
+	if s.released {
+		s.ResponseWriter.WriteHeader(code)
+	}
 }
 
 func (s *statusRecorder) Write(b []byte) (int, error) {
@@ -324,7 +445,28 @@ func (s *statusRecorder) Write(b []byte) (int, error) {
 	if s.status >= 400 && s.said.Len() < 2048 {
 		s.said.Write(b[:min(len(b), 2048-s.said.Len())])
 	}
-	return s.ResponseWriter.Write(b)
+	if !s.released && s.held.Len()+len(b) > maxHeld {
+		s.release()
+	}
+	if s.released {
+		return s.ResponseWriter.Write(b)
+	}
+	return s.held.Write(b)
+}
+
+// release sends what was held.
+func (s *statusRecorder) release() {
+	if s.released {
+		return
+	}
+	s.released = true
+	if s.headed {
+		s.ResponseWriter.WriteHeader(s.status)
+	}
+	if s.held.Len() > 0 {
+		_, _ = s.ResponseWriter.Write(s.held.Bytes())
+		s.held.Reset()
+	}
 }
 
 // auditTarget names what was acted on when the handler did not get as far as

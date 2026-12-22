@@ -37,7 +37,7 @@ const (
 	verbQuarantine = "Quarantine"
 	verbRelease    = "Release"
 	verbScan       = "Scan"
-	verbTest       = "Test"
+	verbTest       = audit.VerbTest
 	verbClear      = "Clear"
 	verbSignIn     = "Sign in"
 	verbSignOut    = "Sign out"

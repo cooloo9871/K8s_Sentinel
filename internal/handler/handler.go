@@ -81,12 +81,16 @@ func New(cfg Config) http.Handler {
 	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
 	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret, cfg.Audit))
 
+	// The routes with logGate among their checks; filled in once they are all
+	// there. See auditMiddleware.
+	gated := map[string]bool{}
+
 	// Authenticated routes
 	r.Group(func(r chi.Router) {
 		r.Use(authMiddleware(cfg.Secret, cfg.Users, cfg.Roles))
 		// Records every state-changing request behind the session (skips GET),
 		// what a role or a namespace limit refuses included.
-		r.Use(auditMiddleware(cfg.Audit))
+		r.Use(auditMiddleware(cfg.Audit, gated))
 		// A user who must change their password can reach only /me and their own
 		// password change until they do.
 		r.Use(mustChangeGate(cfg.Users))
@@ -116,14 +120,17 @@ func New(cfg Config) http.Handler {
 			r.With(clusterWide).Get("/api/mode", getMode(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage))
-				r.Post("/api/policies", createPolicy(cfg.Store))
-				r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
-				r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
-				r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
-				r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
-				r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
 				r.Group(func(r chi.Router) {
-					r.Use(clusterWide)
+					r.Use(logGate)
+					r.Post("/api/policies", createPolicy(cfg.Store))
+					r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
+					r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
+					r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
+					r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
+					r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(clusterWide, logGate)
 					r.Put("/api/mode", setMode(cfg.Store))
 				})
 			})
@@ -136,7 +143,7 @@ func New(cfg Config) http.Handler {
 			r.Use(needAny(perm{auth.AreaTracing, view}, perm{auth.AreaNetwork, view}, perm{auth.AreaAdmission, view}))
 			r.Get("/api/templates", listTemplates(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide)
+				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide, logGate)
 				r.Post("/api/templates", createTemplate(cfg.Store))
 				r.Put("/api/templates/{id}", updateTemplate(cfg.Store))
 				r.Delete("/api/templates/{id}", deleteTemplate(cfg.Store))
@@ -154,7 +161,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/cnp", listCNP(cfg.Store))
 			r.Get("/api/cnp/{name}", getCNP(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaNetwork, manage))
+				r.Use(need(auth.AreaNetwork, manage), logGate)
 				r.Post("/api/cnp", applyCNP(cfg.Store))
 				r.Put("/api/cnp/{name}", applyCNP(cfg.Store))
 				r.Delete("/api/cnp/{name}", deleteCNP(cfg.Store))
@@ -170,7 +177,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/vap-bindings", listVAPBindings(cfg.Store))
 			r.Get("/api/vap-bindings/{name}", getVAPBinding(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaAdmission, manage))
+				r.Use(need(auth.AreaAdmission, manage), logGate)
 				r.Post("/api/vap", applyVAP(cfg.Store, cfg.VulnGate.Refresh))
 				r.Put("/api/vap/{name}", applyVAP(cfg.Store, cfg.VulnGate.Refresh))
 				r.Delete("/api/vap/{name}", deleteVAP(cfg.Store))
@@ -185,7 +192,7 @@ func New(cfg Config) http.Handler {
 			r.Use(need(auth.AreaQuarantine, view))
 			r.Get("/api/quarantine", listQuarantined(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaQuarantine, manage))
+				r.Use(need(auth.AreaQuarantine, manage), logGate)
 				r.Post("/api/quarantine", quarantinePod(cfg.Store))
 				r.Delete("/api/quarantine/{namespace}/{pod}", releasePod(cfg.Store))
 			})
@@ -226,7 +233,7 @@ func New(cfg Config) http.Handler {
 				r.Get("/api/registries/{id}/images", registryImages(cfg.Registries, cfg.RegistryScans))
 				r.Get("/api/registries/{id}/findings", registryFindings(cfg.RegistryScans))
 				r.Group(func(r chi.Router) {
-					r.Use(need(auth.AreaVulnerabilities, manage))
+					r.Use(need(auth.AreaVulnerabilities, manage), logGate)
 					r.Post("/api/registries", createRegistry(cfg.Registries, cfg.RegistryScans))
 					r.Post("/api/registries/test", testRegistry(cfg.Registries))
 					r.Put("/api/registries/{id}", updateRegistry(cfg.Registries, cfg.RegistryScans))
@@ -242,7 +249,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/alerts", listAlerts(cfg.Alerts, cfg.Dispatcher))
 			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog, cfg.RsyslogDispatch))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaNotifications, manage))
+				r.Use(need(auth.AreaNotifications, manage), logGate)
 				r.Post("/api/alerts/test", testAlert(cfg.Dispatcher))
 				r.Post("/api/alerts", createAlert(cfg.Alerts))
 				r.Put("/api/alerts/{id}", updateAlert(cfg.Alerts))
@@ -265,7 +272,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/settings/internal-networks", getInternalNetworks(cfg.Store))
 			r.Get("/api/settings/directory", getDirectorySettings(cfg.DirectorySettings))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaSystem, manage))
+				r.Use(need(auth.AreaSystem, manage), logGate)
 				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles, cfg.DirectorySettings, cfg.Directory))
 				r.Put("/api/users/{username}/namespaces", setUserNamespacesHandler(cfg.Users))
 				r.Put("/api/users/{username}/role", setUserRoleHandler(cfg.Users, cfg.Roles))
@@ -283,6 +290,9 @@ func New(cfg Config) http.Handler {
 			})
 		})
 	})
+	for route := range gatedRoutes(r) {
+		gated[route] = true
+	}
 
 	return r
 }

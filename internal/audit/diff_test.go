@@ -144,7 +144,7 @@ func TestDiffNeverCarriesASecret(t *testing.T) {
 		for _, c := range changes {
 			got = append(got, show(c))
 		}
-		wantLines(t, got, "kind: ∅ → X", "spec.apiToken: ∅ → ∅ (set)", "spec.secret: ∅ → ∅ (set)")
+		wantLines(t, got, "kind: ∅ → X", "spec.apiToken: ∅ → ∅ (set)", "spec.secret.name: ∅ → tls-cert")
 	})
 	t.Run("the whole object is written out without them too", func(t *testing.T) {
 		out, ok := Render(Tree(cfg{URL: "u", Password: "hunter2", Hook: "https://hooks.example.com/services/T0", Stamp: 3, Added: "who knows"}), schema)

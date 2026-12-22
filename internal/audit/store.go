@@ -8,6 +8,7 @@ package audit
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"errors"
@@ -54,8 +55,9 @@ type Entry struct {
 	// Why it was refused or failed, as the account was told.
 	Reason string `json:"reason,omitempty"`
 	// How many requests the entry stands for when that is more than one, and
-	// when the last of them was: the same request sent again and again is
-	// written once more, with its count, not once each.
+	// when the last of them was: the same request refused again and again is
+	// written once more, with its count, not once each. Only what was refused
+	// or failed is ever counted so: what was done is an entry each time.
 	Count int    `json:"count,omitempty"`
 	Until string `json:"until,omitempty"`
 	// Each field the action changed, and how many more there were than fit.
@@ -76,6 +78,11 @@ const (
 	ObjectsUnread   = "not read"
 )
 
+// VerbTest is what was done when a setting was tried out: a connection to a
+// registry, a directory, a webhook. One that fails has still reached out, so
+// it is never summed up with the refusals: see Record.
+const VerbTest = "Test"
+
 // KindSession is the kind of a sign-in or sign-out. One that failed was sent
 // by nobody the log can name: the account in it is what was typed.
 const KindSession = "Session"
@@ -85,6 +92,7 @@ const (
 	KindLog       = "Audit log"
 	ActionRefused = "Refused requests, not listed"
 	ActionGap     = "Entries not written"
+	ActionRemoved = "Log file removed"
 	system        = "(Sentinel)"
 )
 
@@ -99,8 +107,12 @@ const (
 	// An attempt that was refused or failed. It changed nothing, so it has
 	// nothing to list: who, what, which one, why.
 	maxFailedLine = 2 << 10
-	// The same entry from the same account and address within this long is
-	// counted, and written once more when it ends with how many there were.
+	// What the log writes about itself: a summary names who was refused what.
+	maxSummaryLine = 32 << 10
+	// The same refusal or failure from the same account and address within
+	// this long is counted, and written once more when it ends with how many
+	// there were. What succeeded is never counted: it is written each time,
+	// before it is answered.
 	window = time.Minute
 	// How many different refused requests of one account are written within
 	// the window. Past it they are counted and one entry says how many: a
@@ -113,6 +125,18 @@ const (
 	theRest      = "the rest"
 	// How many accounts and addresses are followed at once.
 	maxFollowed = 4096
+	// How many accounts (or actions) a summary of what was not listed names,
+	// for one address or account and for all of them together, and how many
+	// addresses it keeps apart for each.
+	maxNamed, maxNamedByAll, maxFrom = 20, 200, 64
+	// What one account may add to the log: this much at once, and this much
+	// more each minute. An entry of what was done can be 128 KB when it holds
+	// a large policy before and after, and a role that may change things could
+	// otherwise fill the volume by changing them over and over. Ordinary work
+	// is nowhere near: 8 MiB is some hundreds of changes at once, and half a
+	// megabyte a minute is 720 MiB a day. See Spent.
+	budgetBurst     = 8 << 20
+	budgetPerMinute = 512 << 10
 	// How much of the volume must be free for the log to be ready (see Ready):
 	// it stops short of full, so that what is still allowed then can be
 	// written.
@@ -156,10 +180,13 @@ type Store struct {
 	reserved  bool  // the reserve file is held
 	fault     error // why the last write failed; nil when it did not
 	faultAt   time.Time
-	gap       gap
+	gaps      []gap
 	repeats   map[[sha256.Size]byte]*repeat
 	followed  map[string]*follow
+	budgets   map[string]*budget
 	lastSweep time.Time
+	// The lines found on file that are not entries, by where they are.
+	unreadable map[string]bool
 }
 
 // Options are what a Store is made with besides where it is.
@@ -173,6 +200,9 @@ type Options struct {
 	// Headroom and Reserve are the constants of those names, for a test on a
 	// small volume.
 	Headroom, Reserve int64
+	// NoSync leaves what was written to the system to put on the disk, for a
+	// test that writes a great many entries.
+	NoSync bool
 	// write stands in for the write of a line, for a test of one that fails.
 	write func(f *os.File, line []byte) (int, error)
 }
@@ -190,15 +220,26 @@ type Usage struct {
 	Total uint64 `json:"total"`
 	// Why the log cannot take an entry now; empty when it can.
 	Blocked string `json:"blocked,omitempty"`
+	// How many lines on file were passed over because they are not entries.
+	// Each is named in Sentinel's own log.
+	Unreadable int `json:"unreadable,omitempty"`
 }
 
+// gap is the entries of one day that could not be written.
 type gap struct {
+	day         string
 	count       int
 	first, last time.Time
 	why         string
 }
 
-// repeat is an entry that has been written, and how often it has come again.
+// budget is what an account may still add to the log, as of a moment.
+type budget struct {
+	left float64
+	at   time.Time
+}
+
+// repeat is a refusal that has been written, and how often it has come again.
 type repeat struct {
 	entry       Entry
 	since       time.Time
@@ -214,6 +255,131 @@ type follow struct {
 	entry       Entry // the first that was not written
 	count       int
 	first, last time.Time
+	// Who or what the ones not written were about, and from where.
+	named map[string]*named
+	seq   int
+	other named
+}
+
+// named is the attempts on one account (or of one action) that were not
+// listed, and the addresses they came from.
+type named struct {
+	count int
+	from  map[string]bool
+	more  bool // from more addresses than are kept apart
+	seq   int
+}
+
+func (n *named) add(ip string) {
+	n.count++
+	n.addr(ip)
+}
+
+func (n *named) addr(ip string) {
+	if n.from == nil {
+		n.from = map[string]bool{}
+	}
+	if ip == "" || n.from[ip] {
+		return
+	}
+	if len(n.from) >= maxFrom {
+		n.more = true
+		return
+	}
+	n.from[ip] = true
+}
+
+func (n *named) String() string {
+	from := make([]string, 0, len(n.from))
+	for ip := range n.from {
+		from = append(from, ip)
+	}
+	sort.Strings(from)
+	s := strconv.Itoa(n.count) + " attempt"
+	if n.count != 1 {
+		s += "s"
+	}
+	if len(from) == 0 {
+		return s
+	}
+	count := strconv.Itoa(len(from))
+	if n.more {
+		count = "more than " + count
+	}
+	s += " from " + count + " address"
+	if len(from) != 1 || n.more {
+		s += "es"
+	}
+	shown := from
+	if len(shown) > 3 {
+		shown = shown[:3]
+	}
+	s += " (" + strings.Join(shown, ", ")
+	if len(shown) < len(from) || n.more {
+		s += ", …"
+	}
+	return s + ")"
+}
+
+// note counts an attempt that is not written under what it was about. When
+// more are named than a summary holds, the one with the fewest attempts gives
+// its place up and is counted with the others: an account tried fifty times is
+// still named after thousands tried once.
+func (f *follow) note(name, ip string, max int) {
+	if name == "" {
+		name = "(none)"
+	}
+	if f.named == nil {
+		f.named = map[string]*named{}
+	}
+	n := f.named[name]
+	if n == nil {
+		if len(f.named) >= max {
+			least := ""
+			for k, v := range f.named {
+				if l := f.named[least]; l == nil || v.count < l.count || v.count == l.count && v.seq < l.seq {
+					least = k
+				}
+			}
+			l := f.named[least]
+			f.other.count += l.count
+			for from := range l.from {
+				f.other.addr(from)
+			}
+			f.other.more = f.other.more || l.more
+			delete(f.named, least)
+		}
+		f.seq++
+		n = &named{seq: f.seq}
+		f.named[name] = n
+	}
+	n.add(ip)
+}
+
+// summary is what was not listed, as the changes of the entry that says so:
+// each account (or action), how often, and from how many addresses.
+func (f *follow) summary() []Change {
+	names := make([]string, 0, len(f.named))
+	for k := range f.named {
+		names = append(names, k)
+	}
+	sort.Slice(names, func(i, j int) bool {
+		a, b := f.named[names[i]], f.named[names[j]]
+		if a.count != b.count {
+			return a.count > b.count
+		}
+		return names[i] < names[j]
+	})
+	out := make([]Change, 0, len(names)+1)
+	for _, k := range names {
+		text := f.named[k].String()
+		out = append(out, Change{Path: Limit(k, 96), After: &text})
+	}
+	if f.other.count > 0 {
+		text := f.other.String()
+		out = append(out, Change{Path: "(others)", After: &text})
+	}
+	return out
 }
 
 func NewStore(path string) *Store { return NewStoreWith(path, Options{}) }
@@ -237,13 +403,14 @@ func NewStoreWith(path string, opts Options) *Store {
 	s := &Store{
 		path: path, dir: strings.TrimSuffix(path, ".json"), opts: opts,
 		accounts: map[string]bool{}, repeats: map[[sha256.Size]byte]*repeat{}, followed: map[string]*follow{},
+		budgets: map[string]*budget{}, unreadable: map[string]bool{},
 	}
 	if err := os.MkdirAll(s.dir, 0700); err != nil {
 		log.Printf("audit: %v", err)
 	}
 	s.loadAccounts()
 	s.adopt()
-	if info, err := os.Stat(s.reservePath()); err == nil && info.Size() >= s.opts.Reserve {
+	if info, err := os.Lstat(s.reservePath()); err == nil && info.Mode().IsRegular() && info.Size() >= s.opts.Reserve {
 		s.reserved = true
 	} else if sp, err := s.opts.Space(s.dir); err != nil || !sp.ReadOnly && sp.Free >= uint64(s.opts.Headroom+s.opts.Reserve) {
 		s.hold()
@@ -260,6 +427,35 @@ type segment struct {
 	old bool
 }
 
+// validDay reports whether a text is a date: 2026-99-99 has the shape of one
+// and is none.
+func validDay(day string) bool {
+	_, err := time.Parse("2006-01-02", day)
+	return err == nil
+}
+
+// openFile opens a file of the log, which is a regular file and nothing else:
+// not a link to one elsewhere, not a pipe that would never be read to its end.
+func openFile(path string, flag int) (*os.File, error) {
+	before, err := os.Lstat(path)
+	if err == nil && !before.Mode().IsRegular() {
+		return nil, fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	f, err := os.OpenFile(path, flag, 0600)
+	if err != nil {
+		return nil, err
+	}
+	info, err := f.Stat()
+	if err == nil && (!info.Mode().IsRegular() || before != nil && !os.SameFile(before, info)) {
+		err = fmt.Errorf("%s is not a regular file", filepath.Base(path))
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func (g segment) name() string {
 	if g.old {
 		return g.day + ".old.jsonl"
@@ -273,7 +469,7 @@ func (s *Store) segments() []segment {
 	names, _ := os.ReadDir(s.dir)
 	var out []segment
 	for _, n := range names {
-		if m := segmentName.FindStringSubmatch(n.Name()); m != nil {
+		if m := segmentName.FindStringSubmatch(n.Name()); m != nil && validDay(m[1]) && n.Type().IsRegular() {
 			out = append(out, segment{day: m[1], old: m[2] != ""})
 		}
 	}
@@ -306,7 +502,7 @@ func (s *Store) Usage() Usage {
 	if s.opts.Now().Sub(s.usedAt) > 30*time.Second || s.usedAt.IsZero() {
 		s.measure()
 	}
-	u := Usage{Bytes: s.used}
+	u := Usage{Bytes: s.used, Unreadable: len(s.unreadable)}
 	if sp, err := s.opts.Space(s.dir); err == nil {
 		u.Free, u.Total = sp.Free, sp.Total
 	}
@@ -333,6 +529,7 @@ func (s *Store) Ready() error {
 
 func (s *Store) ready() error {
 	now := s.opts.Now()
+	s.check(now.UTC())
 	if s.fault != nil {
 		// A write failed. Whether one would now is found out by writing, which
 		// is tried again every few seconds, with what could not be written.
@@ -362,7 +559,7 @@ func (s *Store) ready() error {
 	// What a volume says about itself is not the last word: a write is. One
 	// byte of the reserve is written in place, which needs no room and fails
 	// when the volume cannot be written.
-	f, err := os.OpenFile(s.reservePath(), os.O_WRONLY, 0600)
+	f, err := openFile(s.reservePath(), os.O_WRONLY)
 	if err == nil {
 		_, err = f.WriteAt([]byte{0}, 0)
 		f.Close()
@@ -382,7 +579,7 @@ func (s *Store) reservePath() string { return filepath.Join(s.dir, "reserve") }
 // hold writes the reserve file. It is written out, not just sized: a file
 // with nothing written to it takes no room.
 func (s *Store) hold() bool {
-	f, err := os.OpenFile(s.reservePath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	f, err := openFile(s.reservePath(), os.O_CREATE|os.O_TRUNC|os.O_WRONLY)
 	if err != nil {
 		return false
 	}
@@ -419,10 +616,19 @@ func (s *Store) release() {
 
 // Record writes an entry, stamping it with the time and an ID.
 //
-// What is written is cut to what an entry may hold, whatever the request
-// carried: see limit. An entry the same as one just written is counted
+// What was done is written at once, as an entry of its own, and is on the
+// disk when Record returns: the log's last word on a thing is how the thing
+// stands, whenever Sentinel stops. Nothing that succeeded is counted or kept
+// for later.
+//
+// What was refused or failed changed nothing, and can be sent as often as
+// whoever sends it likes. One the same as one just written is counted
 // instead, and a refusal past what one account is written in a minute is
-// counted too: see window and maxRefusals.
+// counted too, under what it was about: see window and maxRefusals. A test
+// that failed is not among those: see VerbTest.
+//
+// What is written is cut to what an entry may hold, whatever the request
+// carried: see limit.
 func (s *Store) Record(e Entry) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -431,6 +637,10 @@ func (s *Store) Record(e Entry) {
 	limit(&e)
 
 	e.ID, e.Time, e.Count, e.Until = "", "", 0, ""
+	if !e.failed() {
+		s.write(e, now)
+		return
+	}
 	same, _ := json.Marshal(e)
 	key := sha256.Sum256(same)
 	if r, ok := s.repeats[key]; ok {
@@ -440,53 +650,120 @@ func (s *Store) Record(e Entry) {
 		r.count, r.last = r.count+1, now
 		return
 	}
-	if e.failed() {
-		who := []string{"account " + e.User}
-		if e.Kind == KindSession {
-			// A sign-in that failed has no account, only where it came from,
-			// and that can be made up where a proxy's word is taken for it.
-			who = []string{"address " + e.IP, everyAddress}
+	if e.Verb == VerbTest {
+		// It did something, though it failed: a bind to the directory, a
+		// connection out. Each different one is written, and what keeps them
+		// from filling the log is what keeps changes from it: see Spent.
+		s.repeats[key] = &repeat{entry: e, since: now}
+		s.write(e, now)
+		return
+	}
+	who := []string{"account " + e.User}
+	if e.Kind == KindSession {
+		// A sign-in that failed has no account, only where it came from,
+		// and that can be made up where a proxy's word is taken for it.
+		who = []string{"address " + e.IP, everyAddress}
+	}
+	var over *follow
+	overKey := ""
+	for i, key := range who {
+		f := s.followed[key]
+		if f == nil && len(s.followed) >= maxFollowed && key != everyAddress {
+			// More than are followed one by one: the rest are followed
+			// as one.
+			key = theRest
+			who[i] = key
+			f = s.followed[key]
 		}
-		var over *follow
-		for i, key := range who {
-			f := s.followed[key]
-			if f == nil && len(s.followed) >= maxFollowed && key != everyAddress {
-				// More than are followed one by one: the rest are followed
-				// as one.
-				key = theRest
-				who[i] = key
-				f = s.followed[key]
+		if f == nil {
+			f = &follow{since: now, limit: maxRefusals}
+			if key == everyAddress {
+				f.limit = maxSignIns
 			}
-			if f == nil {
-				f = &follow{since: now, limit: maxRefusals}
-				if key == everyAddress {
-					f.limit = maxSignIns
-				}
-				s.followed[key] = f
-			}
-			if over == nil && f.written >= f.limit {
-				over = f
-			}
+			s.followed[key] = f
 		}
-		if over != nil {
-			if over.count == 0 {
-				over.entry, over.first = e, now
-			}
-			over.count, over.last = over.count+1, now
-			return
+		if over == nil && f.written >= f.limit {
+			over, overKey = f, key
 		}
-		for _, key := range who {
-			s.followed[key].written++
+	}
+	if over != nil {
+		if over.count == 0 {
+			over.entry, over.first = e, now
 		}
+		over.count, over.last = over.count+1, now
+		// A sign-in is counted under the account it was for; what an account
+		// was refused, under what it tried.
+		name, max := e.Action, maxNamed
+		if e.Kind == KindSession || overKey == theRest {
+			name = e.User
+		}
+		if overKey == everyAddress || overKey == theRest {
+			max = maxNamedByAll
+		}
+		over.note(name, e.IP, max)
+		return
+	}
+	for _, key := range who {
+		s.followed[key].written++
 	}
 	if len(s.repeats) >= maxFollowed {
 		// What was refused goes on being counted as it was.
-		s.sweepOlder(now, now.Add(time.Hour), false)
+		s.sweepOlder(now.Add(time.Hour), false)
 	}
-	light := e
-	light.Changes, light.ChangesOmitted, light.Before, light.After, light.Objects = nil, 0, "", "", ""
-	s.repeats[key] = &repeat{entry: light, since: now}
+	s.repeats[key] = &repeat{entry: e, since: now}
 	s.write(e, now)
+}
+
+// ErrBudget is why an account's next change is refused: see Spent.
+var ErrBudget = errors.New("this account has written more to the audit log than one account may in so short a time")
+
+// Spent reports whether an account has used up what it may add to the log:
+// nil when it has not. It is asked before something is done that would be
+// written down, as Ready is.
+func (s *Store) Spent(user string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if b := s.budgets[user]; b != nil && s.refill(b, s.opts.Now()) <= 0 {
+		return ErrBudget
+	}
+	return nil
+}
+
+func (s *Store) refill(b *budget, now time.Time) float64 {
+	if d := now.Sub(b.at); d > 0 {
+		b.left = min(budgetBurst, b.left+d.Minutes()*budgetPerMinute)
+		b.at = now
+	}
+	return b.left
+}
+
+func (s *Store) charge(user string, n int, now time.Time) {
+	b := s.budgets[user]
+	if b == nil {
+		b = &budget{left: budgetBurst, at: now}
+		s.budgets[user] = b
+	}
+	s.refill(b, now)
+	b.left -= float64(n)
+}
+
+// Keep does, every few seconds until ctx is done, what otherwise waits for
+// the next entry: it writes what was counted once its minute is over, and
+// finds out whether the log can be written.
+func (s *Store) Keep(ctx context.Context) {
+	t := time.NewTicker(5 * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			s.mu.Lock()
+			s.sweep(s.opts.Now().UTC())
+			_ = s.ready()
+			s.mu.Unlock()
+		}
+	}
 }
 
 // sweep writes what was counted in the windows that are over.
@@ -495,12 +772,19 @@ func (s *Store) sweep(now time.Time) {
 		return
 	}
 	s.lastSweep = now
-	s.sweepOlder(now, now.Add(-window), true)
+	s.sweepOlder(now.Add(-window), true)
+	for user, b := range s.budgets {
+		if s.refill(b, now) >= budgetBurst {
+			delete(s.budgets, user)
+		}
+	}
 }
 
-func (s *Store) sweepAll(now time.Time) { s.sweepOlder(now, now.Add(time.Hour), true) }
+func (s *Store) sweepAll(now time.Time) { s.sweepOlder(now.Add(time.Hour), true) }
 
-func (s *Store) sweepOlder(now, than time.Time, refusals bool) {
+// sweepOlder writes what was counted since before a moment. Each is written
+// into the day it happened on, like any entry: it is found by its date.
+func (s *Store) sweepOlder(than time.Time, refusals bool) {
 	var due []Entry
 	for k, r := range s.repeats {
 		if r.since.After(than) {
@@ -526,7 +810,8 @@ func (s *Store) sweepOlder(now, than time.Time, refusals bool) {
 				Time: stamp(f.first), Until: stamp(f.last), Count: f.count,
 				User: f.entry.User, Source: f.entry.Source, IP: f.entry.IP,
 				Action: ActionRefused, Kind: KindLog, Status: 429,
-				Reason: fmt.Sprintf("more than %d different refused requests in a minute", f.limit),
+				Reason:  fmt.Sprintf("more than %d different refused requests in a minute", f.limit),
+				Changes: f.summary(),
 			}
 			if f.entry.Kind == KindSession {
 				e.User = ""
@@ -546,7 +831,6 @@ func (s *Store) sweepOlder(now, than time.Time, refusals bool) {
 		e.Time = ""
 		s.write(e, at)
 	}
-	_ = now
 }
 
 func stamp(t time.Time) string { return t.UTC().Format(time.RFC3339) }
@@ -559,11 +843,11 @@ func (s *Store) Flush() {
 	s.sweepAll(s.opts.Now().UTC())
 }
 
-// write appends an entry to its day. at is when it happened; the file is
-// today's.
+// write appends an entry to the file of the day it happened on.
 func (s *Store) write(e Entry, at time.Time) {
 	now := s.opts.Now().UTC()
-	if s.gap.count > 0 {
+	s.check(now)
+	if len(s.gaps) > 0 {
 		// First what the log is without, then what it has again.
 		if err := s.closeGap(); err != nil {
 			s.missed(e, now, err)
@@ -574,7 +858,7 @@ func (s *Store) write(e Entry, at time.Time) {
 	if e.Before != "" || e.After != "" {
 		e.Objects = ObjectsKept
 	}
-	if err := s.open(now.Format("2006-01-02")); err != nil {
+	if err := s.open(at.Format("2006-01-02")); err != nil {
 		s.missed(e, now, err)
 		return
 	}
@@ -583,9 +867,50 @@ func (s *Store) write(e Entry, at time.Time) {
 		s.missed(e, now, err)
 		return
 	}
+	if !e.failed() && !s.opts.NoSync {
+		if err := s.file.Sync(); err != nil {
+			log.Printf("audit: %v", err)
+			s.fault, s.faultAt = err, now
+		}
+	}
+	if (!e.failed() || e.Verb == VerbTest) && e.User != "" && e.Kind != KindLog {
+		s.charge(e.User, len(line), now)
+	}
 	if e.User != "" && !(e.Kind == KindSession && e.failed()) && e.Kind != KindLog {
 		s.account(e.User)
 	}
+}
+
+// check finds out whether the file being appended to is still where it was.
+// One that was removed or put aside goes on taking what is written to it, and
+// nothing written to it is in the log: it is let go, and the log says so.
+func (s *Store) check(now time.Time) {
+	if s.file == nil {
+		return
+	}
+	name := s.day + ".jsonl"
+	at, err := os.Lstat(filepath.Join(s.dir, name))
+	if err == nil {
+		if mine, merr := s.file.Stat(); merr == nil && os.SameFile(at, mine) {
+			if mine.Size() != s.size {
+				// Something else wrote to it or cut it. Where the next entry
+				// starts is found out anew.
+				log.Printf("audit: %s is %d bytes and was left at %d: it was changed by something other than Sentinel", name, mine.Size(), s.size)
+				s.file.Close()
+				s.file = nil
+				s.usedAt = time.Time{}
+			}
+			return
+		}
+	}
+	log.Printf("audit: %s was removed or replaced while Sentinel was running; what it held is no longer in the log", name)
+	s.file.Close()
+	s.file = nil
+	s.usedAt = time.Time{}
+	s.write(Entry{
+		User: system, Action: ActionRemoved, Kind: KindLog, Name: name, Target: name, Status: 500,
+		Reason: "the file was removed or replaced while Sentinel was running; the entries it held are no longer in the log",
+	}, now)
 }
 
 // line is an entry as it is written, cut down until it is no longer than an
@@ -596,6 +921,9 @@ func (s *Store) line(e *Entry) []byte {
 	max := maxLine
 	if e.failed() {
 		max = maxFailedLine
+	}
+	if e.Kind == KindLog {
+		max = maxSummaryLine
 	}
 	for {
 		line, err := json.Marshal(e)
@@ -627,7 +955,7 @@ func (s *Store) open(day string) error {
 		s.file.Close()
 		s.file = nil
 	}
-	f, err := os.OpenFile(filepath.Join(s.dir, day+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_RDWR, 0600)
+	f, err := openFile(filepath.Join(s.dir, day+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_RDWR)
 	if err != nil {
 		return err
 	}
@@ -692,10 +1020,12 @@ func (s *Store) append(line []byte) error {
 // it says how many it is without.
 func (s *Store) missed(e Entry, now time.Time, err error) {
 	s.fault, s.faultAt = err, now
-	if s.gap.count == 0 {
-		s.gap.first = now
+	day := now.Format("2006-01-02")
+	if n := len(s.gaps); n == 0 || s.gaps[n-1].day != day {
+		s.gaps = append(s.gaps, gap{day: day, first: now})
 	}
-	s.gap.count, s.gap.last, s.gap.why = s.gap.count+1, now, err.Error()
+	g := &s.gaps[len(s.gaps)-1]
+	g.count, g.last, g.why = g.count+1, now, err.Error()
 	e.ID = ""
 	if e.Time == "" {
 		e.Time = stamp(now)
@@ -706,21 +1036,24 @@ func (s *Store) missed(e Entry, now time.Time, err error) {
 }
 
 // closeGap writes, once the log can be written again, how many entries it is
-// without.
+// without: an entry for each day it was without some, in that day.
 func (s *Store) closeGap() error {
-	now := s.opts.Now().UTC()
-	if err := s.open(now.Format("2006-01-02")); err != nil {
-		return err
+	for len(s.gaps) > 0 {
+		g := s.gaps[0]
+		if err := s.open(g.day); err != nil {
+			return err
+		}
+		e := Entry{
+			Time: stamp(g.first), Until: stamp(g.last), Count: g.count,
+			User: system, Action: ActionGap, Kind: KindLog, Status: 507,
+			Reason: Limit("the audit log could not be written ("+g.why+"); what is missing was printed to Sentinel's own log", 300),
+		}
+		if err := s.append(s.line(&e)); err != nil {
+			return err
+		}
+		s.gaps = s.gaps[1:]
 	}
-	e := Entry{
-		Time: stamp(s.gap.first), Until: stamp(s.gap.last), Count: s.gap.count,
-		User: system, Action: ActionGap, Kind: KindLog, Status: 507,
-		Reason: Limit("the audit log could not be written ("+s.gap.why+"); what is missing was printed to Sentinel's own log", 300),
-	}
-	if err := s.append(s.line(&e)); err != nil {
-		return err
-	}
-	s.gap, s.fault = gap{}, nil
+	s.fault = nil
 	return nil
 }
 
@@ -800,7 +1133,7 @@ const maxAccounts = 10000
 func (s *Store) accountsPath() string { return filepath.Join(s.dir, "accounts") }
 
 func (s *Store) loadAccounts() {
-	f, err := os.Open(s.accountsPath())
+	f, err := openFile(s.accountsPath(), os.O_RDONLY)
 	if err != nil {
 		return
 	}
@@ -819,7 +1152,7 @@ func (s *Store) account(name string) {
 	}
 	s.accounts[name] = true
 	line, _ := json.Marshal(name)
-	if f, err := os.OpenFile(s.accountsPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err == nil {
+	if f, err := openFile(s.accountsPath(), os.O_APPEND|os.O_CREATE|os.O_WRONLY); err == nil {
 		if n, err := f.Write(append(line, '\n')); err == nil {
 			s.used += int64(n)
 		}
@@ -860,7 +1193,7 @@ func (s *Store) adopt() {
 }
 
 func (s *Store) adoptFile(path string) error {
-	f, err := os.Open(path)
+	f, err := openFile(path, os.O_RDONLY)
 	if err != nil {
 		return err
 	}
@@ -884,7 +1217,7 @@ func (s *Store) adoptFile(path string) error {
 		if d == nil {
 			name := filepath.Join(s.dir, day+".old.jsonl")
 			d = &adopting{ids: map[string]bool{}}
-			if old, err := os.Open(name); err == nil {
+			if old, err := openFile(name, os.O_RDONLY); err == nil {
 				forward(old, func(line []byte) {
 					var have struct {
 						ID string `json:"id"`
@@ -895,7 +1228,7 @@ func (s *Store) adoptFile(path string) error {
 				})
 				old.Close()
 			}
-			if d.f, err = os.OpenFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0600); err != nil {
+			if d.f, err = openFile(name, os.O_APPEND|os.O_CREATE|os.O_WRONLY); err != nil {
 				return err
 			}
 			d.w = bufio.NewWriter(d.f)
@@ -910,6 +1243,17 @@ func (s *Store) adoptFile(path string) error {
 			s.opts.Old(&e)
 		}
 		limit(&e)
+		// What the version that wrote it let through is not carried over.
+		for i := range e.Changes {
+			c := &e.Changes[i]
+			if c.Before != nil {
+				c.Before = cut(Scrub(*c.Before, true))
+			}
+			if c.After != nil {
+				c.After = cut(Scrub(*c.After, true))
+			}
+		}
+		e.Before, e.After = Scrub(e.Before, true), Scrub(e.After, true)
 		e.ID, e.Time = Limit(id, 64), Limit(at, 40)
 		if e.User != "" && !(e.Action == "Sign in" && e.failed()) {
 			s.account(e.User)

@@ -77,7 +77,18 @@ const (
 )
 
 // secretKey matches the name of a field that holds a credential.
-var secretKey = regexp.MustCompile(`(?i)pass(word|wd|phrase|hash)|secret|token|credential|private.?key|api.?key|authorization`)
+var secretKey = regexp.MustCompile(`(?i)pass(word|wd|phrase|hash)|secret|token|credential|private.?key|api.?key|access.?key|authorization|^(auth|pin|otp|pw|pwd)$`)
+
+// What a key ends in when it holds the name of something and not the thing:
+// secretName, secretKeyRef, tokenRef.
+var referenceKey = regexp.MustCompile(`(?i)(ref|refs|name|names|namespace)$`)
+
+// The keys of a reference to a Secret.
+var referenceFields = map[string]bool{"name": true, "namespace": true, "key": true, "optional": true, "kind": true, "apiGroup": true}
+
+// The keys under these are label names, chosen by whoever labelled the pods:
+// what they hold says which pods a policy selects.
+var labelParents = map[string]bool{"matchLabels": true, "labels": true, "nodeSelector": true, "selector": true, "matchNames": true}
 
 // SecretKey reports whether a field's name reads like a credential's.
 func SecretKey(name string) bool { return secretKey.MatchString(name) }
@@ -85,8 +96,40 @@ func SecretKey(name string) bool { return secretKey.MatchString(name) }
 // credential reports whether a value is under a name that reads like a
 // credential's. Whatever it is, a text, a number or something that holds more,
 // it is withheld whole.
+//
+// A switch is not a credential (automountServiceAccountToken: false), nor is
+// the name of where one is kept (secretKeyRef, secretName, a secret: with only
+// a name and a namespace in it).
 func credential(key string, value any) bool {
-	return !empty(value) && SecretKey(key)
+	if empty(value) || !SecretKey(key) {
+		return false
+	}
+	if _, isSwitch := value.(bool); isSwitch || reference(value) {
+		return false
+	}
+	return !referenceKey.MatchString(key)
+}
+
+// reference reports whether a value is the name of where something is kept,
+// or a list of such: imagePullSecrets: [{name: regcred}].
+func reference(value any) bool {
+	switch t := value.(type) {
+	case map[string]any:
+		for k, v := range t {
+			if !referenceFields[k] || !leaf(v) {
+				return false
+			}
+		}
+		return len(t) > 0
+	case []any:
+		for _, item := range t {
+			if _, isMap := item.(map[string]any); !isMap || !reference(item) {
+				return false
+			}
+		}
+		return len(t) > 0
+	}
+	return false
 }
 
 // manifestField is how a field of a Kubernetes manifest is recorded. Its
@@ -102,15 +145,18 @@ func credential(key string, value any) bool {
 //     are kept;
 //   - the contents of data, stringData and binaryData.
 //
-// Every other text is recorded, after Scrub has taken out of it the path and
-// query of a URL, a value written beside a credential's name, and a bearer
-// token. What that leaves is a secret written as plain text under a name that
-// says nothing: a label or annotation value, a literal in a CEL expression, a
-// path or argument a tracing policy matches. That is not recognised.
+// Not withheld, though the name reads like one: a label (the keys under
+// matchLabels and labels are names, and their values say which pods are
+// meant), the kind of request a Kafka rule matches (apiKey: produce), a switch
+// (automountServiceAccountToken: false) and a reference to where a secret is
+// kept (secretKeyRef, secretName).
+//
+// Every other text is recorded, after Scrub has taken out of it what is a
+// credential by its shape. What that leaves is a secret written as plain text
+// under a name that says nothing and with no shape of its own: a short
+// password as an annotation value, a literal in a CEL expression, a path or
+// argument a tracing policy matches. That is not recognised.
 func manifestField(path, key string, value any) Field {
-	if credential(key, value) {
-		return Field{Class: Secret}
-	}
 	parent := ""
 	if i := strings.LastIndexByte(path, '.'); i >= 0 {
 		parent = path[:i]
@@ -118,12 +164,18 @@ func manifestField(path, key string, value any) Field {
 			parent = parent[j+1:]
 		}
 	}
+	if labelParents[parent] || parent == "kafka" && key == "apiKey" {
+		return Field{Class: Plain}
+	}
+	if credential(key, value) {
+		return Field{Class: Secret}
+	}
 	switch {
 	case key == "value" && (strings.EqualFold(parent, "headerMatches") || parent == "env"):
 		return Field{Class: Secret}
 	case key == "headers" && leaf(value):
 		return Field{Class: Headers}
-	case path == "data" || key == "stringData" || key == "binaryData":
+	case key == "data" && !leaf(value) || key == "stringData" || key == "binaryData":
 		return Field{Class: Secret}
 	}
 	return Field{Class: Plain}
@@ -252,25 +304,44 @@ func cut(s string) *string {
 	return &s
 }
 
-// masked is a value of a class that is recorded in part: the host of a URL,
-// the names of headers.
-func masked(class Class, v any) string {
+// shown is a value as it is written down: scrubbed, and a list as its items
+// one after another.
+func shown(v any) string {
+	if list, ok := v.([]any); ok {
+		return strings.Join(scrubbedItems(list), ", ")
+	}
+	return Scrub(text(v), true)
+}
+
+func scrubbedItems(list []any) []string {
+	items := make([]string, len(list))
+	for i, e := range list {
+		items[i] = text(e)
+	}
+	return ScrubArgs(items)
+}
+
+// maskedItems is a value of a class that is recorded in part, item by item:
+// the host of a URL, the names of headers.
+func maskedItems(class Class, v any) []string {
 	mask := redactURL
 	if class == Headers {
 		mask = maskHeader
 	}
 	switch t := v.(type) {
 	case string:
-		return mask(t)
+		return []string{mask(t)}
 	case []any:
 		parts := make([]string, len(t))
 		for i, e := range t {
 			parts[i] = mask(text(e))
 		}
-		return strings.Join(parts, ", ")
+		return parts
 	}
-	return Withheld
+	return []string{Withheld}
 }
+
+func masked(class Class, v any) string { return strings.Join(maskedItems(class, v), ", ") }
 
 type differ struct {
 	schema  Schema
@@ -347,10 +418,10 @@ func (d *differ) walk(path, class, key string, b, a any) {
 		}
 		c := Change{Path: Limit(path, MaxValue)}
 		if !empty(b) {
-			c.Before = cut(Scrub(text(b), true))
+			c.Before = cut(shown(b))
 		}
 		if !empty(a) {
-			c.After = cut(Scrub(text(a), true))
+			c.After = cut(shown(a))
 		}
 		// What differs is only what was taken out: the account in a URL, say.
 		if c.Before != nil && c.After != nil && *c.Before == *c.After {
@@ -458,6 +529,9 @@ func redacted(class, key string, v any, schema Schema) any {
 			if empty(v) {
 				return nil
 			}
+			if _, list := v.([]any); list {
+				return maskedItems(f.Class, v)
+			}
 			return masked(f.Class, v)
 		default:
 			if empty(v) {
@@ -480,6 +554,18 @@ func redacted(class, key string, v any, schema Schema) any {
 		}
 		return out
 	case []any:
+		if leaf(t) {
+			// A list of words can be a command line: see ScrubArgs.
+			out := make([]any, len(t))
+			for i, item := range scrubbedItems(t) {
+				out[i] = item
+				// What was not a text and was not changed stays what it was.
+				if _, isText := t[i].(string); !isText && item == text(t[i]) {
+					out[i] = t[i]
+				}
+			}
+			return out
+		}
 		out := make([]any, 0, len(t))
 		for _, e := range t {
 			// A list of secrets is one field: it was withheld above.

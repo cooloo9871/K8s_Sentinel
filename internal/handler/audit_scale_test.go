@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -39,7 +40,7 @@ func TestAuditAtScale(t *testing.T) {
 	str := func(s string) *string { return &s }
 
 	if _, err := os.Stat(filepath.Join(dir, "audit")); err != nil {
-		store := audit.NewStoreWith(path, audit.Options{Now: func() time.Time { return at }})
+		store := audit.NewStoreWith(path, audit.Options{NoSync: true, Now: func() time.Time { return at }})
 		object := strings.Repeat("    - toPorts: [{port: \"8080\", protocol: TCP}]\n", 24)
 		started := time.Now()
 		for i := 0; i < n; i++ {
@@ -99,7 +100,7 @@ func TestAuditAtScale(t *testing.T) {
 	}
 	before := heap()
 	started := time.Now()
-	store := audit.NewStoreWith(path, audit.Options{})
+	store := audit.NewStoreWith(path, audit.Options{NoSync: true})
 	t.Logf("startup: %s, %d KB of heap held for the log", time.Since(started).Round(time.Microsecond), int64(heap())-int64(before))
 
 	list, export := listAudit(store), exportAudit(store)
@@ -137,13 +138,13 @@ func TestAuditAtScale(t *testing.T) {
 	page("search, in the oldest day only", "q=needle-in-the-first-day")
 	page("search, nothing has it", "q=there-is-no-such-thing")
 
-	newest := store.Page(audit.Query{Limit: 1}).Entries[0]
+	newest := store.Page(context.Background(), audit.Query{Limit: 1}).Entries[0]
 	started = time.Now()
 	full, _ := store.Get(newest.ID)
 	t.Logf("detail, newest: %s (%d changes)", time.Since(started).Round(time.Microsecond), len(full.Changes))
-	oldest := store.Page(audit.Query{Search: "needle-in-the-first-day"})
+	oldest := store.Page(context.Background(), audit.Query{Search: "needle-in-the-first-day"})
 	for len(oldest.Entries) == 0 && oldest.Next != "" {
-		oldest = store.Page(audit.Query{Search: "needle-in-the-first-day", Cursor: oldest.Next})
+		oldest = store.Page(context.Background(), audit.Query{Search: "needle-in-the-first-day", Cursor: oldest.Next})
 	}
 	started = time.Now()
 	_, found := store.Get(oldest.Entries[0].ID)

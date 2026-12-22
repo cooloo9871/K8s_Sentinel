@@ -383,6 +383,8 @@ export interface AuditUsage {
   total: number
   // Why the log cannot take an entry now.
   blocked?: string
+  // Lines on file that are not entries and were passed over.
+  unreadable?: number
 }
 
 export interface AuditList {

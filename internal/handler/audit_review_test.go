@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/csv"
 	"encoding/json"
 	"fmt"
@@ -46,7 +47,7 @@ func (s *auditServer) logBytes() int64 {
 }
 
 func (s *auditServer) successes() int {
-	return len(s.log.Page(audit.Query{Result: "ok", Limit: 500}).Entries)
+	return len(s.log.Page(context.Background(), audit.Query{Result: "ok", Limit: 500}).Entries)
 }
 
 // Must-fix 1. The log is never trimmed, so nothing anyone sends removes an
@@ -125,12 +126,12 @@ func TestAuditHoldsNoSecretOutOfAURLOrAManifest(t *testing.T) {
 	s := newAuditServer(t)
 	s.do("POST", "/api/registries", map[string]any{"name": "r", "type": "docker", "url": strings.Replace(s.registry, "http://", "http://reguser:Url-Secret-1@", 1), "filters": []string{"a/*"}, "intervalDays": 7})
 	e := s.do("PUT", "/api/settings/directory", map[string]any{"url": "ldaps://binder:Url-Secret-3@dc.example.com", "baseDN": "DC=x"})
-	if !has(changes(e), "url: ∅ → ldaps://dc.example.com/…") {
+	if !has(changes(e), "url: ∅ → ldaps://dc.example.com") {
 		t.Errorf("the directory's address without its account: %v", changes(e))
 	}
 	// Only the account in it changes: that it changed is said, not to what.
 	e = s.do("PUT", "/api/settings/directory", map[string]any{"url": "ldaps://binder:Url-Secret-4@dc.example.com", "baseDN": "DC=x"})
-	if !has(changes(e), "url: ldaps://dc.example.com/… → ldaps://dc.example.com/… (changed)") {
+	if !has(changes(e), "url: ldaps://dc.example.com → ldaps://dc.example.com (changed)") {
 		t.Errorf("a change of the account in an address: %v", changes(e))
 	}
 	s.as("root", "POST", "/api/registries/test", map[string]any{"name": "t", "type": "docker", "url": "https://u:Url-Secret-5@registry.invalid/v2?access_token=Url-Secret-2", "filters": []string{"a/*"}})

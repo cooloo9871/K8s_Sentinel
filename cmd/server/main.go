@@ -101,6 +101,7 @@ func main() {
 
 	alerts := alert.NewStore(data("alerts.json"))
 	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
+	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
 
@@ -239,6 +240,10 @@ func main() {
 		// write timeouts are deliberately not set: the event streams are
 		// long-lived by design and either one would cut them off.
 		ReadHeaderTimeout: 15 * time.Second,
+		// A connection kept open between requests is given up after this long:
+		// one that asks for nothing holds a file descriptor all the same. It
+		// does not touch a stream, which is a request still being answered.
+		IdleTimeout: 2 * time.Minute,
 	}
 	go func() {
 		log.Printf("starting sentinel on :8080")

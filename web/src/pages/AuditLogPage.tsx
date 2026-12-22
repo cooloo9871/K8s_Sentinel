@@ -204,6 +204,11 @@ export function AuditLogPage() {
             </span>
           )}
           {usage && !usage.blocked && lowSpace(usage) && <Badge variant="destructive" className="text-[10px]">Low space</Badge>}
+          {!!usage?.unreadable && (
+            <Badge variant="destructive" className="text-[10px]">
+              {usage.unreadable} unreadable {usage.unreadable === 1 ? 'line' : 'lines'} skipped
+            </Badge>
+          )}
           {/* The file is what the filter shows, all of it, written by the server as it reads. */}
           <Button variant="outline" size="sm" asChild>
             <a href={auditApi.exportURL(auditParams(filter))} download="audit-log.csv">

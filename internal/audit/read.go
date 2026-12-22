@@ -2,7 +2,9 @@ package audit
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
+	"log"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -111,22 +113,21 @@ func oneOf(list []string, v string) bool {
 }
 
 // match reads a line as far as a list shows it, and says whether it is asked
-// for.
-func (m *matcher) match(line []byte) (Entry, bool) {
-	var e Entry
+// for; bad says the line is not an entry at all.
+func (m *matcher) match(line []byte) (e Entry, ok, bad bool) {
 	// A line cut short by a stop mid-write is not an entry.
 	if len(line) == 0 || line[len(line)-1] != '}' {
-		return e, false
+		return e, false, true
 	}
 	h := head(line)
 	if m.user != nil && !bytes.Contains(h, m.user) {
-		return e, false
+		return e, false, false
 	}
 	if m.needle != nil && !containsFold(h, m.needle) {
-		return e, false
+		return e, false, false
 	}
 	if json.Unmarshal(h, &e) != nil || e.ID == "" {
-		return e, false
+		return e, false, true
 	}
 	q := m.q
 	switch {
@@ -134,7 +135,7 @@ func (m *matcher) match(line []byte) (Entry, bool) {
 		!oneOf(q.Kinds, e.Kind), !oneOf(q.Verbs, e.Verb), !oneOf(q.Namespaces, e.Namespace),
 		q.Result == "ok" && e.failed(), q.Result == "failed" && !e.failed(),
 		m.from != "" && e.Time < m.from, m.to != "" && e.Time >= m.to:
-		return e, false
+		return e, false, false
 	}
 	if m.search != "" {
 		found := false
@@ -142,10 +143,10 @@ func (m *matcher) match(line []byte) (Entry, bool) {
 			found = found || strings.Contains(strings.ToLower(text), m.search)
 		}
 		if !found {
-			return e, false
+			return e, false, false
 		}
 	}
-	return e, true
+	return e, true, false
 }
 
 // containsFold reports whether b holds the lower-case ASCII text, whatever
@@ -182,8 +183,8 @@ func containsFold(b, lower []byte) bool {
 // on, until fn says stop or, when bounded, the request has read enough. It
 // returns a cursor for what is older than where it stopped; "" at the end of
 // the log. whole says whether fn is given an entry whole or as a list shows
-// it.
-func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) string {
+// it. A request that is given up (ctx) is read for no further.
+func (s *Store) scan(ctx context.Context, q Query, whole bool, bounded bool, fn func(Entry) bool) string {
 	m := q.matcher()
 	s.mu.Lock()
 	s.sweep(s.opts.Now().UTC())
@@ -192,7 +193,7 @@ func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) str
 
 	at, offset := segment{}, int64(-1)
 	if name, off, ok := strings.Cut(q.Cursor, "@"); ok {
-		if sm := segmentName.FindStringSubmatch(name); sm != nil {
+		if sm := segmentName.FindStringSubmatch(name); sm != nil && validDay(sm[1]) {
 			at = segment{day: sm[1], old: sm[2] != ""}
 			offset, _ = strconv.ParseInt(off, 10, 64)
 		}
@@ -206,10 +207,8 @@ func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) str
 	}
 	started, read := time.Now(), int64(0)
 	for _, g := range s.segments() {
-		// What an earlier version wrote on a day is dated by the entry, which
-		// the day was taken from; what this one wrote can be a minute older
-		// than its day, when it was counted first (see Record).
-		if toDay != "" && g.day > toDay && !(g.day == nextDay(toDay)) {
+		// An entry is in the file of the day it happened on.
+		if toDay != "" && g.day > toDay {
 			continue
 		}
 		if fromDay != "" && g.day < fromDay {
@@ -224,7 +223,7 @@ func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) str
 				end = offset
 			}
 		}
-		f, err := os.Open(filepath.Join(s.dir, g.name()))
+		f, err := openFile(filepath.Join(s.dir, g.name()), os.O_RDONLY)
 		if err != nil {
 			continue
 		}
@@ -240,16 +239,18 @@ func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) str
 		stop, more := "", false
 		backward(f, end, func(line []byte, off int64) bool {
 			read += int64(len(line))
-			var e Entry
-			ok := false
-			if e, ok = m.match(line); ok && whole {
+			e, ok, bad := m.match(line)
+			if bad {
+				s.skipped(g.name(), off)
+			}
+			if ok && whole {
 				ok = json.Unmarshal(line, &e) == nil
 			}
 			if ok && !fn(e) {
 				stop, more = g.name()+"@"+strconv.FormatInt(off, 10), true
 				return false
 			}
-			if bounded && (read > scanBytes || time.Since(started) > scanTime) {
+			if ctx.Err() != nil || bounded && (read > scanBytes || time.Since(started) > scanTime) {
 				stop, more = g.name()+"@"+strconv.FormatInt(off, 10), true
 				return false
 			}
@@ -263,12 +264,17 @@ func (s *Store) scan(q Query, whole bool, bounded bool, fn func(Entry) bool) str
 	return ""
 }
 
-func nextDay(day string) string {
-	t, err := time.Parse("2006-01-02", day)
-	if err != nil {
-		return ""
+// skipped notes a line that is not an entry: once in Sentinel's own log, and
+// in the count the Audit Log page shows.
+func (s *Store) skipped(name string, off int64) {
+	key := name + "@" + strconv.FormatInt(off, 10)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.unreadable[key] || len(s.unreadable) >= 1000 {
+		return
 	}
-	return t.AddDate(0, 0, 1).Format("2006-01-02")
+	s.unreadable[key] = true
+	log.Printf("audit: %s: the line at byte %d is not an entry and is passed over", name, off)
 }
 
 // backward puts to fn the lines of a file that end before a byte, last first,
@@ -283,6 +289,16 @@ func backward(f *os.File, end int64, fn func(line []byte, off int64) bool) {
 		buf := make([]byte, hi-lo, int(hi-lo)+len(tail))
 		if _, err := f.ReadAt(buf, lo); err != nil {
 			return
+		}
+		if hi == end && buf[len(buf)-1] != '\n' {
+			// The file ends in a line that has no end yet: one being written
+			// now. It is read once it is whole.
+			i := bytes.LastIndexByte(buf, '\n')
+			if i < 0 && lo > 0 {
+				hi, end = lo, lo
+				continue
+			}
+			buf = buf[:i+1]
 		}
 		buf = append(buf, tail...)
 		tail = nil
@@ -311,12 +327,12 @@ func backward(f *os.File, end int64, fn func(line []byte, off int64) bool) {
 
 // Page returns a page of the log, newest first, as a list shows it: without
 // what an entry changed.
-func (s *Store) Page(q Query) Page {
+func (s *Store) Page(ctx context.Context, q Query) Page {
 	if q.Limit <= 0 || q.Limit > 500 {
 		q.Limit = 100
 	}
 	p := Page{Entries: []Entry{}}
-	p.Next = s.scan(q, false, true, func(e Entry) bool {
+	p.Next = s.scan(ctx, q, false, true, func(e Entry) bool {
 		p.Entries = append(p.Entries, e)
 		return len(p.Entries) < q.Limit
 	})
@@ -325,14 +341,14 @@ func (s *Store) Page(q Query) Page {
 
 // Each puts every entry that matches a query to fn, whole, newest first, until
 // fn says stop. It is for an export, which is as long as the log.
-func (s *Store) Each(q Query, fn func(Entry) bool) {
+func (s *Store) Each(ctx context.Context, q Query, fn func(Entry) bool) {
 	q.Cursor = ""
-	s.scan(q, true, false, fn)
+	s.scan(ctx, q, true, false, fn)
 }
 
 // Get returns one entry in full. Its ID says where it is.
 func (s *Store) Get(id string) (Entry, bool) {
-	if len(id) < 10 || len(id) > 64 || !segmentName.MatchString(id[:10]+".jsonl") {
+	if len(id) < 10 || len(id) > 64 || !validDay(id[:10]) {
 		return Entry{}, false
 	}
 	s.mu.Lock()
@@ -342,7 +358,7 @@ func (s *Store) Get(id string) (Entry, bool) {
 	prefix := append([]byte(`{"id":`), mustJSON(id)...)
 	if i := strings.LastIndexByte(id, '-'); i >= 0 {
 		if off, err := strconv.ParseInt(id[i+1:], 10, 64); err == nil && off >= 0 {
-			if f, err := os.Open(filepath.Join(s.dir, day+".jsonl")); err == nil {
+			if f, err := openFile(filepath.Join(s.dir, day+".jsonl"), os.O_RDONLY); err == nil {
 				defer f.Close()
 				buf := make([]byte, maxLine+1)
 				n, _ := f.ReadAt(buf, off)
@@ -358,7 +374,7 @@ func (s *Store) Get(id string) (Entry, bool) {
 	// One that an earlier version wrote: its ID is not a place. The entry's
 	// day is where it is looked for.
 	for _, name := range []string{day + ".old.jsonl", day + ".jsonl"} {
-		f, err := os.Open(filepath.Join(s.dir, name))
+		f, err := openFile(filepath.Join(s.dir, name), os.O_RDONLY)
 		if err != nil {
 			continue
 		}
@@ -389,7 +405,7 @@ func mustJSON(v any) []byte {
 // what a request is answered with.
 func (s *Store) List() []Entry {
 	out := []Entry{}
-	s.scan(Query{}, false, false, func(e Entry) bool {
+	s.scan(context.Background(), Query{}, false, false, func(e Entry) bool {
 		out = append(out, e)
 		return true
 	})

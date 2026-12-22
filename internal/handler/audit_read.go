@@ -1,11 +1,13 @@
 package handler
 
 import (
+	"context"
 	"encoding/csv"
 	"net/http"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
@@ -36,17 +38,95 @@ func auditQuery(r *http.Request) audit.Query {
 	return q
 }
 
+// The log is as long as it is, and reading it costs what it costs: a file
+// held open, a core kept busy, a response kept in memory until it is taken.
+// So only so many requests read it at once, of one account and of all, and a
+// response that is not being taken is given up.
+const (
+	// A page or one entry: answered within seconds (see audit.Page).
+	auditReaders, auditReadersEach = 16, 4
+	// An export, which reads the log to its end.
+	auditExports, auditExportsEach = 4, 1
+	// How long an export may run at all.
+	auditExportTime = 15 * time.Minute
+)
+
+// How long a reader may take nothing of a response before it is dropped.
+var auditWriteWait = 30 * time.Second
+
+// readers counts the requests reading the log at once.
+type readers struct {
+	mu          sync.Mutex
+	all         int
+	by          map[string]int
+	max, maxOne int
+}
+
+func newReaders(max, maxOne int) *readers {
+	return &readers{by: map[string]int{}, max: max, maxOne: maxOne}
+}
+
+// enter lets a request of an account in, or refuses it (429) and says false.
+// What it returns is to be called when the request is over.
+func (l *readers) enter(w http.ResponseWriter, r *http.Request, what string) (leave func(), ok bool) {
+	user := usernameFromCtx(r)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.all >= l.max || l.by[user] >= l.maxOne {
+		w.Header().Set("Retry-After", "5")
+		writeError(w, http.StatusTooManyRequests, "Too many "+what+" of the audit log are running at once. Try again when one has finished.")
+		return nil, false
+	}
+	l.all++
+	l.by[user]++
+	return func() {
+		l.mu.Lock()
+		defer l.mu.Unlock()
+		l.all--
+		if l.by[user]--; l.by[user] <= 0 {
+			delete(l.by, user)
+		}
+	}, true
+}
+
+// takenWithin gives a response so long to be taken by whoever asked for it,
+// from now: a write that waits longer fails, and the connection is closed.
+// Without it a reader that stops reading holds what the response holds for as
+// long as it likes.
+func takenWithin(w http.ResponseWriter, d time.Duration) {
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(d))
+}
+
+// taken ends what takenWithin began. What is left of the response is sent,
+// within the time; when it was taken the limit comes off, since the
+// connection may serve other requests after this one. When it was not, the
+// limit stays and the connection is closed by it.
+func taken(w http.ResponseWriter) {
+	rc := http.NewResponseController(w)
+	if rc.Flush() == nil {
+		_ = rc.SetWriteDeadline(time.Time{})
+	}
+}
+
 // listAudit returns the admin action log, newest first, a page at a time.
 // Admin-only, and a GET, so the audit middleware does not record the reading
 // of it. Entries in the list are without what they changed; ?id= answers with
 // one entry in full.
 func listAudit(store *audit.Store) http.HandlerFunc {
 	kinds, verbs := auditFacets()
+	reading := newReaders(auditReaders, auditReadersEach)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			writeJSON(w, http.StatusOK, auditList{Page: audit.Page{Entries: []audit.Entry{}}})
 			return
 		}
+		leave, ok := reading.enter(w, r, "readings")
+		if !ok {
+			return
+		}
+		defer leave()
+		takenWithin(w, auditWriteWait)
+		defer taken(w)
 		if id := r.URL.Query().Get("id"); id != "" {
 			e, found := store.Get(id)
 			if !found {
@@ -57,7 +137,7 @@ func listAudit(store *audit.Store) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, auditList{
-			Page: store.Page(auditQuery(r)), Accounts: store.Accounts(), Kinds: kinds, Verbs: verbs, Usage: store.Usage(),
+			Page: store.Page(r.Context(), auditQuery(r)), Accounts: store.Accounts(), Kinds: kinds, Verbs: verbs, Usage: store.Usage(),
 		})
 	}
 }
@@ -121,8 +201,22 @@ var auditCSVHeader = []string{
 // row for each field an action changed, so a spreadsheet can be filtered by
 // field, with what the action was repeated on each. It is written as it is
 // read, so its length is not a matter of memory.
+//
+// One account has one export running, and all of them a few: see readers. It
+// stops when whoever asked goes away or stops reading, and after
+// auditExportTime at the latest.
 func exportAudit(store *audit.Store) http.HandlerFunc {
+	exporting := newReaders(auditExports, auditExportsEach)
 	return func(w http.ResponseWriter, r *http.Request) {
+		leave, ok := exporting.enter(w, r, "exports")
+		if !ok {
+			return
+		}
+		defer leave()
+		ctx, cancel := context.WithTimeout(r.Context(), auditExportTime)
+		defer cancel()
+		takenWithin(w, auditWriteWait)
+		defer taken(w)
 		w.Header().Set("Content-Type", "text/csv; charset=utf-8")
 		w.Header().Set("Content-Disposition", `attachment; filename="audit-log.csv"`)
 		// A mark so a spreadsheet reads it as UTF-8.
@@ -135,7 +229,10 @@ func exportAudit(store *audit.Store) http.HandlerFunc {
 			return
 		}
 		rows := 0
-		store.Each(auditQuery(r), func(e audit.Entry) bool {
+		store.Each(ctx, auditQuery(r), func(e audit.Entry) bool {
+			// So long from this write, not from the last: a search can read
+			// for a while between two entries it finds.
+			takenWithin(w, auditWriteWait)
 			for _, row := range auditCSVRows(e) {
 				for i, v := range row {
 					row[i] = csvSafe(v)
@@ -147,8 +244,9 @@ func exportAudit(store *audit.Store) http.HandlerFunc {
 			if rows++; rows%1000 == 0 {
 				out.Flush()
 			}
-			return r.Context().Err() == nil && out.Error() == nil
+			return ctx.Err() == nil && out.Error() == nil
 		})
+		takenWithin(w, auditWriteWait)
 		out.Flush()
 	}
 }

@@ -1,6 +1,7 @@
 package audit
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/json"
 	"fmt"
@@ -56,7 +57,7 @@ func (l *testLog) all(q Query) []Entry {
 	l.t.Helper()
 	var out []Entry
 	for i := 0; ; i++ {
-		p := l.Page(q)
+		p := l.Page(context.Background(), q)
 		out = append(out, p.Entries...)
 		if p.Next == "" {
 			return out
@@ -129,7 +130,7 @@ func TestAListIsWithoutTheDetail(t *testing.T) {
 	e := change(1)
 	e.Before, e.After = "sessionTTL: 1\n", "sessionTTL: 2\n"
 	l.Record(e)
-	row := l.Page(Query{}).Entries[0]
+	row := l.Page(context.Background(), Query{}).Entries[0]
 	if row.Changes != nil || row.Before != "" || row.After != "" {
 		t.Errorf("the list carries the detail: %+v", row)
 	}
@@ -373,7 +374,7 @@ func TestReadingBackwards(t *testing.T) {
 		}
 	}
 	n := 0
-	l.Each(Query{}, func(e Entry) bool { n++; return len(e.Changes) == 1 })
+	l.Each(context.Background(), Query{}, func(e Entry) bool { n++; return len(e.Changes) == 1 })
 	if n != 400 {
 		t.Errorf("an export reads %d entries whole, want 400", n)
 	}
@@ -492,7 +493,8 @@ func TestWhenTheLogCannotBeWritten(t *testing.T) {
 	if len(got) != 3 {
 		t.Fatalf("%d entries, want the first, the gap and the last: %+v", len(got), got)
 	}
-	if g := got[1]; g.Action != ActionGap || g.Count != 2 || g.Until == "" {
+	// Two changes, and the log's own word that its file was gone.
+	if g := got[1]; g.Action != ActionGap || g.Count != 3 || g.Until == "" {
 		t.Errorf("the gap is %+v", g)
 	}
 	// What was written after it is read back whole: nothing is out of place.

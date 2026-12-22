@@ -16,7 +16,7 @@ import (
 // pattern and params rather than a hand-built context.
 func serveThroughAudit(store *audit.Store, method, pattern, path, body string) {
 	r := chi.NewRouter()
-	r.Use(auditMiddleware(store))
+	r.Use(auditMiddleware(store, nil))
 	r.MethodFunc(method, pattern, func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
