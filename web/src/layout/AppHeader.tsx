@@ -102,6 +102,8 @@ function useBreadcrumbs() {
     { label: 'Home', to: '/dashboard' }, ...(parent ? PATH_OVERRIDES[parent] : []),
   ]
   segments.forEach((seg) => {
+    // A rule's or a config's generated id names nothing; the page title has its name.
+    if (/^(alert|rsyslog)-\d+$/.test(seg)) return
     crumbs.push({ label: ROUTE_LABELS[seg] ?? seg })
   })
   return crumbs

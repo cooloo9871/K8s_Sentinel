@@ -15,6 +15,7 @@ import {
 import { roleApi, AREAS, type Area, type Level, type Permissions, type RoleRecord } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { FORM_WIDTH, RowAction } from '../components/SettingsLayout'
 
 const BASE = '/settings/roles'
 
@@ -73,7 +74,7 @@ function RoleForm({ initial, readOnly, onSave, onCancel }: {
   }
 
   return (
-    <Card className="max-w-3xl">
+    <Card className={FORM_WIDTH}>
       <CardContent className="flex flex-col gap-4 pt-4">
         {!initial && (
           <div className="flex flex-col gap-1">
@@ -116,7 +117,7 @@ function RoleForm({ initial, readOnly, onSave, onCancel }: {
           <Button variant="outline" size="sm" onClick={onCancel} disabled={saving}>{readOnly ? 'Back' : 'Cancel'}</Button>
           {!readOnly && (
             <Button size="sm" onClick={save} disabled={saving || (!initial && !name.trim())}>
-              {saving ? 'Saving...' : initial ? 'Save' : 'Create'}
+              {saving ? 'Saving…' : initial ? 'Save' : 'Create'}
             </Button>
           )}
         </div>
@@ -230,12 +231,12 @@ export function RolesPage() {
                   <TableCell className="max-w-md whitespace-normal text-sm text-muted-foreground">{summary(r.permissions)}</TableCell>
                   <TableCell>{r.users}</TableCell>
                   <TableCell className="text-right">
-                    <div className="flex justify-end gap-2">
-                      <Button variant="outline" size="sm" onClick={() => navigate(`${BASE}/${encodeURIComponent(r.name)}/edit`)}>
+                    <div className="flex justify-end gap-1">
+                      <RowAction onClick={() => navigate(`${BASE}/${encodeURIComponent(r.name)}/edit`)}>
                         {r.builtIn || !canManage ? 'View' : 'Edit'}
-                      </Button>
+                      </RowAction>
                       {canManage && !r.builtIn && (
-                        <Button variant="destructive" size="sm" onClick={() => setDeleteTarget(r)}>Delete</Button>
+                        <RowAction destructive onClick={() => setDeleteTarget(r)}>Delete</RowAction>
                       )}
                     </div>
                   </TableCell>

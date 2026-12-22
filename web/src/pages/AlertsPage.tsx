@@ -1,12 +1,10 @@
 import { useCallback, useEffect, useState } from 'react'
-import { CommaListInput } from '@/components/CommaListInput'
 import { useMatch, useNavigate, useParams } from 'react-router-dom'
-import { Card, CardHeader, CardContent } from '@/components/ui/card'
-import { Badge } from '@/components/ui/badge'
-import { DeliveryBadge } from '../components/DeliveryBadge'
+import { Card, CardContent } from '@/components/ui/card'
+import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import { EventFilterFields, Field, FormActions, FORM_WIDTH, RowAction, SeverityBadges, StatusBadges } from '../components/SettingsLayout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -35,84 +33,29 @@ function RuleForm({
   saving: boolean
 }) {
   const [form, setForm] = useState(initial)
-  const set = (k: keyof typeof form, v: unknown) => setForm(f => ({ ...f, [k]: v }))
-
-  const toggleSeverity = (s: string) => {
-    set('severities', form.severities.includes(s)
-      ? form.severities.filter(x => x !== s)
-      : [...form.severities, s])
-  }
-
-  const toggleEventType = (t: string) => {
-    set('eventTypes', form.eventTypes.includes(t)
-      ? form.eventTypes.filter(x => x !== t)
-      : [...form.eventTypes, t])
-  }
+  const set = (patch: Partial<typeof form>) => setForm(f => ({ ...f, ...patch }))
 
   return (
-    <div className="flex flex-col gap-3">
-      <div className="grid grid-cols-2 gap-3">
-        <div className="flex flex-col gap-1">
-          <Label className="text-xs">Name <span className="text-destructive">*</span></Label>
-          <Input className="h-8 text-sm" value={form.name} onChange={e => set('name', e.target.value)} placeholder="My Alert" />
-        </div>
-        <div className="flex flex-col gap-1">
-          <Label className="text-xs">Cooldown (minutes)</Label>
+    <div className="flex flex-col gap-4">
+      <div className="grid grid-cols-4 gap-3">
+        <Field label="Name" required className="col-span-2">
+          <Input className="h-8 text-sm" value={form.name} onChange={e => set({ name: e.target.value })} />
+        </Field>
+        <Field label="Webhook URL" required className="col-span-4">
+          <Input className="h-8 font-mono text-sm" value={form.webhookURL} onChange={e => set({ webhookURL: e.target.value })} />
+        </Field>
+        <EventFilterFields value={form} onChange={set} />
+        <Field label="Cooldown (minutes)">
           <Input className="h-8 text-sm" type="number" min="0" value={form.cooldownMin}
-            onChange={e => set('cooldownMin', parseInt(e.target.value) || 0)} />
-        </div>
+            onChange={e => set({ cooldownMin: parseInt(e.target.value) || 0 })} />
+        </Field>
       </div>
-      <div className="flex flex-col gap-1">
-        <Label className="text-xs">Webhook URL <span className="text-destructive">*</span></Label>
-        <Input className="h-8 text-sm font-mono" value={form.webhookURL}
-          onChange={e => set('webhookURL', e.target.value)} placeholder="https://hooks.slack.com/..." />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label className="text-xs">Event Type</Label>
-        <div className="flex gap-4">
-          {(['security', 'admission'] as const).map(t => (
-            <label key={t} className="flex items-center gap-1.5 cursor-pointer select-none text-sm capitalize">
-              <input type="checkbox" className="h-4 w-4 accent-primary cursor-pointer"
-                checked={form.eventTypes.includes(t)} onChange={() => toggleEventType(t)} />
-              {t === 'security' ? 'Security Events' : 'Admission Events'}
-            </label>
-          ))}
-        </div>
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label className="text-xs">Severity</Label>
-        <div className="flex gap-4">
-          {(['warning', 'critical'] as const).map(s => (
-            <label key={s} className="flex items-center gap-1.5 cursor-pointer select-none text-sm capitalize">
-              <input
-                type="checkbox"
-                className="h-4 w-4 rounded border-border accent-primary cursor-pointer"
-                checked={form.severities.includes(s)}
-                onChange={() => toggleSeverity(s)}
-              />
-              {s}
-            </label>
-          ))}
-        </div>
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label className="text-xs">Namespaces <span className="text-muted-foreground font-normal">(comma-separated, empty = all)</span></Label>
-        <CommaListInput className="h-8 text-sm" value={form.namespaces}
-          onChange={list => set('namespaces', list)}
-          placeholder="default, kube-system" />
-      </div>
-      <div className="flex flex-col gap-1">
-        <Label className="text-xs">Policies <span className="text-muted-foreground font-normal">(comma-separated, empty = all)</span></Label>
-        <CommaListInput className="h-8 text-sm" value={form.policies}
-          onChange={list => set('policies', list)}
-          placeholder="monitor-all-exec, monitor-all-file" />
-      </div>
-      <div className="flex justify-end gap-2 pt-1">
+      <FormActions>
         <Button variant="outline" size="sm" onClick={onCancel} disabled={saving}>Cancel</Button>
         <Button size="sm" onClick={() => onSave(form)} disabled={saving || !form.name.trim() || !form.webhookURL.trim() || form.eventTypes.length === 0 || form.severities.length === 0}>
-          {saving ? 'Saving...' : 'Save'}
+          {saving ? 'Saving…' : 'Save'}
         </Button>
-      </div>
+      </FormActions>
     </div>
   )
 }
@@ -217,7 +160,7 @@ export function AlertsPage() {
             {editTarget ? `Edit ${editTarget.name}` : 'New Alert Rule'}
           </h4>
         </div>
-        <Card className="max-w-2xl">
+        <Card className={FORM_WIDTH}>
           <CardContent className="pt-4">
             <RuleForm
               key={editTarget?.id ?? 'new'}
@@ -243,52 +186,53 @@ export function AlertsPage() {
         )}
       </div>
 
-      {rules.length === 0 && (
-        <p className="py-10 text-center text-sm text-muted-foreground">No alert rules configured.</p>
-      )}
-
-      <div className="flex flex-col gap-3">
-        {rules.map(rule => (
-          <Card key={rule.id} className={rule.enabled ? '' : 'opacity-60'}>
-            <CardHeader className="border-b pb-3">
-              <div className="flex items-center gap-2 min-w-0">
-                <span className="font-medium text-sm">{rule.name}</span>
-                <Badge variant={rule.enabled ? 'default' : 'secondary'} className="text-[10px]">
-                  {rule.enabled ? 'Enabled' : 'Disabled'}
-                </Badge>
-                <DeliveryBadge delivery={rule.delivery} />
-                {rule.severities.map(s => (
-                  <Badge key={s} variant={s === 'critical' ? 'destructive' : 'outline'} className="text-[10px] capitalize">{s}</Badge>
+      {rules.length === 0 ? (
+        <p className="py-10 text-center text-sm text-muted-foreground">No alert rules.</p>
+      ) : (
+        <Card>
+          <CardContent className="p-0">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Name</TableHead>
+                  <TableHead>Webhook URL</TableHead>
+                  <TableHead>Severity</TableHead>
+                  <TableHead>Namespaces</TableHead>
+                  <TableHead>Policies</TableHead>
+                  <TableHead>Cooldown</TableHead>
+                  <TableHead>Status</TableHead>
+                  {isAdmin && <TableHead className="text-right">Actions</TableHead>}
+                </TableRow>
+              </TableHeader>
+              <TableBody>
+                {rules.map(rule => (
+                  <TableRow key={rule.id} className={rule.enabled ? '' : 'opacity-60'}>
+                    <TableCell className="font-medium">{rule.name}</TableCell>
+                    <TableCell className="max-w-[220px] truncate font-mono text-xs text-muted-foreground" title={rule.webhookURL}>{rule.webhookURL}</TableCell>
+                    <TableCell><SeverityBadges severities={rule.severities} /></TableCell>
+                    <TableCell className="text-muted-foreground">{rule.namespaces.length ? rule.namespaces.join(', ') : 'All'}</TableCell>
+                    <TableCell className="text-muted-foreground">{rule.policies.length ? rule.policies.join(', ') : 'All'}</TableCell>
+                    <TableCell className="text-muted-foreground">{rule.cooldownMin ? `${rule.cooldownMin} min` : 'None'}</TableCell>
+                    <TableCell><StatusBadges enabled={rule.enabled} delivery={rule.delivery} /></TableCell>
+                    {isAdmin && (
+                      <TableCell className="text-right">
+                        <div className="flex justify-end gap-1">
+                          <RowAction onClick={() => handleTest(rule)} disabled={testing === rule.id}>
+                            {testing === rule.id ? 'Sending…' : 'Test'}
+                          </RowAction>
+                          <RowAction onClick={() => navigate(`/security/alerts/${rule.id}/edit`)}>Edit</RowAction>
+                          <RowAction onClick={() => handleToggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</RowAction>
+                          <RowAction destructive onClick={() => setDeleteTarget(rule)}>Delete</RowAction>
+                        </div>
+                      </TableCell>
+                    )}
+                  </TableRow>
                 ))}
-              </div>
-              {isAdmin && (
-                <div className="ml-auto flex items-center gap-2 shrink-0">
-                  <Button variant="ghost" size="sm" className="h-7 text-xs"
-                    onClick={() => handleTest(rule)} disabled={testing === rule.id}>
-                    {testing === rule.id ? 'Sending...' : 'Test'}
-                  </Button>
-                  <Button variant="ghost" size="sm" className="h-7 text-xs"
-                    onClick={() => navigate(`/security/alerts/${rule.id}/edit`)}>Edit</Button>
-                  <Button variant="ghost" size="sm" className="h-7 text-xs"
-                    onClick={() => handleToggle(rule)}>
-                    {rule.enabled ? 'Disable' : 'Enable'}
-                  </Button>
-                  <Button variant="ghost" size="sm" className="h-7 text-xs text-destructive hover:text-destructive"
-                    onClick={() => setDeleteTarget(rule)}>Delete</Button>
-                </div>
-              )}
-            </CardHeader>
-            <CardContent className="pt-3 text-xs text-muted-foreground flex flex-col gap-1">
-              <p className="font-mono truncate" title={rule.webhookURL}>{rule.webhookURL}</p>
-              <div className="flex gap-4">
-                <span>Namespaces: {rule.namespaces.length ? rule.namespaces.join(', ') : 'all'}</span>
-                <span>Policies: {rule.policies.length ? rule.policies.join(', ') : 'all'}</span>
-                <span>Cooldown: {rule.cooldownMin ? `${rule.cooldownMin} min` : 'none'}</span>
-              </div>
-            </CardContent>
-          </Card>
-        ))}
-      </div>
+              </TableBody>
+            </Table>
+          </CardContent>
+        </Card>
+      )}
 
       <AlertDialog open={!!deleteTarget} onOpenChange={open => !open && setDeleteTarget(null)}>
         <AlertDialogContent>
