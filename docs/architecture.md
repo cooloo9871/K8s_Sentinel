@@ -1084,9 +1084,10 @@ Ordered by severity.
 
 1. **No informers** — every cache does its own periodic full LIST of all pods
    (attribution 30s, ClusterIPs 30s, exposures 30s, workloads 60s, runc resolution
-   30s). Five paths, no sharing. v0.34.0 moved these LISTs onto the apiserver's watch
+   30s, the topology's pod owners 30s, with every ReplicaSet and Job). Six paths, no
+   sharing. v0.34.0 moved these LISTs onto the apiserver's watch
    cache (`ResourceVersion: "0"`) instead of etcd quorum reads and put a cache in
-   front of `ListNodeIPMap` — but **the same pod list is still fetched five times**;
+   front of `ListNodeIPMap` — but **the same pod list is still fetched six times**;
    the real fix is one shared informer
 2. **Two Tetragon event streams** (see §3.1)
 3. **Authentication weaknesses** (see §8)

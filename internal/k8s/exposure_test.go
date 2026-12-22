@@ -182,7 +182,7 @@ func TestGatewayAPIRouteExposesItsBackendPods(t *testing.T) {
 	want := []ExposureHop{
 		{Kind: "Gateway", Name: "shop/public-gw"},
 		{Kind: "HTTPRoute", Name: "shop/web-route"},
-		{Kind: "Backend", Name: "shop/web"},
+		{Kind: "Service", Name: "shop/web"},
 	}
 	if len(exps[0].Hops) != len(want) {
 		t.Fatalf("hops = %+v, want %+v", exps[0].Hops, want)
@@ -602,7 +602,7 @@ func TestOpenShiftRouteExposesItsServices(t *testing.T) {
 		if e.Type != "route" || e.Address != "shop.apps.example.com/api" || e.Detail != "HTTPS · 443 · edge" {
 			t.Errorf("%s: exposure = %+v", pod, e)
 		}
-		want := []ExposureHop{{Kind: "Route", Name: "shop/web"}, {Kind: "Backend", Name: "shop/" + svc + ":http"}}
+		want := []ExposureHop{{Kind: "Route", Name: "shop/web"}, {Kind: "Service", Name: "shop/" + svc + ":http"}}
 		if len(e.Hops) != 2 || e.Hops[0] != want[0] || e.Hops[1] != want[1] {
 			t.Errorf("%s: hops = %+v, want %+v", pod, e.Hops, want)
 		}

@@ -265,6 +265,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
   A connection last seen before the stretch began is not drawn. The counts are kept by the whole hour, so the count of a connection that is drawn includes what it did earlier in the hour the stretch begins in. The history is on Sentinel's data volume: with the default `emptyDir` it is lost when the pod is replaced, so keeping days of it needs a [PersistentVolume](install.md#persistent-storage)
 - **Node kinds** — Pod (neutral), Node (blue), Link-local (slate), External IP (amber). Distinct hues so a glance separates workloads from infrastructure from what is outside the cluster. The legend lists only the kinds actually on the canvas. Service ClusterIPs are not drawn: a VIP is an intermediate routing concept, not an endpoint, and under Cilium the destination is already rewritten to the backend pod before the flow is observed
 - **Link-local** (`169.254.0.0/16`, `fe80::/10`) is its own kind rather than external. Those addresses are not routable beyond the local link, so one can never be a client from outside — calling them external also made the pod light up as receiving unexplained external traffic, which is a pod's own sidecar plumbing reported as an intrusion. `169.254.169.254` is named **cloud metadata**: reaching it is a known credential-theft path, and an Istio sidecar probes it at startup to detect the platform
+- **A pod is drawn under its workload's name**: `nginx`, not `nginx-7f8fbb96d-sskjp`, and each pod is still a node of its own. The detail panel gives the pod's full name and, below it, the **Workload**: its kind and name, followed up the owners from the pod (a ReplicaSet to its Deployment or Argo Rollout, a Job to its CronJob; a StatefulSet, a DaemonSet or a custom resource as the pod names it). A pod nothing owns keeps its own name and has no such row, and so does a pod of the past that no longer exists
 - A **quarantined** pod carries a red border and a lock, with the reason in the detail panel
 - **Edges** take the colour of what they point at: indigo inside the cluster (pod or node — the node cards already say which), slate to link-local, amber to outside, red dashed for policy-denied. A denial that is still arriving wins over the allowed traffic it rides on, which is what an **L7 denial** always looks like: the connection is permitted and only the request is refused, so Hubble reports both verdicts at once
 - Click a red edge for the policy that denied it. Where no policy can be named, it says so rather than inventing one — a default-deny drop has no rule to attribute. On the live graph a denial ends when the policy named for it is deleted and no other governs the pod in its place, within half a minute; a denial that never had a policy to name stays until it ages out, since nothing says its cause is over
@@ -287,7 +288,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
   | `istio` | `VirtualService` destinations, met with the hosts and ports its **Gateway** publishes — only where a real Gateway is attached, since `mesh` alone is sidecar traffic and exposes nothing |
   | `hostnetwork` / `hostport` | pod and container spec |
 
-  Each one is shown as the chain of objects between the outside and the pod, rather than a joined-up sentence — the hops name what you would edit to close the path:
+  Each one is shown as the chain of objects between the outside and the pod, rather than a joined-up sentence — the hops name what you would edit to close the path. Every kind reads the same way: the way in, the routes where there are any, the Service, and the workload the pod belongs to. A layer that is not there is left out: `hostnetwork` and `hostport` have no Service, and a pod nothing owns has no workload:
 
   ```
   GATEWAY
@@ -300,8 +301,11 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
   HTTPRoute
   default/backend2-route
   ↓
-  Backend
+  Service
   default/svc-backend2:8080
+  ↓
+  Deployment
+  backend2
   ```
 
   Every entry point resolves through **Service → EndpointSlice → Pod**. EndpointSlice rather than the deprecated Endpoints API, which truncates at 1000 addresses per object — enough to drop pods out of a large Service, in the one place a missing pod reads as "not reachable".
@@ -326,7 +330,7 @@ Graphs live pod network connections from Cilium Hubble flows. On a cluster witho
   - What such a pod **sends** is drawn from it where Tetragon saw the pod's process open the connection. For this Sentinel keeps a tracing policy of its own, `sentinel-host-connections`, which reports the TCP connections that pods open from the host network. It is not in the Tracing Policy list and its events are not security events; deleted, it is put back within a minute. A connection opened before Sentinel started is not known until it is opened again, and UDP is not followed
 
   This is how an ingress router on the host network (OpenShift's, on bare metal) shows up with the traffic from outside landing on it and its connections to the pods behind each route
-- Dagre auto-layout, pod search, and a namespace filter that takes several at once. Auto refresh every 60 seconds, and it can be turned off. The poll is silent — it does not replace the graph with a loading state, and only redraws when it brings something new, so a count ticking up neither blanks the view nor moves the camera
+- Dagre auto-layout, a search that finds a pod by its own name, its workload's or that of a Service that selects it (a ClusterIP one too), and a namespace filter that takes several at once. Auto refresh every 60 seconds, and it can be turned off. The poll is silent — it does not replace the graph with a loading state, and only redraws when it brings something new, so a count ticking up neither blanks the view nor moves the camera
 
 ## Vulnerabilities
 
