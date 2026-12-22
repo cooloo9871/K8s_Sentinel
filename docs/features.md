@@ -396,7 +396,7 @@ The **Vulnerability Limit** rule on the [Admission Policy](#admission-policy-val
 
 A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel therefore keeps the counts for every scanned image in an object of its own kind, a `VulnerabilityGate` named `sentinel-vulnerability-gate`, and rewrites it within seconds of a registry scan finishing an image or of a policy being saved on the Admission Policy page, and within two minutes of a workload report changing. The binding passes that object to the policy. Sentinel writes nothing else: the policy and the binding stay as you made them. If Sentinel is down the policy goes on working from the last counts; if the object is removed, the policy admits everything. A refusal is returned to whoever applied the workload; it reaches Admission Events only where the [audit webhook](audit-webhook.md) is set up.
 
-## Notifications
+## Events
 
 ### Security Events
 

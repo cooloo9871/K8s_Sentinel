@@ -29,7 +29,7 @@ const ROUTE_LABELS: Record<string, string> = {
   templates: 'Templates',
   discovery: 'Behavior Discovery',
   admission: 'Admission Policy',
-  security: 'Notifications',
+  security: 'Events',
   events: 'Security Events',
   alerts: 'Alerts',
   cluster: 'Cluster',
@@ -54,7 +54,7 @@ const PATH_OVERRIDES: Record<string, { label: string; to?: string }[]> = {
     { label: 'Behavior Discovery' },
   ],
   '/security/events': [
-    { label: 'Notifications' },
+    { label: 'Events' },
     { label: 'Security Events' },
   ],
   '/security/alerts': [
@@ -66,11 +66,11 @@ const PATH_OVERRIDES: Record<string, { label: string; to?: string }[]> = {
     { label: 'Syslog' },
   ],
   '/security/admission': [
-    { label: 'Notifications' },
+    { label: 'Events' },
     { label: 'Admission Events' },
   ],
   '/settings/audit': [
-    { label: 'Notifications' },
+    { label: 'Events' },
     { label: 'Audit Log' },
   ],
   '/network/topology': [
