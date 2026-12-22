@@ -564,11 +564,13 @@ kubectl port-forward -n sentinel-system svc/sentinel 8080:80
 # open http://localhost:8080
 ```
 
-**Through Rancher or the Kubernetes API server.** The Service can stay a ClusterIP and be opened from Rancher (**Service Discovery > Services**, the port's link), which serves it below a path of Rancher's own address:
+**Through Rancher or the Kubernetes API server.** The Service as installed (ClusterIP, port 80) can be opened from Rancher. In the cluster's **Service Discovery > Services**, with `sentinel-system` among the namespaces chosen in the filter at the top, the **Target** column of the `sentinel` row shows the cluster IP and port (such as `10.43.40.186:80`) as a link. It opens Sentinel in a new tab, below a path of Rancher's own address, which can also be typed or bookmarked:
 
 ```
 https://<rancher>/k8s/clusters/<cluster-id>/api/v1/namespaces/sentinel-system/services/http:sentinel:80/proxy/
 ```
+
+`<cluster-id>` is the one in the address of the cluster's pages in Rancher (`/dashboard/c/<cluster-id>/...`). When the Service has been changed to a NodePort, the link in that column is the node port instead and goes to the node itself, not through Rancher; the address above works all the same. This is what Rancher 2.13 shows.
 
 Nothing has to be configured for it. Anyone who opens it this way signs in to Rancher first and to Sentinel second. Another reverse proxy has to serve Sentinel at the root of a host name of its own: below a path it works only when the proxy also rewrites the addresses in the HTML, as these two do.
 
