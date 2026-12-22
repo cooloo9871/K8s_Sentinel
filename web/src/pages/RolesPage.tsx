@@ -15,7 +15,7 @@ import {
 import { roleApi, AREAS, type Area, type Level, type Permissions, type RoleRecord } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
-import { FORM_WIDTH, RowAction } from '../components/SettingsLayout'
+import { CELL_WRAP, FORM_WIDTH, RowAction, RowActions } from '../components/SettingsLayout'
 
 const BASE = '/settings/roles'
 
@@ -224,21 +224,21 @@ export function RolesPage() {
             <TableBody>
               {(roles ?? []).map(r => (
                 <TableRow key={r.name}>
-                  <TableCell className="font-medium">
+                  <TableCell className={`font-medium ${CELL_WRAP}`}>
                     <span className={r.builtIn ? 'capitalize' : ''}>{r.name}</span>
                     {r.builtIn && <Badge variant="outline" className="ml-2 text-[10px]">Built-in</Badge>}
                   </TableCell>
-                  <TableCell className="max-w-md whitespace-normal text-sm text-muted-foreground">{summary(r.permissions)}</TableCell>
+                  <TableCell className={`max-w-md text-sm text-muted-foreground ${CELL_WRAP}`}>{summary(r.permissions)}</TableCell>
                   <TableCell>{r.users}</TableCell>
                   <TableCell className="text-right">
-                    <div className="flex justify-end gap-1">
+                    <RowActions>
                       <RowAction onClick={() => navigate(`${BASE}/${encodeURIComponent(r.name)}/edit`)}>
                         {r.builtIn || !canManage ? 'View' : 'Edit'}
                       </RowAction>
                       {canManage && !r.builtIn && (
                         <RowAction destructive onClick={() => setDeleteTarget(r)}>Delete</RowAction>
                       )}
-                    </div>
+                    </RowActions>
                   </TableCell>
                 </TableRow>
               ))}

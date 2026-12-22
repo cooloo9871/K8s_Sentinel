@@ -2,7 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { useMatch, useNavigate, useParams } from 'react-router-dom'
 import { Card, CardContent } from '@/components/ui/card'
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
-import { EventFilterFields, Field, FormActions, FORM_WIDTH, RowAction, SeverityBadges, StatusBadges } from '../components/SettingsLayout'
+import { EventFilterFields, CELL_WRAP, Field, FormActions, FORM_WIDTH, RowAction, RowActions, SeverityBadges, StatusBadges } from '../components/SettingsLayout'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import {
@@ -207,23 +207,23 @@ export function AlertsPage() {
               <TableBody>
                 {rules.map(rule => (
                   <TableRow key={rule.id} className={rule.enabled ? '' : 'opacity-60'}>
-                    <TableCell className="font-medium">{rule.name}</TableCell>
-                    <TableCell className="max-w-[220px] truncate font-mono text-xs text-muted-foreground" title={rule.webhookURL}>{rule.webhookURL}</TableCell>
+                    <TableCell className={`font-medium ${CELL_WRAP}`}>{rule.name}</TableCell>
+                    <TableCell className={`font-mono text-xs text-muted-foreground ${CELL_WRAP}`}>{rule.webhookURL}</TableCell>
                     <TableCell><SeverityBadges severities={rule.severities} /></TableCell>
-                    <TableCell className="text-muted-foreground">{rule.namespaces.length ? rule.namespaces.join(', ') : 'All'}</TableCell>
-                    <TableCell className="text-muted-foreground">{rule.policies.length ? rule.policies.join(', ') : 'All'}</TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{rule.namespaces.length ? rule.namespaces.join(', ') : 'All'}</TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{rule.policies.length ? rule.policies.join(', ') : 'All'}</TableCell>
                     <TableCell className="text-muted-foreground">{rule.cooldownMin ? `${rule.cooldownMin} min` : 'None'}</TableCell>
                     <TableCell><StatusBadges enabled={rule.enabled} delivery={rule.delivery} /></TableCell>
                     {isAdmin && (
                       <TableCell className="text-right">
-                        <div className="flex justify-end gap-1">
+                        <RowActions>
                           <RowAction onClick={() => handleTest(rule)} disabled={testing === rule.id}>
                             {testing === rule.id ? 'Sending…' : 'Test'}
                           </RowAction>
                           <RowAction onClick={() => navigate(`/security/alerts/${rule.id}/edit`)}>Edit</RowAction>
                           <RowAction onClick={() => handleToggle(rule)}>{rule.enabled ? 'Disable' : 'Enable'}</RowAction>
                           <RowAction destructive onClick={() => setDeleteTarget(rule)}>Delete</RowAction>
-                        </div>
+                        </RowActions>
                       </TableCell>
                     )}
                   </TableRow>
