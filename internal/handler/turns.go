@@ -35,6 +35,18 @@ var changeWait = 30 * time.Second
 // wait behind all of them, and whoever sent it is better told now.
 var maxWaiting = 8
 
+// Who is not refused a place among those that wait, and where the place is.
+// Containing a pod cannot wait for others to stop asking, so it always gets a
+// place. An account that manages the whole cluster gets one too, ahead of
+// every account that does not: no number of other accounts, asking for the
+// same thing over and over, can keep an administrator from it for longer than
+// the one change that is being carried out.
+const (
+	waitsLikeAny = iota
+	waitsAlways
+	waitsAhead
+)
+
 const stillChanging = "Another change to the same thing is still being carried out. Try again shortly."
 
 type turns struct {
@@ -53,6 +65,7 @@ type turn struct {
 
 type waiter struct {
 	shared bool
+	ahead  bool
 	go_    chan struct{}
 }
 
@@ -66,9 +79,9 @@ func (h *turn) give(shared bool) {
 	}
 }
 
-// take waits for the turn of a key, and gives back how to give it up. always
-// is for what is never refused for the number that wait: see takesAway.
-func (t *turns) take(ctx context.Context, key string, shared, always bool, wait time.Duration) (leave func(), ok bool) {
+// take waits for the turn of a key, and gives back how to give it up. rank is
+// one of waitsLikeAny, waitsAlways and waitsAhead.
+func (t *turns) take(ctx context.Context, key string, shared bool, rank int, wait time.Duration) (leave func(), ok bool) {
 	t.mu.Lock()
 	h := t.held[key]
 	if h == nil {
@@ -90,12 +103,19 @@ func (t *turns) take(ctx context.Context, key string, shared, always bool, wait 
 		t.mu.Unlock()
 		return leave, true
 	}
-	if len(h.waiting) >= maxWaiting && !always {
+	if len(h.waiting) >= maxWaiting && rank == waitsLikeAny {
 		t.mu.Unlock()
 		return nil, false
 	}
-	w := &waiter{shared: shared, go_: make(chan struct{})}
-	h.waiting = append(h.waiting, w)
+	w := &waiter{shared: shared, ahead: rank == waitsAhead, go_: make(chan struct{})}
+	at := len(h.waiting)
+	for w.ahead && at > 0 && !h.waiting[at-1].ahead {
+		at--
+	}
+	h.waiting = append(h.waiting, nil)
+	copy(h.waiting[at+1:], h.waiting[at:])
+	h.waiting[at] = w
+	t.pass(key, h) // one that shares, put ahead of one that does not, may go now
 	t.mu.Unlock()
 
 	timer := time.NewTimer(wait)
@@ -140,33 +160,74 @@ func (t *turns) pass(key string, h *turn) {
 // stores compare them at their loosest (a role's is not case-sensitive).
 func thingKey(kind, thing string) string { return kind + "\x00" + strings.ToLower(thing) }
 
-// inFlight is how many requests that change something, or carry a body as one
-// that does (a preview), each account has being served or waiting. A person and a script need a handful at most; past that
-// the next is refused at once, so that no account can hold more than a handful
-// of anything: turns, password checks, memory for bodies.
-var inFlight = &flights{of: map[string]int{}}
+// inFlight is the requests that change something, or carry a body as one
+// that does (a preview), each account has being served or waiting. A person
+// and a script need a handful at most; past that the next is refused at once,
+// so that no account can hold more than a handful of anything: turns, password
+// checks, memory for bodies.
+var inFlight = &flights{of: map[string][]*flight{}}
 
 var maxInFlight = 4
 
+// flight is one such request: the session it came with, and while its body is
+// being read, how to stop reading it.
+type flight struct {
+	session string
+	cut     func()
+}
+
 type flights struct {
 	mu sync.Mutex
-	of map[string]int
+	of map[string][]*flight
 }
 
-func (f *flights) enter(user string) bool {
+// enter gives the request its place among the account's, or nil when the
+// account has as many under way as it may.
+func (f *flights) enter(user, session string) *flight {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.of[user] >= maxInFlight {
-		return false
+	if len(f.of[user]) >= maxInFlight {
+		return nil
 	}
-	f.of[user]++
-	return true
+	fl := &flight{session: session}
+	f.of[user] = append(f.of[user], fl)
+	return fl
 }
 
-func (f *flights) leave(user string) {
+func (f *flights) leave(user string, fl *flight) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if f.of[user]--; f.of[user] <= 0 {
+	for i, other := range f.of[user] {
+		if other == fl {
+			f.of[user] = append(f.of[user][:i], f.of[user][i+1:]...)
+			break
+		}
+	}
+	if len(f.of[user]) == 0 {
 		delete(f.of, user)
+	}
+}
+
+// reading says how to stop reading the request's body, and with nil that it
+// has been read.
+func (f *flights) reading(fl *flight, cut func()) {
+	f.mu.Lock()
+	fl.cut = cut
+	f.mu.Unlock()
+}
+
+// ended is told that a session is over (with "", every session of the
+// account): its password was set, it was deleted, it signed out. A request of
+// that session whose body is still arriving is given up there and then, and
+// its place with it; nobody is left holding an account's places with requests
+// that are never sent to their end. One that has been read is carried out: it
+// was sent while the session stood.
+func (f *flights) ended(user, session string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, fl := range f.of[user] {
+		if fl.cut != nil && (session == "" || fl.session == session) {
+			fl.cut()
+		}
 	}
 }

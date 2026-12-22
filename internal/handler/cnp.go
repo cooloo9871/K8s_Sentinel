@@ -144,22 +144,25 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 				}
 			}
 		}
+		named := parsed && manifest.Metadata.Name != ""
+		if scope == "cluster" {
+			// A namespace written into a cluster-wide policy is not where it is.
+			manifest.Metadata.Namespace = ""
+		}
 		// A create under a name that is taken replaced that policy without a
-		// word, which for one that is enforcing is a rule swapped unseen.
-		if parsed && chi.URLParam(r, "name") == "" && manifest.Metadata.Name != "" {
+		// word, which for one that is enforcing is a rule swapped unseen. It is
+		// looked for in the policy's turn, so that of two creates sent at once
+		// the second finds the first.
+		if named && chi.URLParam(r, "name") == "" {
+			auditOf(r).target(manifest.Metadata.Namespace, manifest.Metadata.Name)
 			if _, err := store.GetCNP(r.Context(), family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name); err == nil {
 				writeError(w, http.StatusConflict, fmt.Sprintf(
 					"A network policy named %q already exists. Choose another name.", manifest.Metadata.Name))
 				return
 			}
 		}
-		named := parsed && manifest.Metadata.Name != ""
-		if scope == "cluster" {
-			// A namespace written into a cluster-wide policy is not where it is.
-			manifest.Metadata.Namespace = ""
-		}
 		if named {
-			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).wasManifest)
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, true)
 		}
 		if err := store.ApplyCNPRaw(r.Context(), body.RawYaml, claimsFromCtx(r).Username); err != nil {
 			auditOf(r).cause(err)
@@ -167,19 +170,18 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		if named {
-			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).nowManifest)
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, false)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 // auditCNP is auditPolicy for a network policy.
-func auditCNP(r *http.Request, store *k8s.Store, family, scope, namespace, name string, side func(*auditRec, string)) {
+func auditCNP(r *http.Request, store *k8s.Store, family, scope, namespace, name string, before bool) {
 	a := auditOf(r)
 	a.target(namespace, name)
-	if rec, err := store.GetCNP(r.Context(), family, scope, namespace, name); err == nil {
-		side(a, rec.RawYAML)
-	}
+	rec, err := store.GetCNP(r.Context(), family, scope, namespace, name)
+	a.read(before, rec.RawYAML, err)
 }
 
 func deleteCNP(store *k8s.Store) http.HandlerFunc {
@@ -207,7 +209,7 @@ func deleteCNP(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "this policy is what isolates quarantined pods; release them on the Quarantine page instead")
 			return
 		}
-		auditCNP(r, store, kind, scope, ns, chi.URLParam(r, "name"), (*auditRec).wasManifest)
+		auditCNP(r, store, kind, scope, ns, chi.URLParam(r, "name"), true)
 		if err := store.DeleteCNP(r.Context(), kind, scope, ns, chi.URLParam(r, "name")); err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusNotFound, err.Error())

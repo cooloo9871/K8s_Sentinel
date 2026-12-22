@@ -186,7 +186,16 @@ func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, use
 		auditOf(r).now(store.Get())
 		// What the accounts from the directory may do was decided under the
 		// old settings, so they sign in again.
+		var fromDirectory []string
+		for _, u := range users.List() {
+			if u.Source == auth.SourceDirectory {
+				fromDirectory = append(fromDirectory, u.Username)
+			}
+		}
 		users.EndDirectorySessions()
+		for _, name := range fromDirectory {
+			inFlight.ended(name, "")
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

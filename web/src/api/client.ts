@@ -389,6 +389,8 @@ export interface AuditUsage {
   unreadable?: number
   // All accounts together wrote more than the log takes; changes are refused for now.
   ceiling?: boolean
+  // Administrators together wrote more, by deleting users and setting roles and passwords, than the log takes of that.
+  apart?: boolean
 }
 
 export interface AuditList {

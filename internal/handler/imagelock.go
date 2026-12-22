@@ -72,7 +72,7 @@ func createImageLock(store *k8s.Store) http.HandlerFunc {
 			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 		default:
-			auditPolicy(r, store, req.Namespace, name, (*auditRec).nowManifest)
+			auditPolicy(r, store, req.Namespace, name, false)
 			writeJSON(w, http.StatusCreated, map[string]any{"name": name, "blocksOutside": blocksOutside})
 		}
 	}

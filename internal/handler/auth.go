@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -236,6 +237,7 @@ func logoutHandler(users *auth.UserStore, secret []byte, auditStore *audit.Store
 				claims.ID != "" && claims.ExpiresAt != nil {
 				ended := !users.IsTokenRevoked(claims.ID)
 				users.RevokeToken(claims.ID, claims.ExpiresAt.Time)
+				inFlight.ended(claims.Username, claims.ID)
 				// Only a session that was still good is one that was ended.
 				if auditStore != nil && ended {
 					ip := clientIP(r)
@@ -343,6 +345,13 @@ func lastFullAdmin(users *auth.UserStore, username string) bool {
 	return n == 1
 }
 
+// anAdminIsKept is held from looking whether an account is the last such one
+// until what would take that from it is done. The accounts have a turn each,
+// so two administrators removing each other at the same moment wait for
+// nobody; without this each would find the other still there, and both would
+// go.
+var anAdminIsKept sync.Mutex
+
 const lastAdminRefusal = "this is the last account with the admin role and the whole cluster; give another account that first"
 
 func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
@@ -448,11 +457,13 @@ func setUserNamespacesHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if len(namespaces) > 0 && lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
-		auditUser(r, users, username, (*auditRec).was)
 		if !users.SetNamespaces(username, namespaces) {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
@@ -481,11 +492,13 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if body.Role != auth.RoleAdmin && lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
-		auditUser(r, users, username, (*auditRec).was)
 		found := false
 		if !onRole(roles, body.Role, func() { found = users.SetRole(username, body.Role) }) {
 			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
@@ -507,15 +520,19 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "cannot delete yourself", http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
-		auditUser(r, users, username, (*auditRec).was)
 		if !users.Delete(username) {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		// Its sessions are over, and so is whatever they were still sending.
+		inFlight.ended(username, "")
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -585,8 +602,11 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 			return
 		}
 		auditUser(r, users, username, (*auditRec).now)
-		// The change ends every session of that account, this one included when
-		// it is the user's own, so they are given a new one.
+		// The change ends every session of that account, and with them the
+		// requests they were still sending: see flights.ended.
+		inFlight.ended(username, "")
+		// This one is ended too when it is the user's own, so they are given a
+		// new one.
 		if claims.Username == username {
 			if u, ok := users.Get(username); ok {
 				ttl := users.GetSessionTTL()

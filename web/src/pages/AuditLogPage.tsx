@@ -245,6 +245,11 @@ export function AuditLogPage() {
           More has been written to the audit log than it takes in so short a time. Changes are refused for a few minutes, except to quarantine and release a pod, and for an administrator to delete a user or set the role or password of one.
         </p>
       )}
+      {usage?.apart && (
+        <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">
+          More users have been deleted or given a role or a password than the audit log takes in so short a time. These are refused for a few minutes.
+        </p>
+      )}
       {usage?.blocked && (
         <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">
           The audit log cannot be written ({usage.blocked}). Changes are refused until space is freed on Sentinel&apos;s data volume.

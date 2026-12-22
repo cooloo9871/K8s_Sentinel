@@ -341,17 +341,18 @@ func TestAClusterwidePolicyHasNoNamespace(t *testing.T) {
 	}
 }
 
-// A request refused before its handler ran is named from its body, when the
-// body is short enough to have been read; a longer one is recorded without.
+// A request refused before it was admitted is named from its body when the
+// whole body is short (namedFrom); of a longer one nothing is read, and it is
+// recorded without.
 func TestWhatARefusedRequestWasAbout(t *testing.T) {
 	s := newAuditServer(t)
 	_, e := s.as("viewer", "POST", "/api/cnp", map[string]string{"rawYaml": cnpYAML})
 	if e == nil || e.Namespace != "shop" || e.Name != "allow-web" || e.Status != 403 {
 		t.Errorf("a refused create: %+v", e)
 	}
-	_, e = s.as("viewer", "POST", "/api/cnp", map[string]string{"pad": strings.Repeat("x", 1<<20), "rawYaml": cnpYAML})
+	_, e = s.as("viewer", "POST", "/api/cnp", map[string]string{"pad": strings.Repeat("x", namedFrom), "rawYaml": cnpYAML})
 	if e == nil || e.Name != "" || e.Status != 403 || e.Reason == "" {
-		t.Errorf("a refused create of 1 MB: %+v", e)
+		t.Errorf("a refused create longer than that: %+v", e)
 	}
 	// What is in the manifest is not read as a manifest.
 	bomb := "a: &a [x,x,x,x,x,x,x,x,x]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nmetadata:\n  name: named\n  namespace: shop\n"

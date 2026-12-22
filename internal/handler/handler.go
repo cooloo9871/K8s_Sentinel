@@ -66,6 +66,7 @@ func New(cfg Config) http.Handler {
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
 	// Before the access logger, so the token never reaches the log.
 	r.Use(liftWebhookToken)
+	r.Use(unreadBodies)
 	r.Use(securityHeaders)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
@@ -329,6 +330,21 @@ func sameOriginWrites(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// unreadBodies gives what is left of a request's body, once the request has
+// been answered, two seconds to arrive. The server reads the rest of a short
+// body before it sends the answer, to keep the connection for the next
+// request, and without this it waits for a body that is never sent for as
+// long as the connection stays open: the answer is not sent, and the
+// connection is held, by anyone, signed in or not.
+func unreadBodies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if r.ContentLength != 0 && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Second))
+		}
 	})
 }
 

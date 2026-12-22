@@ -300,7 +300,7 @@ func TestTheLogOfAThingIsInTheOrderItChanged(t *testing.T) {
 func TestAChangeThatHangsHoldsUpOnlyItsKind(t *testing.T) {
 	s := newAuditServer(t)
 	rule := map[string]any{"name": "r", "webhookURL": s.hook + "x", "eventTypes": []string{"security"}, "severities": []string{"critical"}, "enabled": true}
-	leave, ok := changing.take(context.Background(), kindAlert, false, false, time.Second)
+	leave, ok := changing.take(context.Background(), kindAlert, false, waitsLikeAny, time.Second)
 	if !ok {
 		t.Fatal("no turn to take")
 	}

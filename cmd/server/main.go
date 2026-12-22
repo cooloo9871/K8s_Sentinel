@@ -245,9 +245,13 @@ func main() {
 		// does not touch a stream, which is a request still being answered.
 		IdleTimeout: 2 * time.Minute,
 	}
+	ln, err := listen(ctx, srv.Addr)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
 	go func() {
 		log.Printf("starting sentinel on :8080")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}
 	}()

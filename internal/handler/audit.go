@@ -9,9 +9,11 @@ import (
 	"io"
 	"log"
 	"net/http"
+	"os"
 	"reflect"
 	"regexp"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -19,12 +21,6 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
-
-// What the middleware reads of a request's body, to name what a request that
-// was refused before its handler ran was about. A body longer than this is
-// not read for that: the entry has the route and the reason, and what the
-// handler said if it got that far.
-const auditPeek = 256 << 10
 
 // stillAllowed is what can be done while the audit log cannot take entries
 // freely: what frees room on the volume, and what cannot wait. Everything
@@ -86,9 +82,19 @@ func whenTheLogCannotBeWritten(route string) (refuse bool) {
 // account that may not do the thing anyway is told that and waits for nobody.
 // On any other route it is admitted here.
 //
-// What is done here, before any check, is what costs nothing to refuse: an
-// account's requests under way are counted, and a body longer than the route
-// takes is refused by its length, unread.
+// Nothing of a request's body is read until the request is admitted. Whether
+// it is, is decided from its headers alone: who sent it, whether the account
+// may, how long it says its body is, how many requests the account has under
+// way, and whether the log has room for its entry. A request that is refused
+// costs what its headers cost, however long the body that comes after them:
+// reading the start of it would open the connection's window for the rest,
+// which then waits in the kernel, at the Pod's expense, until the connection
+// is closed. The one exception costs nothing of that kind: a refused request
+// whose whole body is declared no longer than namedFrom has it read, once it
+// has been refused, so that its entry can say what it was about (which user a
+// role kept an account from creating). A body that short has arrived with its
+// headers; read to its end it leaves nothing behind, and it is given two
+// seconds and no more.
 func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -97,20 +103,33 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 				return
 			}
 			route := r.Method + " " + routePattern(r)
-			user := usernameFromCtx(r)
+			user, session := usernameFromCtx(r), ""
+			if c := claimsFromCtx(r); c != nil {
+				session = c.ID
+			}
 			if _, reads := unauditedWrites[route]; reads {
 				// Nothing to record, but it has a body, and is held to what a
-				// change is: so many at once, and so long.
-				if !inFlight.enter(user) {
+				// change is: so many at once, so long, and read only when its
+				// handler asks for it, which is after the account's role has
+				// been looked at.
+				fl := inFlight.enter(user, session)
+				if fl == nil {
 					writeError(w, http.StatusTooManyRequests, tooManyAtOnce)
 					return
 				}
-				defer inFlight.leave(user)
-				if r.ContentLength > maxManifestBody {
-					writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", maxManifestBody>>10))
+				defer inFlight.leave(user, fl)
+				if r.ContentLength > maxBody {
+					writeError(w, http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", maxBody>>10))
 					return
 				}
-				r.Body = http.MaxBytesReader(w, r.Body, maxManifestBody)
+				sent, length, ctx := r.Body, r.ContentLength, r.Context()
+				r.Body = &lateBody{read: func() ([]byte, error) {
+					body, refusal := readBody(w, ctx, sent, length, maxBody, fl)
+					if refusal != nil {
+						return nil, errors.New(refusal.message)
+					}
+					return body, nil
+				}}
 				next.ServeHTTP(w, r)
 				return
 			}
@@ -119,7 +138,8 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 			r = r.WithContext(context.WithValue(r.Context(), auditKey{}, detail))
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
 			var body []byte
-			flying := false
+			var fl *flight
+			sent, length, tried := r.Body, r.ContentLength, false
 			// A handler that panics has failed, and that is recorded too.
 			defer func() {
 				p := recover()
@@ -133,21 +153,23 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 				if detail.turnOf != "" && !detail.taken && rec.status < 400 {
 					unturned(route)
 				}
+				if body == nil && !tried && fl != nil && rec.status >= 400 && length > 0 && length <= namedFrom {
+					body = shortBody(w, sent, fl)
+				}
 				e := auditEntry(r, routePattern(r), body, rec, detail)
-				e.Reserved, e.Apart = detail.reserved, detail.always
+				e.Reserved, e.Apart = detail.reserved, detail.apart
 				store.Record(e)
 				detail.left()
-				if flying {
-					inFlight.leave(user)
+				if fl != nil {
+					inFlight.leave(user, fl)
 				}
 				if p != nil {
 					panic(p)
 				}
 				rec.release()
 			}()
-			// Before anything of the request is read or waited for: an account
-			// has a handful of changes under way at most.
-			if flying = inFlight.enter(user); !flying {
+			// An account has a handful of changes under way at most.
+			if fl = inFlight.enter(user, session); fl == nil {
 				writeError(rec, http.StatusTooManyRequests, tooManyAtOnce)
 				return
 			}
@@ -156,37 +178,56 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 				writeError(rec, http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", limit>>10))
 				return
 			}
-			// The start of the body is kept so the target can be read from it
-			// (a create names its subject in the body, not the URL) and the
-			// handler still gets all of it, up to what the route takes.
-			if r.Body != nil {
-				r.Body = http.MaxBytesReader(w, r.Body, limit)
-				body, _ = io.ReadAll(io.LimitReader(r.Body, auditPeek+1))
-				r.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), r.Body))
-			}
-			detail.admit = func() *logRefusal {
+			detail.admit = func(r *http.Request) *logRefusal {
 				if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(route) {
 					return &logRefusal{http.StatusInsufficientStorage, "The audit log cannot be written (" + err.Error() + "), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume."}
 				}
-				always := takesAway[route] && administers(r)
+				administrator := administers(r)
+				detail.apart = takesAway[route] && administrator
 				if !cannotWait[route] {
 					// Room for its entry is set aside now, so that however many
 					// requests are under way at once they cannot together
 					// write more than there is room for.
-					if err := store.Reserve(user, always); errors.Is(err, audit.ErrCeiling) {
+					switch err := store.Reserve(user, detail.apart); {
+					case errors.Is(err, audit.ErrCeiling):
 						return &logRefusal{http.StatusTooManyRequests, "More changes have been made, by all accounts together, than the audit log takes in so short a time. Try again in a few minutes."}
-					} else if err != nil {
+					case errors.Is(err, audit.ErrApart):
+						return &logRefusal{http.StatusTooManyRequests, "More users have been deleted or given a role or a password, on top of every other change, than the audit log takes in so short a time. Try again in a few minutes."}
+					case err != nil:
 						return &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
 					}
 					detail.reserved = true
 				}
-				if !detail.enter(r.Context(), route, always) {
+				// It is admitted, and only now is its body read: all of it, so
+				// that none is left in the connection whatever becomes of the
+				// request, and within a time.
+				if limit > maxBody && (r.ContentLength < 0 || r.ContentLength > maxBody) && !administrator {
+					leave, refusal := largeBody(r.Context())
+					if refusal != nil {
+						return refusal
+					}
+					detail.leave = append(detail.leave, leave)
+				}
+				read, refusal := readBody(w, r.Context(), r.Body, r.ContentLength, limit, fl)
+				if refusal != nil {
+					tried = true
+					return refusal
+				}
+				body = read
+				r.Body = io.NopCloser(bytes.NewReader(read))
+				rank := waitsLikeAny
+				if administrator {
+					rank = waitsAhead
+				} else if cannotWait[route] {
+					rank = waitsAlways
+				}
+				if !detail.enter(r.Context(), route, rank) {
 					return &logRefusal{http.StatusServiceUnavailable, stillChanging}
 				}
 				return nil
 			}
 			if !gated[route] {
-				if refusal := detail.admit(); refusal != nil {
+				if refusal := detail.admit(r); refusal != nil {
 					writeError(rec, refusal.status, refusal.message)
 					return
 				}
@@ -196,6 +237,105 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 	}
 }
 
+// How long the body of an admitted request may take to arrive. A manifest of
+// the size the route takes, on a link of a few hundred kilobits a second, is
+// there well within it; a request that never sends its body to the end holds
+// its place for this long and no longer.
+var (
+	bodyWait         = 30 * time.Second
+	manifestBodyWait = 2 * time.Minute
+)
+
+// How many bodies longer than maxBody are held in memory at once, by every
+// account that does not manage the whole cluster: read, or being read, for a
+// request that is not yet answered. A manifest that long is rare, and what it
+// takes to read, compare and record one is many times its length; the next
+// waits for one of these to be done, as long as a change waits for its turn.
+var large = make(chan struct{}, 2)
+
+const tooManyLarge = "Too many large requests are being carried out at once. Try again shortly."
+
+func largeBody(ctx context.Context) (leave func(), refusal *logRefusal) {
+	t := time.NewTimer(changeWait)
+	defer t.Stop()
+	select {
+	case large <- struct{}{}:
+		return func() { <-large }, nil
+	case <-ctx.Done():
+	case <-t.C:
+	}
+	return nil, &logRefusal{http.StatusServiceUnavailable, tooManyLarge}
+}
+
+// readBody reads the body of a request that has been admitted, whole, within
+// the time a body may take. While it reads, the request can be given up from
+// outside: see flights.ended.
+func readBody(w http.ResponseWriter, ctx context.Context, sent io.ReadCloser, length, limit int64, fl *flight) ([]byte, *logRefusal) {
+	if sent == nil || sent == http.NoBody || length == 0 {
+		return nil, nil
+	}
+	wait := bodyWait
+	if limit > maxBody {
+		wait = manifestBodyWait
+	}
+	conn := http.NewResponseController(w)
+	_ = conn.SetReadDeadline(time.Now().Add(wait))
+	inFlight.reading(fl, func() { _ = conn.SetReadDeadline(time.Now()) })
+	body, err := io.ReadAll(http.MaxBytesReader(w, sent, limit))
+	inFlight.reading(fl, nil)
+	var tooLong *http.MaxBytesError
+	switch {
+	case err == nil:
+		_ = conn.SetReadDeadline(time.Time{})
+		return body, nil
+	case errors.As(err, &tooLong):
+		return nil, &logRefusal{http.StatusRequestEntityTooLarge, fmt.Sprintf("The request is larger than this takes (%d KB).", limit>>10)}
+	case errors.Is(err, os.ErrDeadlineExceeded):
+		return nil, &logRefusal{http.StatusRequestTimeout, "The request's body did not arrive in time."}
+	}
+	return nil, &logRefusal{http.StatusBadRequest, "The request's body could not be read."}
+}
+
+// The longest body that is read of a request refused before it was admitted,
+// to name what it was about: see auditMiddleware.
+const namedFrom = 16 << 10
+
+func shortBody(w http.ResponseWriter, sent io.Reader, fl *flight) []byte {
+	if sent == nil {
+		return nil
+	}
+	conn := http.NewResponseController(w)
+	_ = conn.SetReadDeadline(time.Now().Add(2 * time.Second))
+	inFlight.reading(fl, func() { _ = conn.SetReadDeadline(time.Now()) })
+	body, err := io.ReadAll(io.LimitReader(sent, namedFrom))
+	inFlight.reading(fl, nil)
+	if err != nil {
+		return nil
+	}
+	return body
+}
+
+// lateBody is a body that is read, whole, when it is first asked for.
+type lateBody struct {
+	read func() ([]byte, error)
+	data *bytes.Reader
+	err  error
+}
+
+func (b *lateBody) Read(p []byte) (int, error) {
+	if b.data == nil && b.err == nil {
+		var data []byte
+		data, b.err = b.read()
+		b.data = bytes.NewReader(data)
+	}
+	if b.err != nil {
+		return 0, b.err
+	}
+	return b.data.Read(p)
+}
+
+func (b *lateBody) Close() error { return nil }
+
 // logRefusal is why a request is not carried out for the audit log's sake.
 type logRefusal struct {
 	status  int
@@ -203,14 +343,15 @@ type logRefusal struct {
 }
 
 // logGate is where a request is admitted: where it is refused if the audit
-// log cannot take its entry, and room for the entry is set aside. It goes last among the checks of a group of
+// log cannot take its entry, room for the entry is set aside, and the body is
+// read. It goes last among the checks of a group of
 // routes, so that the account's role and namespaces have had their say first:
 // an account that may not do the thing is told so (403), whatever the state of
 // the log, and waits for nobody.
 func logGate(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if a := auditOf(r); a.admit != nil {
-			if refusal := a.admit(); refusal != nil {
+			if refusal := a.admit(r); refusal != nil {
 				writeError(w, refusal.status, refusal.message)
 				return
 			}
@@ -222,9 +363,10 @@ func logGate(next http.Handler) http.Handler {
 // takesAway is how an administrator takes from an account the means to do
 // harm: by deleting it, giving it another role, or setting its password. For
 // an account that manages the accounts of the whole cluster these are not
-// refused because all accounts together have written too much, nor because
-// too many wait for the same turn. They are recorded like any change, and
-// refused like any when the volume is full.
+// refused because all accounts together have written too much: they have room
+// of their own in the log, apart from every other change (see
+// audit.Store.Reserve). They are recorded like any change, and refused like
+// any when the volume is full.
 var takesAway = map[string]bool{
 	"DELETE /api/users/{username}":       true,
 	"PUT /api/users/{username}/role":     true,
@@ -285,8 +427,8 @@ var unturned = func(route string) { log.Printf("audit: %s changed something with
 //
 // A route that is not in auditRoutes says nothing of what it changes, and
 // takes a turn of its own here.
-func (a *auditRec) enter(ctx context.Context, route string, always bool) bool {
-	a.ctx, a.always = ctx, always
+func (a *auditRec) enter(ctx context.Context, route string, rank int) bool {
+	a.ctx, a.rank = ctx, rank
 	spec, ok := auditRoutes[route]
 	byName, things := thingsOf[spec.kind]
 	switch {
@@ -304,7 +446,7 @@ func (a *auditRec) enter(ctx context.Context, route string, always bool) bool {
 }
 
 func (a *auditRec) take(key string, shared bool) bool {
-	leave, ok := changing.take(a.ctx, key, shared, a.always, changeWait)
+	leave, ok := changing.take(a.ctx, key, shared, a.rank, changeWait)
 	if ok {
 		a.leave = append(a.leave, leave)
 	}
@@ -359,6 +501,8 @@ type auditRec struct {
 	before, after     any
 	named             bool
 	hasBefore, hasNow bool
+	// It was looked for before the change and was not there: see read.
+	absent bool
 	// Why it failed, when that came from somewhere else than Sentinel.
 	err error
 	// How the fields are recorded, when not as the kind's are.
@@ -368,7 +512,7 @@ type auditRec struct {
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
 	// admit is what the gate asks before the handler runs: see logGate.
-	admit func() *logRefusal
+	admit func(*http.Request) *logRefusal
 	// Room for the entry was set aside: see audit.Store.Reserve.
 	reserved bool
 	// Whose turn the request takes, and whether alone; of what kind its
@@ -381,7 +525,10 @@ type auditRec struct {
 	taken  bool
 	leave  []func()
 	ctx    context.Context
-	always bool
+	// Where it waits among those that wait for the same turn: see waitsAhead.
+	rank int
+	// Its entry has room apart from other changes': see takesAway.
+	apart bool
 }
 
 type auditKey struct{}
@@ -421,6 +568,21 @@ func (a *auditRec) wasManifest(raw string) {
 func (a *auditRec) nowManifest(raw string) {
 	a.now(audit.Manifest(raw))
 	a.version = audit.ResourceVersion(raw)
+}
+
+// read gives the entry an object as the cluster has it: as it was before the
+// change, or as it is after. When the cluster says, before the change, that
+// there is no such object, the entry is told that too: a request that then
+// succeeds has made it, whatever the route is called (see auditEntry).
+func (a *auditRec) read(before bool, raw string, err error) {
+	switch {
+	case err == nil && before:
+		a.wasManifest(raw)
+	case err == nil:
+		a.nowManifest(raw)
+	case before && apierrors.IsNotFound(err):
+		a.absent = true
+	}
 }
 
 // left gives up the turns the request took, the last first.
@@ -487,10 +649,23 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 	if detail.schema != nil {
 		schema = detail.schema
 	}
-	if spec.verb == verbChange && detail.hasBefore != detail.hasNow && rec.status < 400 {
+	if spec.verb == verbChange && detail.absent && detail.hasNow && !detail.hasBefore && rec.status < 400 {
+		// An update of what was not there made it. That is a creation, and is
+		// written as one, with everything it was made with: under the name of
+		// an update, with nothing to compare, its content would not be in the
+		// log at all.
+		e.Verb = verbCreate
+		e.Action = strings.Replace(e.Action, "Update", "Create", 1)
+	} else if spec.verb == verbChange && detail.hasBefore != detail.hasNow && rec.status < 400 {
 		// It was changed, and how it stands now could not be read (or how it
 		// stood before). Listing the one side as if the other were empty
 		// would say every field was removed, or every field set.
+		e.Objects = audit.ObjectsUnread
+		return e
+	}
+	if rec.status < 400 && (e.Verb == verbCreate && !detail.hasNow || e.Verb == verbDelete && !detail.hasBefore) {
+		// It was made, or is gone, and what it was could not be read. The
+		// entry says that, not nothing.
 		e.Objects = audit.ObjectsUnread
 		return e
 	}
@@ -570,11 +745,9 @@ func reasonWritten(said []byte, cause error, body []byte, known ...string) strin
 		}
 		return false
 	}
-	// A body that was not read to its end may hold what is quoted.
-	whole := len(body) <= auditPeek
 	var sent any
 	manifest, credentials := "", map[string]bool{}
-	if whole && json.Unmarshal(body, &sent) == nil {
+	if json.Unmarshal(body, &sent) == nil {
 		if m, ok := sent.(map[string]any); ok {
 			manifest, _ = m["rawYaml"].(string)
 		}
@@ -584,7 +757,7 @@ func reasonWritten(said []byte, cause error, body []byte, known ...string) strin
 	}
 	return quoted.ReplaceAllStringFunc(reason, func(q string) string {
 		text := q[1 : len(q)-1]
-		if text == "" || isKnown(text) || whole && !credentials[text] && !(len(text) >= 4 && strings.Contains(manifest, text)) {
+		if text == "" || isKnown(text) || !credentials[text] && !(len(text) >= 4 && strings.Contains(manifest, text)) {
 			return q
 		}
 		return q[:1] + audit.Withheld + q[len(q)-1:]
@@ -707,8 +880,8 @@ func auditTarget(r *http.Request, body []byte) (namespace, name string) {
 	}
 	// Body targets, best-effort: the common identifying fields across the
 	// create routes. Only the top of the body is read, not what it holds
-	// further down, and nothing of a body too long to have been read whole.
-	if len(body) > 0 && len(body) <= auditPeek {
+	// further down. There is a body only when the request was admitted.
+	if len(body) > 0 {
 		var m map[string]json.RawMessage
 		if json.Unmarshal(body, &m) == nil {
 			field := func(m map[string]json.RawMessage, k string) string {

@@ -59,12 +59,11 @@ func getPolicy(store *k8s.Store) http.HandlerFunc {
 // auditPolicy says which tracing policy a request is about, and gives the
 // policy as the cluster has it to one side of the entry: was, before the
 // change, or now, after.
-func auditPolicy(r *http.Request, store *k8s.Store, namespace, name string, side func(*auditRec, string)) {
+func auditPolicy(r *http.Request, store *k8s.Store, namespace, name string, before bool) {
 	a := auditOf(r)
 	a.target(namespace, name)
-	if rec, err := store.Get(r.Context(), name, namespace); err == nil {
-		side(a, rec.RawYAML)
-	}
+	rec, err := store.Get(r.Context(), name, namespace)
+	a.read(before, rec.RawYAML, err)
 }
 
 func createPolicy(store *k8s.Store) http.HandlerFunc {
@@ -98,7 +97,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 				return
 			}
 			if name, ns, ok := newPolicyIdentity(req); ok {
-				auditPolicy(r, store, ns, name, (*auditRec).nowManifest)
+				auditPolicy(r, store, ns, name, false)
 			}
 			writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
 			return
@@ -121,7 +120,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
-		auditPolicy(r, store, req.Form.Namespace, req.Form.Name, (*auditRec).nowManifest)
+		auditPolicy(r, store, req.Form.Namespace, req.Form.Name, false)
 		writeJSON(w, http.StatusCreated, map[string]string{"status": "created"})
 	}
 }
@@ -191,13 +190,13 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			if refuseImageLock(w, r, store, urlName, wantNs) {
 				return
 			}
-			auditPolicy(r, store, ns, urlName, (*auditRec).wasManifest)
+			auditPolicy(r, store, ns, urlName, true)
 			if err := store.ApplyRaw(r.Context(), req.RawYAML, editor); err != nil {
 				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
 			}
-			auditPolicy(r, store, ns, urlName, (*auditRec).nowManifest)
+			auditPolicy(r, store, ns, urlName, false)
 			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 			return
 		}
@@ -228,12 +227,12 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 		if refuseImageLock(w, r, store, urlName, wantNs) {
 			return
 		}
-		auditPolicy(r, store, ns, urlName, (*auditRec).wasManifest)
+		auditPolicy(r, store, ns, urlName, true)
 		if err := store.Apply(r.Context(), tp, editor); err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
-		auditPolicy(r, store, ns, urlName, (*auditRec).nowManifest)
+		auditPolicy(r, store, ns, urlName, false)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 	}
 }
@@ -256,7 +255,7 @@ func deletePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 
-		auditPolicy(r, store, namespace, name, (*auditRec).wasManifest)
+		auditPolicy(r, store, namespace, name, true)
 		if err := store.Delete(r.Context(), name, namespace); err != nil {
 			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete policy"})

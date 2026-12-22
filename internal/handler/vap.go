@@ -26,6 +26,9 @@ func nameTaken(w http.ResponseWriter, r *http.Request, rawYAML, what string, exi
 	if err := yaml.Unmarshal([]byte(rawYAML), &manifest); err != nil || manifest.Metadata.Name == "" {
 		return false // let the store report why the YAML is unusable
 	}
+	// Looked for in the object's turn, so that of two creates sent at once the
+	// second finds the first.
+	auditOf(r).target("", manifest.Metadata.Name)
 	if !exists(manifest.Metadata.Name) {
 		return false
 	}
@@ -36,7 +39,7 @@ func nameTaken(w http.ResponseWriter, r *http.Request, rawYAML, what string, exi
 // auditManifest says which cluster-wide object a request is about, by the
 // name in the URL or else in the manifest, and gives the object as the cluster
 // has it to one side of the entry: was, before the change, or now, after.
-func auditManifest(r *http.Request, rawYAML string, get func(name string) (string, error), side func(*auditRec, string)) {
+func auditManifest(r *http.Request, rawYAML string, get func(name string) (string, error), before bool) {
 	name := chi.URLParam(r, "name")
 	if name == "" {
 		var manifest struct {
@@ -51,9 +54,8 @@ func auditManifest(r *http.Request, rawYAML string, get func(name string) (strin
 	}
 	a := auditOf(r)
 	a.target("", name)
-	if raw, err := get(name); err == nil {
-		side(a, raw)
-	}
+	raw, err := get(name)
+	a.read(before, raw, err)
 }
 
 func listVAP(store *k8s.Store) http.HandlerFunc {
@@ -120,13 +122,13 @@ func applyVAP(store *k8s.Store, applied func()) http.HandlerFunc {
 			rec, err := store.GetVAP(r.Context(), name)
 			return rec.RawYAML, err
 		}
-		auditManifest(r, body.RawYAML, policy, (*auditRec).wasManifest)
+		auditManifest(r, body.RawYAML, policy, true)
 		if err := store.ApplyVAPRaw(r.Context(), body.RawYAML, claimsFromCtx(r).Username); err != nil {
 			auditOf(r).cause(err)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		auditManifest(r, body.RawYAML, policy, (*auditRec).nowManifest)
+		auditManifest(r, body.RawYAML, policy, false)
 		applied()
 		writeJSON(w, http.StatusOK, map[string]string{"status": "applied"})
 	}
@@ -157,7 +159,7 @@ func deleteVAP(store *k8s.Store) http.HandlerFunc {
 		auditManifest(r, "", func(string) (string, error) {
 			rec, err := store.GetVAP(r.Context(), name)
 			return rec.RawYAML, err
-		}, (*auditRec).wasManifest)
+		}, true)
 		if err := store.DeleteVAP(r.Context(), name); err != nil {
 			auditOf(r).cause(err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)
@@ -229,13 +231,13 @@ func applyVAPBinding(store *k8s.Store) http.HandlerFunc {
 			rec, err := store.GetVAPBinding(r.Context(), name)
 			return rec.RawYAML, err
 		}
-		auditManifest(r, body.RawYAML, binding, (*auditRec).wasManifest)
+		auditManifest(r, body.RawYAML, binding, true)
 		if err := store.ApplyVAPBindingRaw(r.Context(), body.RawYAML, claimsFromCtx(r).Username); err != nil {
 			auditOf(r).cause(err)
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		auditManifest(r, body.RawYAML, binding, (*auditRec).nowManifest)
+		auditManifest(r, body.RawYAML, binding, false)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "applied"})
 	}
 }
@@ -252,7 +254,7 @@ func deleteVAPBinding(store *k8s.Store) http.HandlerFunc {
 		auditManifest(r, "", func(string) (string, error) {
 			rec, err := store.GetVAPBinding(r.Context(), name)
 			return rec.RawYAML, err
-		}, (*auditRec).wasManifest)
+		}, true)
 		if err := store.DeleteVAPBinding(r.Context(), name); err != nil {
 			auditOf(r).cause(err)
 			http.Error(w, err.Error(), http.StatusInternalServerError)

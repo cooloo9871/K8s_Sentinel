@@ -163,6 +163,14 @@ const (
 	// Reserve.
 	ceilingBurst     = 3 * budgetBurst
 	ceilingPerMinute = 3 * budgetPerMinute
+	// What administrators together may add on top of that by deleting users
+	// and setting their roles and passwords, which the ceiling does not
+	// refuse: see Reserve. An entry of one of these is a few hundred bytes, so
+	// this is some ten thousand of them at once and a thousand more a minute:
+	// far more than stopping misused accounts takes, and an end to what
+	// accounts that make each other administrators could otherwise write.
+	apartBurst     = budgetBurst
+	apartPerMinute = budgetPerMinute
 	// How much of the volume must be free for the log to be ready (see Ready):
 	// it stops short of full, so that what is still allowed then can be
 	// written.
@@ -213,7 +221,11 @@ type Store struct {
 	budgets   map[string]*budget
 	all       budget // of every account together: see ceilingBurst
 	held      bool   // the ceiling was reached, and the log has said so
-	lastSweep time.Time
+	apart     budget // of what the ceiling does not refuse: see apartBurst
+	heldApart bool   // that was reached, and the log has said so
+	// When each last refused something: see Usage.
+	refused, refusedApart time.Time
+	lastSweep             time.Time
 	// The lines found on file that are not entries, by where they are.
 	unreadable map[string]bool
 }
@@ -257,6 +269,9 @@ type Usage struct {
 	// All accounts together have written more than the log takes in so short
 	// a time, and changes are refused for now: see ErrCeiling.
 	Ceiling bool `json:"ceiling,omitempty"`
+	// Administrators together have written more, by what the ceiling does not
+	// refuse, than the log takes of that: see ErrApart.
+	Apart bool `json:"apart,omitempty"`
 }
 
 // gap is the entries of one day that could not be written.
@@ -539,7 +554,12 @@ func (s *Store) Usage() Usage {
 	if s.opts.Now().Sub(s.usedAt) > 30*time.Second || s.usedAt.IsZero() {
 		s.measure()
 	}
-	u := Usage{Bytes: s.used, Unreadable: len(s.unreadable), Ceiling: s.over(s.opts.Now())}
+	// A limit is shown for a minute after it last refused something: under
+	// load there is room for an entry, and none, many times a second.
+	now := s.opts.Now()
+	u := Usage{Bytes: s.used, Unreadable: len(s.unreadable)}
+	u.Ceiling = s.over(now) || now.Sub(s.refused) < time.Minute
+	u.Apart = s.overApart(now) || now.Sub(s.refusedApart) < time.Minute
 	if sp, err := s.opts.Space(s.dir); err == nil {
 		u.Free, u.Total = sp.Free, sp.Total
 	}
@@ -789,6 +809,11 @@ var ErrBudget = errors.New("this account has written more to the audit log than 
 // have written more than the log takes in so short a time.
 var ErrCeiling = errors.New("more has been written to the audit log, by all accounts together, than it takes in so short a time")
 
+// ErrApart is why an administrator's deleting a user, or setting a user's role
+// or password, is refused: administrators together have written more of these
+// than the log takes in so short a time.
+var ErrApart = errors.New("more users have been deleted or given a role or a password than the audit log takes in so short a time")
+
 // Reserve sets aside, for a request that is about to be carried out, the room
 // its entry may take: of what the account may add to the log, and of what all
 // accounts together may. It is asked before something is done that would be
@@ -798,16 +823,19 @@ var ErrCeiling = errors.New("more has been written to the audit log, by all acco
 // more than there is: the two limits are never passed by what is refused at
 // them. The entry gives back what it did not use: see Entry.Reserved.
 //
-// apart is for what is not refused at the ceiling of all accounts, only at
-// the account's own limit: an administrator taking an account away. Its entry
-// is written on top of what all accounts may add, as is what is never refused
-// at all (a quarantine, a sign-in): it takes from the room that is left under
-// the ceiling, and where none is left it is not owed afterwards.
+// apart is for what is not refused at the ceiling of all accounts: an
+// administrator taking an account away. It has room of its own, apartBurst,
+// which all administrators share and which nothing else is written from, and
+// is refused with ErrApart when that is used up. So what is written on top of
+// the ceiling by these has a limit too, however many administrators there
+// are and whoever made them. What is never refused at all (a quarantine, a
+// sign-in) takes from the room that is left under the ceiling, and where none
+// is left it is not owed afterwards.
 //
-// The first time the ceiling of all accounts is found reached, the log says
-// so in an entry of its own that names the accounts that wrote the most, and
-// so does Sentinel's own log. It says so again only after the log has had
-// some minutes of room in between.
+// The first time either limit is found reached, the log says so in an entry
+// of its own that names the accounts that wrote the most, and so does
+// Sentinel's own log. It says so again only after the log has had some
+// minutes of room in between.
 func (s *Store) Reserve(user string, apart bool) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -817,7 +845,21 @@ func (s *Store) Reserve(user string, apart bool) error {
 		return ErrBudget
 	}
 	if apart {
+		if s.overApart(now) {
+			if !s.heldApart {
+				s.heldApart = true
+				log.Printf("audit: %v; these are refused until there is room again", ErrApart)
+				s.write(Entry{
+					User: system, Action: ActionCeiling, Kind: KindLog, Status: 429,
+					Reason:  fmt.Sprintf("administrators together wrote more than %d MiB of entries, in so short a time, by deleting users and setting their roles and passwords; these are refused until there is room again", apartBurst>>20),
+					Changes: s.writers(now),
+				}, now.UTC())
+			}
+			s.refusedApart = now
+			return ErrApart
+		}
 		b.left -= maxLine
+		s.apart.left -= maxLine
 		return nil
 	}
 	if s.over(now) {
@@ -830,6 +872,7 @@ func (s *Store) Reserve(user string, apart bool) error {
 				Changes: s.writers(now),
 			}, now.UTC())
 		}
+		s.refused = now
 		return ErrCeiling
 	}
 	b.left -= maxLine
@@ -849,6 +892,10 @@ func (s *Store) budgetOf(user string, now time.Time) *budget {
 		s.all = budget{left: ceilingBurst, at: now}
 	}
 	refill(&s.all, now, ceilingBurst, ceilingPerMinute)
+	if s.apart.at.IsZero() {
+		s.apart = budget{left: apartBurst, at: now}
+	}
+	refill(&s.apart, now, apartBurst, apartPerMinute)
 	return b
 }
 
@@ -856,6 +903,11 @@ func (s *Store) budgetOf(user string, now time.Time) *budget {
 // room under it for one more entry.
 func (s *Store) over(now time.Time) bool {
 	return !s.all.at.IsZero() && refill(&s.all, now, ceilingBurst, ceilingPerMinute) < maxLine
+}
+
+// overApart is over for what the ceiling does not refuse.
+func (s *Store) overApart(now time.Time) bool {
+	return !s.apart.at.IsZero() && refill(&s.apart, now, apartBurst, apartPerMinute) < maxLine
 }
 
 // writers are the accounts that have written the most of late, and how much
@@ -896,17 +948,25 @@ func refill(b *budget, now time.Time, burst, perMinute float64) float64 {
 	return b.left
 }
 
-func (s *Store) charge(user string, n int, now time.Time) {
+// charge takes what an entry was written with from the account's budget and
+// from the room it was set aside of.
+func (s *Store) charge(user string, apart bool, n int, now time.Time) {
 	s.budgetOf(user, now).left -= float64(n)
+	if apart {
+		s.apart.left = max(0, s.apart.left-float64(n))
+		return
+	}
 	s.all.left = max(0, s.all.left-float64(n))
 }
 
 // giveBack returns what Reserve set aside.
 func (s *Store) giveBack(user string, apart bool, now time.Time) {
 	s.budgetOf(user, now).left += maxLine
-	if !apart {
-		s.all.left += maxLine
+	if apart {
+		s.apart.left += maxLine
+		return
 	}
+	s.all.left += maxLine
 }
 
 // Keep does, every few seconds until ctx is done, what otherwise waits for
@@ -942,6 +1002,9 @@ func (s *Store) sweep(now time.Time) {
 	}
 	if s.held && refill(&s.all, now, ceilingBurst, ceilingPerMinute) >= ceilingBurst/4 {
 		s.held = false
+	}
+	if s.heldApart && refill(&s.apart, now, apartBurst, apartPerMinute) >= apartBurst/4 {
+		s.heldApart = false
 	}
 }
 
@@ -1036,7 +1099,7 @@ func (s *Store) write(e Entry, at time.Time) {
 		s.unsynced = true
 	}
 	if (!e.failed() || e.Outbound) && e.User != "" && e.Kind != KindLog {
-		s.charge(e.User, len(line), now)
+		s.charge(e.User, e.Apart, len(line), now)
 	}
 	if e.User != "" && !(e.Kind == KindSession && e.failed()) && e.Kind != KindLog {
 		s.account(e.User)

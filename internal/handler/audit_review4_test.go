@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
@@ -21,7 +22,7 @@ import (
 // to end it.
 func hold(t *testing.T, key string, shared bool) func() {
 	t.Helper()
-	leave, ok := changing.take(context.Background(), key, shared, false, time.Second)
+	leave, ok := changing.take(context.Background(), key, shared, waitsLikeAny, time.Second)
 	if !ok {
 		t.Fatalf("no turn to take for %q", key)
 	}
@@ -220,47 +221,78 @@ func (b *countingBody) Read(p []byte) (int, error) {
 }
 
 // No more than a handful wait for one turn: the next is refused at once, not
-// after half a minute. What an administrator does to take an account away is
-// the exception: it waits its turn however many do.
-func TestFewWaitForATurnAndTakingAnAccountAwayAlwaysDoes(t *testing.T) {
+// after half a minute. An account that manages the whole cluster is the
+// exception (the fifth review): it is never refused a place, and its place is
+// ahead of every account's that does not, so that however many accounts ask
+// for a thing over and over, an administrator waits for the one change that
+// is being made and no longer.
+func TestFewWaitForATurnAndAnAdministratorGoesAhead(t *testing.T) {
 	s := newAuditServer(t)
-	s.admins("a1", "a2", "a3")
-	s.do(http.MethodPost, "/api/users", map[string]any{"username": "erin", "password": "Erin-Password-1", "role": "viewer"})
-	erin := thingKey(kindUser, "/erin")
-	leave := hold(t, erin, false)
+	s.do(http.MethodPost, "/api/roles", map[string]any{"name": "netmgr", "permissions": map[string]string{"network": "manage"}})
+	for _, name := range []string{"n1", "n2", "n3"} {
+		s.do(http.MethodPost, "/api/users", map[string]any{"username": name, "password": "Net-Manager-1", "role": "netmgr"})
+	}
+	s.do(http.MethodPost, "/api/cnp", map[string]string{"rawYaml": cnpYAML})
+	change := func(v int) map[string]string {
+		return map[string]string{"rawYaml": strings.Replace(cnpYAML, "name: allow-web", fmt.Sprintf("name: allow-web\n  annotations:\n    v: \"%d\"", v), 1)}
+	}
+	policy := thingKey(kindNetwork, "shop/allow-web")
+	leave := hold(t, policy, false)
 	var wg sync.WaitGroup
-	for _, account := range []string{"a1", "a2"} {
+	for n, account := range []string{"n1", "n2"} {
 		token := s.token(account)
 		for i := 0; i < maxInFlight; i++ {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				if w := s.send(token, http.MethodPut, "/api/users/erin/namespaces", map[string][]string{"namespaces": {"shop"}}); w.Code >= 400 {
+				if w := s.send(token, http.MethodPut, "/api/cnp/allow-web?namespace=shop", change(n*10+i)); w.Code >= 400 {
 					t.Errorf("one that waited: %d %s", w.Code, w.Body)
 				}
 			}()
 		}
 	}
-	until(t, "eight wait for the account", func() bool { return waitingFor(erin) == maxWaiting })
+	until(t, "eight wait for the policy", func() bool { return waitingFor(policy) == maxWaiting })
 
 	began := time.Now()
-	w, e := s.as("a3", http.MethodPut, "/api/users/erin/namespaces", map[string][]string{"namespaces": {"shop"}})
+	w, e := s.as("n3", http.MethodPut, "/api/cnp/allow-web?namespace=shop", change(99))
 	if w.Code != http.StatusServiceUnavailable || time.Since(began) > time.Second || e == nil || e.Status != http.StatusServiceUnavailable {
 		t.Errorf("the ninth to wait: %d after %v, entry %+v", w.Code, time.Since(began), e)
 	}
-	// Another account is changed meanwhile.
-	if w, _ := s.as("a3", http.MethodPut, "/api/users/viewer/namespaces", map[string][]string{"namespaces": {"shop"}}); w.Code >= 400 {
-		t.Errorf("another account meanwhile: %d %s", w.Code, w.Body)
+	// The administrator is not refused, and is the next to be served.
+	done := make(chan int)
+	go func() {
+		done <- s.send(s.token("root"), http.MethodPut, "/api/cnp/allow-web?namespace=shop", change(100)).Code
+	}()
+	until(t, "the administrator waits too", func() bool { return waitingFor(policy) == maxWaiting+1 })
+	mark := len(s.oldestFirst())
+	leave()
+	wg.Wait()
+	if code := <-done; code != http.StatusNoContent {
+		t.Errorf("an administrator changing the policy everybody waits for: %d", code)
 	}
+	var after []audit.Entry
+	for _, e := range s.oldestFirst()[mark:] {
+		if e.Status < 400 && e.Kind == kindNetwork {
+			after = append(after, e)
+		}
+	}
+	if len(after) != maxWaiting+1 || after[0].User != "root" {
+		t.Errorf("the administrator was not served first of %d: %+v", len(after), after)
+	}
+
+	// Taking an account away waits its turn as before.
+	s.admins("a1", "a2", "a3")
+	s.do(http.MethodPost, "/api/users", map[string]any{"username": "erin", "password": "Erin-Password-1", "role": "viewer"})
+	erin := thingKey(kindUser, "/erin")
+	leave = hold(t, erin, false)
 	deleted := make(chan int)
 	go func() {
 		deleted <- s.send(s.token("a3"), http.MethodDelete, "/api/users/erin", nil).Code
 	}()
-	until(t, "the delete waits too", func() bool { return waitingFor(erin) == maxWaiting+1 })
+	until(t, "the delete waits", func() bool { return waitingFor(erin) == 1 })
 	leave()
-	wg.Wait()
 	if code := <-deleted; code != http.StatusNoContent {
-		t.Errorf("an administrator deleting the account everybody waits for: %d", code)
+		t.Errorf("an administrator deleting an account that is being changed: %d", code)
 	}
 	// A view-only account's own password change is not such an exception.
 	if !takesAway["PUT /api/users/{username}/password"] {
@@ -376,7 +408,7 @@ func TestAChangeWaitsOnlyForItsOwnThing(t *testing.T) {
 	}
 	leave()
 	if len(changing.held) != 0 {
-		t.Errorf("%d turns are kept that nobody has", len(changing.held))
+		t.Errorf("%d turns are kept that nobody has: %+v", len(changing.held), changing.held)
 	}
 }
 
