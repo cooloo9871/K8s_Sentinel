@@ -272,7 +272,7 @@ func New(cfg Config) http.Handler {
 				r.Delete("/api/users/{username}", deleteUserHandler(cfg.Users))
 				r.Post("/api/roles", createRoleHandler(cfg.Roles))
 				r.Put("/api/roles/{name}", updateRoleHandler(cfg.Roles))
-				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users))
+				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users, cfg.DirectorySettings))
 				r.Put("/api/settings/session-ttl", setSessionTTLHandler(cfg.Users))
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))

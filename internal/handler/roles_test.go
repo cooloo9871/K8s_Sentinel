@@ -173,3 +173,58 @@ func TestALimitedAccountManagesNoRoles(t *testing.T) {
 		t.Errorf("set role: %d", w.Code)
 	}
 }
+
+// A role an Active Directory group is mapped to stays, as one an account has
+// does: whoever signed in through that group would be left with nothing.
+func TestARoleAGroupIsMappedToIsNotDeleted(t *testing.T) {
+	users := auth.NewUserStore(filepath.Join(t.TempDir(), "users.json"))
+	roles := auth.NewRoleStore(filepath.Join(t.TempDir(), "roles.json"))
+	settings := auth.NewDirectoryStore(filepath.Join(t.TempDir(), "directory.json"))
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	users.Delete("admin")
+	if err := users.Create("root", "longenough", auth.RoleAdmin, nil); err != nil {
+		t.Fatal(err)
+	}
+	u, _ := users.Get("root")
+	token, err := auth.SignToken(secret, u, time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := &http.Cookie{Name: "sentinel_token", Value: token}
+	h := New(Config{Users: users, Roles: roles, Secret: secret, DirectorySettings: settings})
+
+	for _, name := range []string{"netops", "auditor"} {
+		if w := do(h, root, http.MethodPost, "/api/roles", `{"name":"`+name+`","permissions":{"events":"view"}}`); w.Code != http.StatusCreated {
+			t.Fatalf("create %s: %d %s", name, w.Code, w.Body.String())
+		}
+	}
+	// Switched off: the mappings are kept all the same, and so are their roles.
+	save := func(mappings string) {
+		t.Helper()
+		if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[`+mappings+`]}`); w.Code != http.StatusNoContent {
+			t.Fatalf("save mappings: %d %s", w.Code, w.Body.String())
+		}
+	}
+	save(`{"group":"Net Ops","role":"netops"},{"group":"Net Ops EU","role":"netops"},{"group":"Audit","role":"auditor"}`)
+
+	if w := do(h, root, http.MethodDelete, "/api/roles/netops", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "2 Active Directory groups have this role. Give them another role first.") {
+		t.Errorf("delete a role two groups have: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(h, root, http.MethodDelete, "/api/roles/auditor", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "1 Active Directory group has this role. Give it another role first.") {
+		t.Errorf("delete a role one group has: %d %s", w.Code, w.Body.String())
+	}
+	for _, name := range []auth.Role{"netops", "auditor"} {
+		if _, ok := roles.Get(name); !ok {
+			t.Errorf("%s is gone", name)
+		}
+	}
+
+	// With the groups given another role, it goes.
+	save(`{"group":"Net Ops","role":"viewer"},{"group":"Audit","role":"auditor"}`)
+	if w := do(h, root, http.MethodDelete, "/api/roles/netops", ""); w.Code != http.StatusNoContent {
+		t.Errorf("delete a role no group has: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(h, root, http.MethodDelete, "/api/roles/auditor", ""); w.Code != http.StatusConflict {
+		t.Errorf("delete the role still mapped: %d", w.Code)
+	}
+}

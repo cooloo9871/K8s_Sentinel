@@ -86,7 +86,7 @@ func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 	}
 }
 
-func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
+func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *auth.DirectoryStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := auth.Role(chi.URLParam(r, "name"))
 		// An account left on a role that is gone could do nothing at all.
@@ -102,6 +102,22 @@ func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore) http.Handle
 				noun = "account has"
 			}
 			writeError(w, http.StatusConflict, fmt.Sprintf("%d %s this role. Give them another role first.", n, noun))
+			return
+		}
+		// Nor would whoever signs in through a group that is mapped to it,
+		// whether or not anyone has yet.
+		n = 0
+		for _, m := range directory.Get().Mappings {
+			if m.Role == name {
+				n++
+			}
+		}
+		if n > 0 {
+			msg := fmt.Sprintf("%d Active Directory groups have this role. Give them another role first.", n)
+			if n == 1 {
+				msg = "1 Active Directory group has this role. Give it another role first."
+			}
+			writeError(w, http.StatusConflict, msg)
 			return
 		}
 		if err := roles.Delete(name); err != nil {
