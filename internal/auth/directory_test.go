@@ -433,6 +433,54 @@ func TestSettingsAreKeptAndAnEmptyPasswordKeepsTheSavedOne(t *testing.T) {
 	}
 }
 
+func TestClearingTheBindAccountForgetsItsPassword(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "directory.json")
+	s := NewDirectoryStore(path)
+	if err := s.Save(testConfig()); err != nil {
+		t.Fatal(err)
+	}
+	// In use, the bind account cannot be cleared, and nothing is forgotten.
+	inUse := testConfig()
+	inUse.BindDN, inUse.BindPassword = "", ""
+	if err := s.Save(inUse); err == nil {
+		t.Fatal("saved without a bind account while Active Directory is on")
+	}
+	if got := s.Get().BindPassword; got != svcPassword {
+		t.Fatalf("a refused save changed the password to %q", got)
+	}
+	// Switched off, with the account still named, the password stays.
+	off := testConfig()
+	off.Enabled, off.BindPassword = false, ""
+	if err := s.Save(off); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get().BindPassword; got != svcPassword {
+		t.Fatalf("switching off changed the password to %q", got)
+	}
+	// Switched off and the account cleared: its password goes with it, also
+	// one sent along.
+	off.BindDN, off.BindPassword = "", "left in the field"
+	if err := s.Save(off); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.Get().BindPassword; got != "" {
+		t.Errorf("in memory the password is still %q", got)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(raw), svcPassword) || strings.Contains(string(raw), "bindPassword") {
+		t.Errorf("directory.json still has a password: %s", raw)
+	}
+	// Switching on again needs the password typed again.
+	on := testConfig()
+	on.BindPassword = ""
+	if err := s.Save(on); err == nil {
+		t.Error("switched on again without a password")
+	}
+}
+
 func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
 	if !users.PutDirectoryUser("alice", RoleViewer, []string{"team-a"}) {

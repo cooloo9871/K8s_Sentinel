@@ -137,9 +137,15 @@ func (s *DirectoryStore) WithSavedPassword(c DirectoryConfig) DirectoryConfig {
 	return c
 }
 
-// Save replaces the settings. An empty bind password keeps the saved one.
+// Save replaces the settings. An empty bind password keeps the saved one, and
+// no bind account means no password: clearing the account is how the password
+// is removed, which the settings allow only while they are switched off.
 func (s *DirectoryStore) Save(c DirectoryConfig) error {
-	c = s.WithSavedPassword(c)
+	if c.BindDN == "" {
+		c.BindPassword = ""
+	} else {
+		c = s.WithSavedPassword(c)
+	}
 	if err := c.Validate(); err != nil {
 		return err
 	}

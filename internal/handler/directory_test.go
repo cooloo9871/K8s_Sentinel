@@ -255,6 +255,28 @@ func TestDirectorySettingsAreSavedAndThePasswordIsNeverReturned(t *testing.T) {
 	}
 }
 
+func TestClearingTheBindAccountRemovesItsPassword(t *testing.T) {
+	s := newDirectoryServer(t)
+	root := s.cookie("root")
+	if w := do(s.h, root, http.MethodPut, "/api/settings/directory", validDirectory); w.Code != http.StatusNoContent {
+		t.Fatalf("save: %d %s", w.Code, w.Body.String())
+	}
+	if w := do(s.h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"bindDN":" ","mappings":[]}`); w.Code != http.StatusNoContent {
+		t.Fatalf("clear: %d %s", w.Code, w.Body.String())
+	}
+	if got := s.settings.Get().BindPassword; got != "" {
+		t.Errorf("saved password = %q", got)
+	}
+	if w := do(s.h, root, http.MethodGet, "/api/settings/directory", ""); !strings.Contains(w.Body.String(), `"bindPasswordSet":false`) {
+		t.Errorf("settings = %s", w.Body.String())
+	}
+	// Switched on again, it has to be given again.
+	again := strings.Replace(validDirectory, `"bindPassword":"svc-password",`, "", 1)
+	if w := do(s.h, root, http.MethodPut, "/api/settings/directory", again); w.Code != http.StatusBadRequest {
+		t.Errorf("switched on without a password: %d %s", w.Code, w.Body.String())
+	}
+}
+
 func TestDirectorySettingsThatCannotWorkAreRefused(t *testing.T) {
 	s := newDirectoryServer(t)
 	root := s.cookie("root")
