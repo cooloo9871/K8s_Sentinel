@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -40,6 +41,12 @@ func directorySignIn(users *auth.UserStore, directory Directory, username, passw
 	case err != nil:
 		log.Printf("auth: Active Directory sign-in of %q refused: %v", username, err)
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
+	}
+	// A sign-in can change the account, so it takes its turn among the changes
+	// of accounts, from here until its entry is written: see changing.
+	var free bool
+	if detail.leave, free = changing.take(context.Background(), kindUser, changeWait); !free {
+		return auth.User{}, http.StatusServiceUnavailable, stillChanging
 	}
 	// What was typed was not a local account's name, but the account it
 	// resolved to may be: EXAMPLE\admin is admin.
@@ -204,6 +211,7 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditOf(r).reachesOut()
 		u, found, err := directory.Lookup(c, body.Username)
 		if err != nil {
 			// It is the administrator asking, so the reason is the answer.

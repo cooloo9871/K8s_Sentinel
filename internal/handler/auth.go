@@ -97,6 +97,7 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 		}
 		action, source := "Sign in", ""
 		detail := &auditRec{}
+		defer detail.left()
 		u, ok := users.Authenticate(body.Username, body.Password)
 		// A name that is a local account's is that account's alone: it is not
 		// tried against Active Directory, where another could answer to it.
@@ -150,6 +151,7 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 // through Active Directory can change the account, by what its groups give it
 // now: detail has it as it was and as it is.
 func recordLogin(store *audit.Store, action, source, username, ip string, status int, reason string, detail *auditRec) {
+	defer detail.left()
 	if store == nil {
 		return
 	}

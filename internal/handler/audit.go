@@ -10,6 +10,8 @@ import (
 	"reflect"
 	"regexp"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -37,7 +39,8 @@ var stillAllowed = map[string]string{
 }
 
 // cannotWait are the ones among them that an account may still do when it has
-// written more to the log than one account may (see audit.Store.Spent). The
+// written more to the log than one account may, or all accounts together have
+// (see audit.Store.Spent). The
 // others are allowed on a full volume because they free room on it, which is
 // no reason to let an account past its budget.
 var cannotWait = map[string]bool{
@@ -105,6 +108,17 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 			detail := &auditRec{}
 			r = r.WithContext(context.WithValue(r.Context(), auditKey{}, detail))
 			rec := &statusRecorder{ResponseWriter: w, status: http.StatusOK}
+			route := r.Method + " " + routePattern(r)
+			// The change and the writing of its entry are one turn: see changing.
+			detail.enter = func() bool {
+				key := turnOf(r, route, body)
+				if key == "" || detail.leave != nil {
+					return true
+				}
+				leave, ok := changing.take(r.Context(), key, changeWait)
+				detail.leave = leave
+				return ok
+			}
 			// A handler that panics has failed, and that is recorded too.
 			defer func() {
 				p := recover()
@@ -112,16 +126,18 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 					rec.status = http.StatusInternalServerError
 				}
 				store.Record(auditEntry(r, routePattern(r), body, rec, detail))
+				detail.left()
 				if p != nil {
 					panic(p)
 				}
 				rec.release()
 			}()
-			route := r.Method + " " + routePattern(r)
 			var refusal *logRefusal
 			if err := store.Ready(); err != nil && whenTheLogCannotBeWritten(route) {
 				refusal = &logRefusal{http.StatusInsufficientStorage, "The audit log cannot be written (" + err.Error() + "), so nothing that would be recorded in it can be done. Free space on Sentinel's data volume."}
-			} else if err := store.Spent(usernameFromCtx(r)); err != nil && !cannotWait[route] {
+			} else if err := store.Spent(usernameFromCtx(r)); errors.Is(err, audit.ErrCeiling) && !cannotWait[route] {
+				refusal = &logRefusal{http.StatusTooManyRequests, "More changes have been made, by all accounts together, than the audit log takes in so short a time. Try again in a few minutes."}
+			} else if err != nil && !cannotWait[route] {
 				refusal = &logRefusal{http.StatusTooManyRequests, "This account has made more changes than the audit log takes from one account in so short a time. Try again in a few minutes."}
 			}
 			if refusal != nil && !gated[route] {
@@ -130,6 +146,10 @@ func auditMiddleware(store *audit.Store, gated map[string]bool) func(http.Handle
 			}
 			if refusal != nil {
 				r = r.WithContext(context.WithValue(r.Context(), logRefusalKey{}, refusal))
+			}
+			if !gated[route] && !detail.enter() {
+				writeError(rec, http.StatusServiceUnavailable, stillChanging)
+				return
 			}
 			next.ServeHTTP(rec, r)
 		})
@@ -154,8 +174,91 @@ func logGate(next http.Handler) http.Handler {
 			writeError(w, refusal.status, refusal.message)
 			return
 		}
+		// Its turn is taken here, after the checks, so that a request that is
+		// refused anyway waits for nobody.
+		if a := auditOf(r); a.enter != nil && !a.enter() {
+			writeError(w, http.StatusServiceUnavailable, stillChanging)
+			return
+		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// changing gives each change its turn: for the things of one kind, a change
+// and the writing of its entry are done before the next change is begun. So
+// the entries about a thing are in the order the changes took effect, and each
+// says the thing was, before, what the entry before it says it became.
+//
+// A turn is a kind's and not one thing's, because a thing is not known by one
+// name to every route (a rule is made by its name and changed by its ID) and
+// some routes change every thing of a kind at once. A pod is the exception:
+// each has a turn of its own, so that containing one never waits for another.
+// A test changes nothing and takes no turn.
+//
+// This orders what is changed through this Sentinel. What something else
+// changes in the cluster (kubectl, another replica) takes no turn here: see
+// audit.Entry.ResourceVersion.
+var changing = &turns{held: map[string]*turn{}}
+
+// How long a change waits for its turn before it is refused instead. A change
+// that hangs (a cluster that does not answer) holds up the next of its kind
+// for this long and no longer.
+var changeWait = 30 * time.Second
+
+const stillChanging = "Another change of the same kind is still being carried out. Try again shortly."
+
+type turns struct {
+	mu   sync.Mutex
+	held map[string]*turn
+}
+
+type turn struct {
+	one   chan struct{}
+	users int
+}
+
+// take waits for the turn of a key, and gives back how to give it up.
+func (t *turns) take(ctx context.Context, key string, wait time.Duration) (leave func(), ok bool) {
+	t.mu.Lock()
+	h := t.held[key]
+	if h == nil {
+		h = &turn{one: make(chan struct{}, 1)}
+		t.held[key] = h
+	}
+	h.users++
+	t.mu.Unlock()
+	forget := func() {
+		t.mu.Lock()
+		if h.users--; h.users == 0 {
+			delete(t.held, key)
+		}
+		t.mu.Unlock()
+	}
+	timer := time.NewTimer(wait)
+	defer timer.Stop()
+	select {
+	case h.one <- struct{}{}:
+		return func() { <-h.one; forget() }, true
+	case <-ctx.Done():
+	case <-timer.C:
+	}
+	forget()
+	return nil, false
+}
+
+// turnOf is whose turn a request waits for; "" when it needs none.
+func turnOf(r *http.Request, route string, body []byte) string {
+	spec, ok := auditRoutes[route]
+	switch {
+	case !ok:
+		return route
+	case spec.verb == verbTest:
+		return ""
+	case spec.kind == kindPod:
+		namespace, name := auditTarget(r, body)
+		return spec.kind + "\x00" + namespace + "\x00" + name
+	}
+	return spec.kind
 }
 
 // gatedRoutes are the routes of a router that have logGate in front of them.
@@ -193,6 +296,14 @@ type auditRec struct {
 	err error
 	// How the fields are recorded, when not as the kind's are.
 	schema audit.Schema
+	// A test is about to reach out: see reachesOut.
+	outbound bool
+	// The resourceVersion the cluster gave the thing: see wasManifest.
+	version string
+	// enter takes the request's turn among the changes of its kind, and leave
+	// gives it up: see changing.
+	enter func() bool
+	leave func()
 }
 
 type auditKey struct{}
@@ -218,10 +329,36 @@ func (a *auditRec) target(namespace, name string) {
 func (a *auditRec) was(v any) { a.before, a.hasBefore = audit.Tree(v), true }
 func (a *auditRec) now(v any) { a.after, a.hasNow = audit.Tree(v), true }
 
+// wasManifest and nowManifest are was and now for an object in the cluster, as
+// the manifest the cluster gave. Its resourceVersion goes into the entry: after
+// a change the one the change produced, of a delete the last it had.
+func (a *auditRec) wasManifest(raw string) {
+	a.was(audit.Manifest(raw))
+	a.version = audit.ResourceVersion(raw)
+}
+
+func (a *auditRec) nowManifest(raw string) {
+	a.now(audit.Manifest(raw))
+	a.version = audit.ResourceVersion(raw)
+}
+
+// left gives up the turn the request took, if it took one.
+func (a *auditRec) left() {
+	if a.leave != nil {
+		a.leave()
+		a.leave = nil
+	}
+}
+
 // cause is the error a request failed with, when it is one the cluster, a
 // registry or a directory gave. What such an error says can quote what was
 // sent to it, so the entry does not take its words: see reasonWritten.
 func (a *auditRec) cause(err error) { a.err = err }
+
+// reachesOut is what a test says just before it connects to what it tests.
+// From there on it has done something whether or not it succeeds, and is
+// written as that; refused before, it is a refusal like any other.
+func (a *auditRec) reachesOut() { a.outbound = true }
 
 // names says the fields of was and now are names somebody chose (a policy's),
 // not fields: none of them is read as a credential's.
@@ -255,10 +392,11 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 	if rec.status >= 400 {
 		e.Reason = reasonWritten(rec.said.Bytes(), detail.err, body, e.Namespace, e.Name, e.User)
 		// Nothing changed, so there are no changes to list. A test changes
-		// nothing either way: what it lists is what was tried.
-		if spec.verb != verbTest {
+		// nothing either way: one that reached out lists what was tried.
+		if !detail.outbound {
 			return e
 		}
+		e.Outbound = true
 	}
 	schema, classified := auditKinds[spec.kind]
 	if !classified {
@@ -275,6 +413,7 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 		e.Objects = audit.ObjectsUnread
 		return e
 	}
+	e.ResourceVersion = detail.version
 	describeChange(&e, detail, schema)
 	return e
 }

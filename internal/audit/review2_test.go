@@ -412,16 +412,16 @@ func TestAnAccountsWriteBudget(t *testing.T) {
 	}
 }
 
-// A test of a setting that failed reached out all the same: it is not summed
-// up with the refusals, however many of those there were, and it is charged
-// to the account like a change.
+// A test of a setting that reached out and failed did something all the same:
+// it is not summed up with the refusals, however many of those there were, and
+// it is charged to the account like a change.
 func TestATestThatFailedIsNeverSummedUp(t *testing.T) {
 	l := newLog(t)
 	for i := 0; i < 100; i++ {
 		l.Record(refusal("root", fmt.Sprint("u", i)))
 	}
 	for i := 0; i < 40; i++ {
-		l.Record(Entry{User: "root", Action: "Test directory connection", Kind: "Directory", Verb: VerbTest, Name: fmt.Sprint("dc", i), Method: "POST", Path: "/api/settings/directory/test", Status: 502, IP: "192.0.2.1", Reason: "cannot reach the directory"})
+		l.Record(Entry{User: "root", Action: "Test directory connection", Kind: "Directory", Verb: VerbTest, Outbound: true, Name: fmt.Sprint("dc", i), Method: "POST", Path: "/api/settings/directory/test", Status: 502, IP: "192.0.2.1", Reason: "cannot reach the directory"})
 	}
 	if got := l.all(Query{Verbs: []string{VerbTest}}); len(got) != 40 {
 		t.Errorf("%d of 40 tests that failed are written", len(got))
@@ -430,6 +430,26 @@ func TestATestThatFailedIsNeverSummedUp(t *testing.T) {
 		if i > 20000 {
 			t.Fatal("tests that fail are not charged")
 		}
-		l.Record(Entry{User: "root", Action: "Test directory connection", Kind: "Directory", Verb: VerbTest, Name: fmt.Sprint("x", i, strings.Repeat("n", 100)), Method: "POST", Path: "/api/settings/directory/test", Status: 502, IP: "192.0.2.1", Reason: strings.Repeat("r", 200)})
+		l.Record(Entry{User: "root", Action: "Test directory connection", Kind: "Directory", Verb: VerbTest, Outbound: true, Name: fmt.Sprint("x", i, strings.Repeat("n", 100)), Method: "POST", Path: "/api/settings/directory/test", Status: 502, IP: "192.0.2.1", Reason: strings.Repeat("r", 200)})
+	}
+}
+
+// A test that was refused before it reached out is a refusal like any other:
+// counted past thirty in a minute, and charged to nobody.
+func TestATestThatWasRefusedIsARefusal(t *testing.T) {
+	l := newLog(t)
+	for i := 0; i < 2000; i++ {
+		l.Record(Entry{User: "viewer", Action: "Send test alert", Kind: "Alert rule", Verb: VerbTest, Name: fmt.Sprint("t", i, strings.Repeat("n", 100)), Method: "POST", Path: "/api/alerts/test", Status: 403, IP: "192.0.2.1", Reason: "forbidden"})
+	}
+	if got := l.all(Query{Verbs: []string{VerbTest}}); len(got) != maxRefusals {
+		t.Errorf("%d refused tests are written, want %d", len(got), maxRefusals)
+	}
+	if l.Spent("viewer") != nil {
+		t.Error("what it was refused is charged to it")
+	}
+	l.clock.add(2 * time.Minute)
+	l.Flush()
+	if got := l.all(Query{Kinds: []string{KindLog}}); len(got) != 1 || got[0].Count != 2000-maxRefusals {
+		t.Errorf("the rest: %+v", got)
 	}
 }

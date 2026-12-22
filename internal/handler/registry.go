@@ -206,6 +206,7 @@ func testRegistry(store *registry.Store) http.HandlerFunc {
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 90*time.Second)
 		defer cancel()
+		auditOf(r).reachesOut()
 		images, matched, err := registry.Resolve(ctx, c)
 		if err != nil {
 			writeError(w, http.StatusBadGateway, err.Error())

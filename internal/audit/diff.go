@@ -234,6 +234,17 @@ func Tree(v any) any {
 
 // Manifest turns a Kubernetes manifest into a tree, without what the cluster
 // keeps about the object rather than what someone wrote into it.
+// ResourceVersion is the resourceVersion a manifest from the cluster carries.
+func ResourceVersion(raw string) string {
+	var obj struct {
+		Metadata struct {
+			ResourceVersion string `json:"resourceVersion"`
+		} `json:"metadata"`
+	}
+	_ = yaml.Unmarshal([]byte(raw), &obj)
+	return obj.Metadata.ResourceVersion
+}
+
 func Manifest(raw string) any {
 	if strings.TrimSpace(raw) == "" {
 		return nil
@@ -310,7 +321,7 @@ func shown(v any) string {
 	if list, ok := v.([]any); ok {
 		return strings.Join(scrubbedItems(list), ", ")
 	}
-	return Scrub(text(v), true)
+	return Scrub(text(v), false)
 }
 
 func scrubbedItems(list []any) []string {
@@ -573,7 +584,7 @@ func redacted(class, key string, v any, schema Schema) any {
 		}
 		return out
 	case string:
-		return Scrub(t, true)
+		return Scrub(t, false)
 	}
 	return v
 }

@@ -349,7 +349,7 @@ func TestExportsAreBoundedAndAStalledOneIsDropped(t *testing.T) {
 // And so are the readings of the list: a few an account, and a search that
 // whoever asked for has given up is read for no further.
 func TestReadingsOfTheListAreBounded(t *testing.T) {
-	l := newReaders(3, 2)
+	l := newReaders(3, 2, 0)
 	ask := func(account string) (func(), int) {
 		w := httptest.NewRecorder()
 		r := httptest.NewRequest("GET", "/api/audit", nil)

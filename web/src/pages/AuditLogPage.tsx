@@ -61,6 +61,7 @@ function Detail({ row }: { row: AuditEntry }) {
   if (e.count && e.count > 1) items.push({ label: 'Times', value: `${e.count}, until ${formatTWTime(e.until)}` })
   if (e.kind) items.push({ label: 'Kind', value: e.kind })
   if (e.method) items.push({ label: 'Request', value: `${e.method} ${e.path}` })
+  if (e.resourceVersion) items.push({ label: 'Resource version', value: e.resourceVersion })
 
   const changes = e.changes ?? []
   return (
@@ -137,6 +138,7 @@ export function AuditLogPage() {
   const [next, setNext] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [exportError, setExportError] = useState('')
   const [filter, setFilter] = useState<AuditFilter>(noFilter)
   const [namespaces, setNamespaces] = useState<string[]>([])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
@@ -180,6 +182,22 @@ export function AuditLogPage() {
   }, [filter, load])
   useEffect(() => { namespaceApi.list().then(setNamespaces).catch(() => { /* the filter offers none */ }) }, [])
 
+  // The server is asked first whether it would start an export, so that a
+  // refusal is said here and not saved as the file.
+  const exportCSV = async () => {
+    const params = auditParams(filter)
+    try {
+      await auditApi.exportCheck(params)
+      setExportError('')
+      const a = document.createElement('a')
+      a.href = auditApi.exportURL(params)
+      a.download = 'audit-log.csv'
+      a.click()
+    } catch (err) {
+      setExportError((err as Error).message || 'The export could not be started.')
+    }
+  }
+
   const set = <K extends keyof AuditFilter>(key: K) => (value: AuditFilter[K]) =>
     setFilter(f => ({ ...f, [key]: value }))
   const toggle = (id: string) => setExpanded(prev => {
@@ -210,10 +228,8 @@ export function AuditLogPage() {
             </Badge>
           )}
           {/* The file is what the filter shows, all of it, written by the server as it reads. */}
-          <Button variant="outline" size="sm" asChild>
-            <a href={auditApi.exportURL(auditParams(filter))} download="audit-log.csv">
-              <IconDownload size={14} className="mr-1" /> Export CSV
-            </a>
+          <Button variant="outline" size="sm" onClick={exportCSV}>
+            <IconDownload size={14} className="mr-1" /> Export CSV
           </Button>
           <Button variant="outline" size="sm" onClick={() => load(filter)}>
             <IconRefresh size={14} className="mr-1" /> Refresh
@@ -221,6 +237,14 @@ export function AuditLogPage() {
         </div>
       </div>
 
+      {exportError && (
+        <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">{exportError}</p>
+      )}
+      {usage?.ceiling && (
+        <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">
+          More has been written to the audit log than it takes in so short a time. Changes are refused for a few minutes, except to quarantine and release a pod.
+        </p>
+      )}
       {usage?.blocked && (
         <p role="alert" className="mb-3 rounded-md border border-destructive/50 px-3 py-2 text-sm text-destructive">
           The audit log cannot be written ({usage.blocked}). Changes are refused until space is freed on Sentinel&apos;s data volume.

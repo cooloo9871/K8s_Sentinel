@@ -637,22 +637,23 @@ func TestScrub(t *testing.T) {
 		"see https://hooks.example.com/services/T0/B0/xyz.": "see https://hooks.example.com/….",
 		"ldaps://dc.example.com:636":                        "ldaps://dc.example.com:636",
 		"postgres://app:hunter2@db:5432/x?sslmode=require":  "postgres://db:5432/…",
-		"Authorization: Bearer abcdefgh12345678":            "Authorization: Bearer " + Withheld,
+		"Authorization: Bearer abcdefgh12345678":            "Authorization: " + Withheld,
 		"sent Bearer abcdefgh12345678 along":                "sent Bearer " + Withheld + " along",
 		"host=db user=app password=hunter2 dbname=x":        "host=db user=app password=" + Withheld + " dbname=x",
-		`{"apiKey": "abc123"}`:                              `{"apiKey": ` + Withheld + `}`,
+		`{"apiKey": "abc123"}`:                              `{"apiKey": "` + Withheld + `"}`,
 		"connect u:hunter2@10.0.0.5:514: too many colons":   "connect " + Withheld + "@10.0.0.5:514: too many colons",
 		"at 10:42:07 by root@host, port 80:443":             "at 10:42:07 by root@host, port 80:443",
 		"run --token abc123 --verbose":                      "run --token " + Withheld + " --verbose",
-		"-password=abc123":                                  "-password " + Withheld,
+		"-password=abc123":                                  "-password=" + Withheld,
 		"X-Api-Key: abc123, Accept: text/plain":             "X-Api-Key: " + Withheld + ", Accept: text/plain",
 	} {
 		if got := Scrub(in, true); got != want {
 			t.Errorf("Scrub(%q)\n  got  %q\n  want %q", in, got, want)
 		}
 	}
-	// Where a path is not a credential it stays, without a query.
-	if got := Scrub("GET https://u:p@api.example.com/v1/items?key=abc", false); got != "GET https://api.example.com/v1/items?…" {
+	// Where a path is not a credential it stays, and so does a query that
+	// carries none.
+	if got := Scrub("GET https://u:p@api.example.com/v1/items?page=2&k=Ab12Cd34", false); got != "GET https://api.example.com/v1/items?page=2&k="+Withheld {
 		t.Errorf("with the path kept: %q", got)
 	}
 }

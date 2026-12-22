@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
 // auditList is what the Audit Log page is given: a page of entries, where the
@@ -41,12 +42,14 @@ func auditQuery(r *http.Request) audit.Query {
 // The log is as long as it is, and reading it costs what it costs: a file
 // held open, a core kept busy, a response kept in memory until it is taken.
 // So only so many requests read it at once, of one account and of all, and a
-// response that is not being taken is given up.
+// response that is not being taken is given up. Some of the places are kept
+// for accounts that manage the system: accounts that may only read cannot
+// take every place and leave an administrator none.
 const (
 	// A page or one entry: answered within seconds (see audit.Page).
-	auditReaders, auditReadersEach = 16, 4
+	auditReaders, auditReadersEach, auditReadersKept = 16, 4, 4
 	// An export, which reads the log to its end.
-	auditExports, auditExportsEach = 4, 1
+	auditExports, auditExportsEach, auditExportsKept = 4, 1, 1
 	// How long an export may run at all.
 	auditExportTime = 15 * time.Minute
 )
@@ -60,10 +63,12 @@ type readers struct {
 	all         int
 	by          map[string]int
 	max, maxOne int
+	// How many of max are for accounts that manage the system only.
+	kept int
 }
 
-func newReaders(max, maxOne int) *readers {
-	return &readers{by: map[string]int{}, max: max, maxOne: maxOne}
+func newReaders(max, maxOne, kept int) *readers {
+	return &readers{by: map[string]int{}, max: max, maxOne: maxOne, kept: kept}
 }
 
 // enter lets a request of an account in, or refuses it (429) and says false.
@@ -72,7 +77,11 @@ func (l *readers) enter(w http.ResponseWriter, r *http.Request, what string) (le
 	user := usernameFromCtx(r)
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	if l.all >= l.max || l.by[user] >= l.maxOne {
+	max := l.max
+	if !can(r, auth.AreaSystem, auth.LevelManage) {
+		max -= l.kept
+	}
+	if l.all >= max || l.by[user] >= l.maxOne {
 		w.Header().Set("Retry-After", "5")
 		writeError(w, http.StatusTooManyRequests, "Too many "+what+" of the audit log are running at once. Try again when one has finished.")
 		return nil, false
@@ -114,7 +123,7 @@ func taken(w http.ResponseWriter) {
 // one entry in full.
 func listAudit(store *audit.Store) http.HandlerFunc {
 	kinds, verbs := auditFacets()
-	reading := newReaders(auditReaders, auditReadersEach)
+	reading := newReaders(auditReaders, auditReadersEach, auditReadersKept)
 	return func(w http.ResponseWriter, r *http.Request) {
 		if store == nil {
 			writeJSON(w, http.StatusOK, auditList{Page: audit.Page{Entries: []audit.Entry{}}})
@@ -194,7 +203,7 @@ var taipei = time.FixedZone("Asia/Taipei", 8*60*60)
 
 var auditCSVHeader = []string{
 	"Time", "User", "Account", "From", "Action", "Kind", "Namespace", "Name", "Result", "Reason",
-	"Times", "Until", "Field", "Before", "After", "More changes", "Method", "Path", "Entry",
+	"Times", "Until", "Field", "Before", "After", "More changes", "Method", "Path", "Entry", "Resource version",
 }
 
 // exportAudit writes the entries a list would show, all of them, as CSV: one
@@ -206,13 +215,19 @@ var auditCSVHeader = []string{
 // stops when whoever asked goes away or stops reading, and after
 // auditExportTime at the latest.
 func exportAudit(store *audit.Store) http.HandlerFunc {
-	exporting := newReaders(auditExports, auditExportsEach)
+	exporting := newReaders(auditExports, auditExportsEach, auditExportsKept)
 	return func(w http.ResponseWriter, r *http.Request) {
 		leave, ok := exporting.enter(w, r, "exports")
 		if !ok {
 			return
 		}
 		defer leave()
+		// The page asks first whether an export would be let in, so that it
+		// can say why not instead of saving the refusal as a file.
+		if r.URL.Query().Get("check") != "" {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
 		ctx, cancel := context.WithTimeout(r.Context(), auditExportTime)
 		defer cancel()
 		takenWithin(w, auditWriteWait)
@@ -282,7 +297,7 @@ func auditCSVRows(e audit.Entry) [][]string {
 		more = strconv.Itoa(e.ChangesOmitted)
 	}
 	head := []string{local(e.Time), e.User, account, e.IP, e.Action, e.Kind, e.Namespace, e.Name, auditResult(e.Status), e.Reason, times, local(e.Until)}
-	tail := []string{more, e.Method, e.Path, e.ID}
+	tail := []string{more, e.Method, e.Path, e.ID, e.ResourceVersion}
 	row := func(field, before, after string) []string {
 		return append(append(append([]string{}, head...), field, before, after), tail...)
 	}

@@ -375,6 +375,8 @@ export interface AuditEntry {
   before?: string
   after?: string
   objects?: 'kept' | 'too large' | 'not read'
+  // The resourceVersion the cluster gave the object after the change.
+  resourceVersion?: string
 }
 
 export interface AuditUsage {
@@ -385,6 +387,8 @@ export interface AuditUsage {
   blocked?: string
   // Lines on file that are not entries and were passed over.
   unreadable?: number
+  // All accounts together wrote more than the log takes; changes are refused for now.
+  ceiling?: boolean
 }
 
 export interface AuditList {
@@ -401,6 +405,12 @@ export const auditApi = {
   list: (params: URLSearchParams): Promise<AuditList> => api.get('/audit', { params }).then((r) => r.data),
   get: (id: string): Promise<AuditEntry> => api.get('/audit', { params: { id } }).then((r) => r.data),
   exportURL: (params: URLSearchParams): string => withBase(`/api/audit/export?${params}`),
+  // Whether an export would be started now; it fails with the reason when not.
+  exportCheck: (params: URLSearchParams): Promise<void> => {
+    const check = new URLSearchParams(params)
+    check.set('check', '1')
+    return api.get('/audit/export', { params: check }).then(() => undefined)
+  },
 }
 
 export const settingsApi = {

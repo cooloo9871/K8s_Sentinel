@@ -70,6 +70,15 @@ type Entry struct {
 	// larger than an entry holds and only its changes were kept, "not read"
 	// when it could not be read back after it was changed.
 	Objects string `json:"objects,omitempty"`
+	// The resourceVersion the cluster gave an object in it: after a change the
+	// one the change produced, of a delete the last it had. Entries about one
+	// object are in the order Sentinel changed it; where this is not the one
+	// the entry before says, something else changed the object in between.
+	ResourceVersion string `json:"resourceVersion,omitempty"`
+
+	// Outbound says a test got as far as reaching out: a bind to the directory,
+	// a connection to a registry or a webhook. It is not written: see Record.
+	Outbound bool `json:"-"`
 }
 
 const (
@@ -79,8 +88,8 @@ const (
 )
 
 // VerbTest is what was done when a setting was tried out: a connection to a
-// registry, a directory, a webhook. One that fails has still reached out, so
-// it is never summed up with the refusals: see Record.
+// registry, a directory, a webhook. One that failed after it had reached out
+// (Entry.Outbound) is never summed up with the refusals: see Record.
 const VerbTest = "Test"
 
 // KindSession is the kind of a sign-in or sign-out. One that failed was sent
@@ -93,6 +102,7 @@ const (
 	ActionRefused = "Refused requests, not listed"
 	ActionGap     = "Entries not written"
 	ActionRemoved = "Log file removed"
+	ActionCeiling = "Changes refused, too much written"
 	system        = "(Sentinel)"
 )
 
@@ -137,6 +147,15 @@ const (
 	// megabyte a minute is 720 MiB a day. See Spent.
 	budgetBurst     = 8 << 20
 	budgetPerMinute = 512 << 10
+	// What all accounts together may add to it. An account that may manage
+	// accounts can make as many as it likes, each with a budget of its own;
+	// this is what they cannot write past, however many they are. It is three
+	// accounts' worth, so that no one account, and no two, can reach it and
+	// hold up the others. When it is reached every change is refused until
+	// there is room again, except what cannot wait, and the log says so: see
+	// Spent.
+	ceilingBurst     = 3 * budgetBurst
+	ceilingPerMinute = 3 * budgetPerMinute
 	// How much of the volume must be free for the log to be ready (see Ready):
 	// it stops short of full, so that what is still allowed then can be
 	// written.
@@ -178,12 +197,15 @@ type Store struct {
 	usedAt    time.Time
 	accounts  map[string]bool
 	reserved  bool  // the reserve file is held
+	unsynced  bool  // what was appended since the file was last put on disk
 	fault     error // why the last write failed; nil when it did not
 	faultAt   time.Time
 	gaps      []gap
 	repeats   map[[sha256.Size]byte]*repeat
 	followed  map[string]*follow
 	budgets   map[string]*budget
+	all       budget // of every account together: see ceilingBurst
+	held      bool   // the ceiling was reached, and the log has said so
 	lastSweep time.Time
 	// The lines found on file that are not entries, by where they are.
 	unreadable map[string]bool
@@ -205,6 +227,8 @@ type Options struct {
 	NoSync bool
 	// write stands in for the write of a line, for a test of one that fails.
 	write func(f *os.File, line []byte) (int, error)
+	// sync stands in for putting the file on the disk, for a test of a slow one.
+	sync func(f *os.File) error
 }
 
 // Space is the room on the volume the log is on.
@@ -223,6 +247,9 @@ type Usage struct {
 	// How many lines on file were passed over because they are not entries.
 	// Each is named in Sentinel's own log.
 	Unreadable int `json:"unreadable,omitempty"`
+	// All accounts together have written more than the log takes in so short
+	// a time, and changes are refused for now: see ErrCeiling.
+	Ceiling bool `json:"ceiling,omitempty"`
 }
 
 // gap is the entries of one day that could not be written.
@@ -400,6 +427,9 @@ func NewStoreWith(path string, opts Options) *Store {
 	if opts.write == nil {
 		opts.write = (*os.File).Write
 	}
+	if opts.sync == nil {
+		opts.sync = (*os.File).Sync
+	}
 	s := &Store{
 		path: path, dir: strings.TrimSuffix(path, ".json"), opts: opts,
 		accounts: map[string]bool{}, repeats: map[[sha256.Size]byte]*repeat{}, followed: map[string]*follow{},
@@ -502,7 +532,7 @@ func (s *Store) Usage() Usage {
 	if s.opts.Now().Sub(s.usedAt) > 30*time.Second || s.usedAt.IsZero() {
 		s.measure()
 	}
-	u := Usage{Bytes: s.used, Unreadable: len(s.unreadable)}
+	u := Usage{Bytes: s.used, Unreadable: len(s.unreadable), Ceiling: s.over(s.opts.Now())}
 	if sp, err := s.opts.Space(s.dir); err == nil {
 		u.Free, u.Total = sp.Free, sp.Total
 	}
@@ -617,21 +647,41 @@ func (s *Store) release() {
 // Record writes an entry, stamping it with the time and an ID.
 //
 // What was done is written at once, as an entry of its own, and is on the
-// disk when Record returns: the log's last word on a thing is how the thing
-// stands, whenever Sentinel stops. Nothing that succeeded is counted or kept
-// for later.
+// disk when Record returns. Nothing that succeeded is counted or kept for
+// later. The disk is waited for after the log is let go of: a slow one holds
+// up who is waiting for this entry, not who reads the log or writes the next.
 //
 // What was refused or failed changed nothing, and can be sent as often as
 // whoever sends it likes. One the same as one just written is counted
 // instead, and a refusal past what one account is written in a minute is
 // counted too, under what it was about: see window and maxRefusals. A test
-// that failed is not among those: see VerbTest.
+// that reached out and failed is not among those: see VerbTest. One that was
+// refused before it did (a role, the budget, a full volume, a form that is not
+// valid) is a refusal like any other.
 //
 // What is written is cut to what an entry may hold, whatever the request
 // carried: see limit.
 func (s *Store) Record(e Entry) {
 	s.mu.Lock()
-	defer s.mu.Unlock()
+	s.record(e)
+	var f *os.File
+	if s.unsynced && s.file != nil {
+		f, s.unsynced = s.file, false
+	}
+	s.mu.Unlock()
+	if f == nil {
+		return
+	}
+	// A file that was closed meanwhile was put on disk by what closed it.
+	if err := s.opts.sync(f); err != nil && !errors.Is(err, os.ErrClosed) {
+		log.Printf("audit: %v", err)
+		s.mu.Lock()
+		s.fault, s.faultAt = err, s.opts.Now()
+		s.mu.Unlock()
+	}
+}
+
+func (s *Store) record(e Entry) {
 	now := s.opts.Now().UTC()
 	s.sweep(now)
 	limit(&e)
@@ -650,11 +700,11 @@ func (s *Store) Record(e Entry) {
 		r.count, r.last = r.count+1, now
 		return
 	}
-	if e.Verb == VerbTest {
+	if e.Outbound {
 		// It did something, though it failed: a bind to the directory, a
 		// connection out. Each different one is written, and what keeps them
 		// from filling the log is what keeps changes from it: see Spent.
-		s.repeats[key] = &repeat{entry: e, since: now}
+		s.remember(key, e, now)
 		s.write(e, now)
 		return
 	}
@@ -706,32 +756,95 @@ func (s *Store) Record(e Entry) {
 	for _, key := range who {
 		s.followed[key].written++
 	}
+	s.remember(key, e, now)
+	s.write(e, now)
+}
+
+// remember keeps a refusal that is about to be written, so that the same one
+// again is counted.
+func (s *Store) remember(key [sha256.Size]byte, e Entry, now time.Time) {
 	if len(s.repeats) >= maxFollowed {
 		// What was refused goes on being counted as it was.
 		s.sweepOlder(now.Add(time.Hour), false)
 	}
 	s.repeats[key] = &repeat{entry: e, since: now}
-	s.write(e, now)
 }
 
 // ErrBudget is why an account's next change is refused: see Spent.
 var ErrBudget = errors.New("this account has written more to the audit log than one account may in so short a time")
 
-// Spent reports whether an account has used up what it may add to the log:
-// nil when it has not. It is asked before something is done that would be
-// written down, as Ready is.
+// ErrCeiling is why any account's next change is refused: all of them together
+// have written more than the log takes in so short a time.
+var ErrCeiling = errors.New("more has been written to the audit log, by all accounts together, than it takes in so short a time")
+
+// Spent reports whether an account has used up what it may add to the log, or
+// all accounts together what they may: nil when neither. It is asked before
+// something is done that would be written down, as Ready is.
+//
+// The first time the ceiling of all accounts is found reached, the log says
+// so in an entry of its own that names the accounts that wrote the most, and
+// so does Sentinel's own log. It says so again only after the log has had
+// some minutes of room in between.
 func (s *Store) Spent(user string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if b := s.budgets[user]; b != nil && s.refill(b, s.opts.Now()) <= 0 {
+	now := s.opts.Now()
+	if b := s.budgets[user]; b != nil && refill(b, now, budgetBurst, budgetPerMinute) <= 0 {
 		return ErrBudget
 	}
-	return nil
+	if !s.over(now) {
+		return nil
+	}
+	if !s.held {
+		s.held = true
+		log.Printf("audit: %v; changes are refused until there is room again", ErrCeiling)
+		s.write(Entry{
+			User: system, Action: ActionCeiling, Kind: KindLog, Status: 429,
+			Reason:  fmt.Sprintf("all accounts together wrote more than %d MiB of entries in so short a time; changes are refused until there is room again, except to quarantine and release a pod", ceilingBurst>>20),
+			Changes: s.writers(now),
+		}, now.UTC())
+	}
+	return ErrCeiling
 }
 
-func (s *Store) refill(b *budget, now time.Time) float64 {
+// over reports whether the ceiling of all accounts is reached.
+func (s *Store) over(now time.Time) bool {
+	return !s.all.at.IsZero() && refill(&s.all, now, ceilingBurst, ceilingPerMinute) <= 0
+}
+
+// writers are the accounts that have written the most of late, and how much
+// of their own budget each has used.
+func (s *Store) writers(now time.Time) []Change {
+	type writer struct {
+		name string
+		used float64
+	}
+	var all []writer
+	for name, b := range s.budgets {
+		if used := budgetBurst - refill(b, now, budgetBurst, budgetPerMinute); used > 0 {
+			all = append(all, writer{name, used})
+		}
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].used != all[j].used {
+			return all[i].used > all[j].used
+		}
+		return all[i].name < all[j].name
+	})
+	if len(all) > maxNamed {
+		all = all[:maxNamed]
+	}
+	out := make([]Change, 0, len(all))
+	for _, w := range all {
+		text := fmt.Sprintf("%.1f MiB of entries not yet made up for", w.used/(1<<20))
+		out = append(out, Change{Path: Limit(w.name, 96), After: &text})
+	}
+	return out
+}
+
+func refill(b *budget, now time.Time, burst, perMinute float64) float64 {
 	if d := now.Sub(b.at); d > 0 {
-		b.left = min(budgetBurst, b.left+d.Minutes()*budgetPerMinute)
+		b.left = min(burst, b.left+d.Minutes()*perMinute)
 		b.at = now
 	}
 	return b.left
@@ -743,8 +856,13 @@ func (s *Store) charge(user string, n int, now time.Time) {
 		b = &budget{left: budgetBurst, at: now}
 		s.budgets[user] = b
 	}
-	s.refill(b, now)
+	refill(b, now, budgetBurst, budgetPerMinute)
 	b.left -= float64(n)
+	if s.all.at.IsZero() {
+		s.all = budget{left: ceilingBurst, at: now}
+	}
+	refill(&s.all, now, ceilingBurst, ceilingPerMinute)
+	s.all.left -= float64(n)
 }
 
 // Keep does, every few seconds until ctx is done, what otherwise waits for
@@ -774,9 +892,12 @@ func (s *Store) sweep(now time.Time) {
 	s.lastSweep = now
 	s.sweepOlder(now.Add(-window), true)
 	for user, b := range s.budgets {
-		if s.refill(b, now) >= budgetBurst {
+		if refill(b, now, budgetBurst, budgetPerMinute) >= budgetBurst {
 			delete(s.budgets, user)
 		}
+	}
+	if s.held && refill(&s.all, now, ceilingBurst, ceilingPerMinute) >= ceilingBurst/4 {
+		s.held = false
 	}
 }
 
@@ -868,12 +989,9 @@ func (s *Store) write(e Entry, at time.Time) {
 		return
 	}
 	if !e.failed() && !s.opts.NoSync {
-		if err := s.file.Sync(); err != nil {
-			log.Printf("audit: %v", err)
-			s.fault, s.faultAt = err, now
-		}
+		s.unsynced = true
 	}
-	if (!e.failed() || e.Verb == VerbTest) && e.User != "" && e.Kind != KindLog {
+	if (!e.failed() || e.Outbound) && e.User != "" && e.Kind != KindLog {
 		s.charge(e.User, len(line), now)
 	}
 	if e.User != "" && !(e.Kind == KindSession && e.failed()) && e.Kind != KindLog {
@@ -896,16 +1014,14 @@ func (s *Store) check(now time.Time) {
 				// Something else wrote to it or cut it. Where the next entry
 				// starts is found out anew.
 				log.Printf("audit: %s is %d bytes and was left at %d: it was changed by something other than Sentinel", name, mine.Size(), s.size)
-				s.file.Close()
-				s.file = nil
+				s.close()
 				s.usedAt = time.Time{}
 			}
 			return
 		}
 	}
 	log.Printf("audit: %s was removed or replaced while Sentinel was running; what it held is no longer in the log", name)
-	s.file.Close()
-	s.file = nil
+	s.close()
 	s.usedAt = time.Time{}
 	s.write(Entry{
 		User: system, Action: ActionRemoved, Kind: KindLog, Name: name, Target: name, Status: 500,
@@ -947,13 +1063,23 @@ func (s *Store) line(e *Entry) []byte {
 	}
 }
 
+// close lets the file being appended to go, with what was appended to it on
+// the disk.
+func (s *Store) close() {
+	if s.unsynced {
+		_ = s.opts.sync(s.file)
+		s.unsynced = false
+	}
+	s.file.Close()
+	s.file = nil
+}
+
 func (s *Store) open(day string) error {
 	if s.file != nil && s.day == day {
 		return nil
 	}
 	if s.file != nil {
-		s.file.Close()
-		s.file = nil
+		s.close()
 	}
 	f, err := openFile(filepath.Join(s.dir, day+".jsonl"), os.O_APPEND|os.O_CREATE|os.O_RDWR)
 	if err != nil {
@@ -1084,6 +1210,7 @@ func limit(e *Entry) {
 	e.Name = Limit(e.Name, name)
 	e.Reason = Limit(Scrub(e.Reason, true), reason)
 	e.Objects = Limit(e.Objects, 16)
+	e.ResourceVersion = Limit(e.ResourceVersion, 64)
 	// A sign-in's target is the address it came from, which earlier versions
 	// showed there.
 	switch {

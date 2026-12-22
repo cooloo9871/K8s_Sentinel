@@ -161,6 +161,7 @@ func testAlert(disp *alert.Dispatcher) http.HandlerFunc {
 			return
 		}
 		auditOf(r).now(body)
+		auditOf(r).reachesOut()
 		if err := disp.SendTest(body.WebhookURL); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

@@ -8,7 +8,6 @@ import (
 	"github.com/go-chi/chi/v5"
 	"sigs.k8s.io/yaml"
 
-	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -160,7 +159,7 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 			manifest.Metadata.Namespace = ""
 		}
 		if named {
-			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).was)
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).wasManifest)
 		}
 		if err := store.ApplyCNPRaw(r.Context(), body.RawYaml, claimsFromCtx(r).Username); err != nil {
 			auditOf(r).cause(err)
@@ -168,18 +167,18 @@ func applyCNP(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		if named {
-			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).now)
+			auditCNP(r, store, family, scope, manifest.Metadata.Namespace, manifest.Metadata.Name, (*auditRec).nowManifest)
 		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
 // auditCNP is auditPolicy for a network policy.
-func auditCNP(r *http.Request, store *k8s.Store, family, scope, namespace, name string, side func(*auditRec, any)) {
+func auditCNP(r *http.Request, store *k8s.Store, family, scope, namespace, name string, side func(*auditRec, string)) {
 	a := auditOf(r)
 	a.target(namespace, name)
 	if rec, err := store.GetCNP(r.Context(), family, scope, namespace, name); err == nil {
-		side(a, audit.Manifest(rec.RawYAML))
+		side(a, rec.RawYAML)
 	}
 }
 
@@ -208,7 +207,7 @@ func deleteCNP(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusConflict, "this policy is what isolates quarantined pods; release them on the Quarantine page instead")
 			return
 		}
-		auditCNP(r, store, kind, scope, ns, chi.URLParam(r, "name"), (*auditRec).was)
+		auditCNP(r, store, kind, scope, ns, chi.URLParam(r, "name"), (*auditRec).wasManifest)
 		if err := store.DeleteCNP(r.Context(), kind, scope, ns, chi.URLParam(r, "name")); err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusNotFound, err.Error())

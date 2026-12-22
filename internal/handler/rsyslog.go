@@ -145,6 +145,7 @@ func testRsyslog(disp *rsyslog.Dispatcher) http.HandlerFunc {
 		}
 		auditOf(r).target("", cfg.Name)
 		auditOf(r).now(cfg)
+		auditOf(r).reachesOut()
 		if err := disp.TestSend(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return
