@@ -51,7 +51,7 @@ const GROUPS: NavGroup[] = [
     ],
   },
   {
-    label: 'Notifications',
+    label: 'Events',
     items: [
       { to: '/security/events', label: 'Security Events', area: 'events' },
       { to: '/security/admission', label: 'Admission Events', area: 'events' },
