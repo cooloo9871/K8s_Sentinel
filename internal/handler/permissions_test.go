@@ -146,6 +146,7 @@ var routePerms = map[string][]perm{
 
 	"GET /api/audit":                       systemV,
 	"GET /api/audit/export":                systemV,
+	"GET /api/audit/retention":             systemV,
 	"GET /api/users":                       systemV,
 	"GET /api/roles":                       systemV,
 	"GET /api/settings/session-ttl":        systemV,
@@ -162,6 +163,7 @@ var routePerms = map[string][]perm{
 	"PUT /api/security-events/retention":   systemM,
 	"PUT /api/admission-events/retention":  systemM,
 	"PUT /api/network-topology/retention":  systemM,
+	"PUT /api/audit/retention":             systemM,
 	"PUT /api/settings/internal-networks":  systemM,
 	"PUT /api/settings/directory":          systemM,
 	"POST /api/settings/directory/test":    systemM,
