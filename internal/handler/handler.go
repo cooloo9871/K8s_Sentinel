@@ -6,6 +6,7 @@ import (
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -160,7 +161,7 @@ func New(cfg Config) http.Handler {
 			// whole: a connection has two ends, and the far one is seldom its own.
 			r.Get("/api/network-topology", getNetworkTopology(cfg.Store))
 			r.Get("/api/cilium/status", getCiliumStatus(cfg.Store))
-			r.Get("/api/cilium/flows/stream", liveStream(streamCiliumFlows(cfg.Store)))
+			r.Get("/api/cilium/flows/stream", liveStream(cfg.Users, streamCiliumFlows(cfg.Store)))
 			r.Get("/api/cnp", listCNP(cfg.Store))
 			r.Get("/api/cnp/{name}", getCNP(cfg.Store))
 			r.Group(func(r chi.Router) {
@@ -204,11 +205,11 @@ func New(cfg Config) http.Handler {
 		// Events, and whether they are arriving.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaEvents, view))
-			r.Get("/api/events/stream", liveStream(streamTetragonEvents(cfg.Store)))
+			r.Get("/api/events/stream", liveStream(cfg.Users, streamTetragonEvents(cfg.Store)))
 			r.Get("/api/admission-events", listAdmissionEvents(cfg.Admission))
-			r.Get("/api/admission-events/stream", liveStream(streamAdmissionEvents(cfg.Admission)))
+			r.Get("/api/admission-events/stream", liveStream(cfg.Users, streamAdmissionEvents(cfg.Admission)))
 			r.Get("/api/security-events", listSecurityEvents(cfg.Security))
-			r.Get("/api/security-events/stream", liveStream(streamSecurityEvents(cfg.Security)))
+			r.Get("/api/security-events/stream", liveStream(cfg.Users, streamSecurityEvents(cfg.Security)))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))
@@ -343,9 +344,15 @@ func sameOriginWrites(next http.Handler) http.Handler {
 // Stream tells it that the request is an event stream, which stays under way
 // until the page that shows it is closed, and is false when there are as many
 // of those as there may be.
+//
+// Ordinary tells it that the request is of an account that does not
+// administer the cluster, and is false when those accounts together have as
+// many under way as they may: the rest of the places are for the health
+// probes, for signing in, and for an administrator.
 type Conn interface {
 	Serve(account string) bool
 	Stream() bool
+	Ordinary() bool
 }
 
 // apiServer is whose request it is when the cluster's API server sends its
@@ -397,7 +404,7 @@ func (s *streams) ended(user, session string) {
 }
 
 // liveStream goes in front of an event stream's handler.
-func liveStream(next http.HandlerFunc) http.HandlerFunc {
+func liveStream(users *auth.UserStore, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if c := ConnOf(r.Context()); c != nil && !c.Stream() {
 			writeError(w, http.StatusServiceUnavailable, tooManyStreams)
@@ -424,9 +431,25 @@ func liveStream(next http.HandlerFunc) http.HandlerFunc {
 			}
 			liveStreams.mu.Unlock()
 		}()
+		// The session was found good before the stream was listed here. If
+		// it ended in between, nothing has ended the stream: so look again.
+		if c := claimsFromCtx(r); c != nil && !stillAs(users, c) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
 		next(w, r.WithContext(ctx))
 	}
 }
+
+// stillAs says whether a session is still good, for the same role and
+// namespaces as when its request was let in.
+func stillAs(users *auth.UserStore, c *auth.Claims) bool {
+	u, ok := users.Get(c.Username)
+	return ok && !users.IsTokenRevoked(c.ID) && !(c.IssuedAt != nil && c.IssuedAt.Unix() < u.PasswordChangedAt) &&
+		u.Role == c.Role && slices.Equal(u.Namespaces, c.Namespaces)
+}
+
+const tooManyOrdinary = "Sentinel has as many requests under way as it serves at once. Try again shortly."
 
 const tooManyUnderWay = "This account has too many requests under way at once. Close the pages that are not in use, or try again shortly."
 

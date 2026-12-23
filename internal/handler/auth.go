@@ -68,7 +68,21 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 			if def, ok := roles.Get(u.Role); ok {
 				claims.Perms = def.Permissions
 			}
-			if c := ConnOf(r.Context()); c != nil && !c.Serve(claims.Username) {
+			// Whoever does not administer the cluster shares so many places
+			// with the others who do not: see Conn. The refusal waits a
+			// moment, or a client that asks again at once keeps the server
+			// busy refusing it; meanwhile its connection is the first to be
+			// closed to make room.
+			c := ConnOf(r.Context())
+			if c != nil && !(len(u.Namespaces) == 0 && claims.Perms.Can(auth.AreaSystem, auth.LevelManage)) && !c.Ordinary() {
+				select {
+				case <-time.After(time.Second):
+				case <-r.Context().Done():
+				}
+				writeError(w, http.StatusServiceUnavailable, tooManyOrdinary)
+				return
+			}
+			if c != nil && !c.Serve(claims.Username) {
 				writeError(w, http.StatusTooManyRequests, tooManyUnderWay)
 				return
 			}

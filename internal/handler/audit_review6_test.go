@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -120,9 +121,15 @@ func TestAnAdministratorCanAlwaysTakeAnAccountAway(t *testing.T) {
 }
 
 type connOf struct {
-	full    bool
-	served  []string
-	streams int
+	full, busy bool
+	served     []string
+	streams    int
+	ordinary   int
+}
+
+func (c *connOf) Ordinary() bool {
+	c.ordinary++
+	return !c.busy
 }
 
 func (c *connOf) Stream() bool {
@@ -162,6 +169,22 @@ func TestTheServerIsToldWhoseRequestIsUnderWay(t *testing.T) {
 	if got := get(c, s.token("root")); got != http.StatusTooManyRequests {
 		t.Errorf("one more than the account may have under way: %d", got)
 	}
+	// The eighth review: an account that does not administer the cluster is
+	// one of those that have only so many places together.
+	if err := s.users.Create("looker", "longenough", auth.RoleViewer, nil); err != nil {
+		t.Fatal(err)
+	}
+	c = &connOf{busy: true}
+	if got := get(c, s.token("root")); got != http.StatusOK || c.ordinary != 0 {
+		t.Errorf("an administrator with the others' places taken: %d, counted with them %d times", got, c.ordinary)
+	}
+	if got := get(c, s.token("looker")); got != http.StatusServiceUnavailable {
+		t.Errorf("a viewer with the others' places taken: %d", got)
+	}
+	c = &connOf{}
+	if got := get(c, s.token("looker")); got == http.StatusServiceUnavailable || c.ordinary != 1 {
+		t.Errorf("a viewer: %d, counted %d times", got, c.ordinary)
+	}
 }
 
 // The seventh review, should-fix 2. An event stream that is open ends when
@@ -175,18 +198,19 @@ func TestAnAccountsStreamsEndWithItsSessions(t *testing.T) {
 	}
 	open := func(account, token string) chan struct{} {
 		t.Helper()
-		done := make(chan struct{})
+		count := func() int {
+			liveStreams.mu.Lock()
+			defer liveStreams.mu.Unlock()
+			return len(liveStreams.of[account])
+		}
+		before, done := count(), make(chan struct{})
 		req := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
 		req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
 		go func() {
 			s.h.ServeHTTP(httptest.NewRecorder(), req)
 			close(done)
 		}()
-		until(t, "the stream of "+account+" is open", func() bool {
-			liveStreams.mu.Lock()
-			defer liveStreams.mu.Unlock()
-			return len(liveStreams.of[account]) > 0
-		})
+		until(t, "the stream of "+account+" is open", func() bool { return count() > before })
 		return done
 	}
 	ended := func(done chan struct{}) bool {
@@ -240,6 +264,15 @@ func TestAnAccountsStreamsEndWithItsSessions(t *testing.T) {
 	}
 	liveStreams.ended("root", "")
 	<-second
+	// A stream that is being opened as its session ends is not listed yet
+	// when the others are ended: it looks again once it is.
+	gone := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
+	gone = gone.WithContext(context.WithValue(gone.Context(), claimsKey, &auth.Claims{Username: "watcher"}))
+	late := httptest.NewRecorder()
+	liveStream(s.users, func(http.ResponseWriter, *http.Request) { t.Error("a stream is opened for an account that is gone") })(late, gone)
+	if late.Code != http.StatusUnauthorized {
+		t.Errorf("a stream opened as its account is deleted: %d", late.Code)
+	}
 	// There are only so many streams: the server says when.
 	req := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: s.token("root")})
@@ -251,6 +284,8 @@ func TestAnAccountsStreamsEndWithItsSessions(t *testing.T) {
 }
 
 type refusesStreams struct{}
+
+func (refusesStreams) Ordinary() bool { return true }
 
 func (refusesStreams) Serve(string) bool { return true }
 func (refusesStreams) Stream() bool      { return false }

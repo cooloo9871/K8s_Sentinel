@@ -250,3 +250,62 @@ func TestTheRuntimeLeavesRoomForTheConnections(t *testing.T) {
 		t.Errorf("of a small limit the runtime is told %d", got)
 	}
 }
+
+// The eighth review. Sixteen accounts with sixty-four requests under way each
+// had every place, and none of those is closed to make room: nobody could
+// sign in, the probes were not answered, and an administrator could not get
+// in to remove the accounts.
+func TestOrdinaryAccountsLeavePlacesForAnAdministrator(t *testing.T) {
+	few, accepted, dial := listening(t, 8)
+	few.ordinary = maxOrdinary - 1
+	dial()
+	a := next(t, accepted, "a request")
+	few.state(a, http.StateActive)
+	dial()
+	b := next(t, accepted, "another")
+	few.state(b, http.StateActive)
+	if !a.Ordinary() || !a.Ordinary() || b.Ordinary() {
+		t.Fatalf("%d are counted, of %d at most", few.ordinary, maxOrdinary)
+	}
+	// The one refused is the first to go when a place is wanted.
+	if few.mu.Lock(); b.doing != refused {
+		t.Errorf("the refused connection is doing %d", b.doing)
+	}
+	few.mu.Unlock()
+	few.state(b, http.StateActive)
+	// An administrator's is not one of them.
+	if !b.Serve("root") {
+		t.Error("an administrator is refused for what the others have under way")
+	}
+	// The first is done, and its connection kept: there may be another.
+	few.state(a, http.StateIdle)
+	if !b.Ordinary() {
+		t.Error("a request is refused with one fewer under way")
+	}
+	b.Close()
+	if few.ordinary != maxOrdinary-1 {
+		t.Errorf("%d are counted after both ended", few.ordinary)
+	}
+	if maxOrdinary >= maxConnections-100 || maxOrdinary <= maxStreams {
+		t.Errorf("ordinary accounts may have %d of %d places, streams %d", maxOrdinary, maxConnections, maxStreams)
+	}
+}
+
+// Of two connections that are both in use, the one that has had a request is
+// closed before the one that has had none read yet: on a busy server that one
+// is somebody who just arrived, a health probe as likely as not.
+func TestAConnectionThatJustArrivedOutlastsOneJustUsed(t *testing.T) {
+	few, accepted, dial := listening(t, 2)
+	dial()
+	arrived := next(t, accepted, "a connection that just arrived")
+	arrived.ago(500 * time.Millisecond)
+	dial()
+	used := next(t, accepted, "a connection that is asked on again and again")
+	few.state(used, http.StateActive)
+	few.state(used, http.StateIdle)
+	dial()
+	next(t, accepted, "one more")
+	if few.has(used) || !few.has(arrived) {
+		t.Errorf("just used, still open: %v; just arrived: %v", few.has(used), few.has(arrived))
+	}
+}

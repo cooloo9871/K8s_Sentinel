@@ -46,6 +46,14 @@ const (
 	// that stays under way, and is never closed to make room: the rest of the
 	// places are for requests that end, the health probes among them.
 	maxStreams = maxConnections * 3 / 4
+	// How many of the places the requests of accounts that do not administer
+	// the cluster may have under way, their streams included. Those are never
+	// closed to make room either, and sixteen such accounts could have every
+	// place between them. The rest stay for the health probes, for signing
+	// in and for an administrator, who can remove the accounts. It is above
+	// maxStreams, so that with every stream open these accounts still have
+	// places for requests that end.
+	maxOrdinary = maxConnections * 7 / 8
 )
 
 func listen(ctx context.Context, addr string) (net.Listener, error) {
@@ -81,6 +89,9 @@ type fewListener struct {
 	serving map[string]int
 	// How many have an event stream under way.
 	streams int
+	// How many have a request under way of an account that does not
+	// administer the cluster.
+	ordinary int
 }
 
 // What a connection is doing, as far as making room goes.
@@ -88,6 +99,7 @@ const (
 	waiting  = iota // for a request: new, or kept open between two
 	serving         // a request is under way
 	answered        // the request's handler is done
+	refused         // the request has no place, and is kept waiting for its answer
 )
 
 func (l *fewListener) Accept() (net.Conn, error) {
@@ -116,29 +128,35 @@ func (l *fewListener) Accept() (net.Conn, error) {
 // makeRoom closes one connection, and says whether it found one to close. It
 // takes the one whose loss costs least, and of several such the oldest:
 //
-//   - one whose request was answered a moment ago and that is still open:
-//     the server is waiting for the rest of a body it will not read, or for
-//     the answer to arrive before it closes;
+//   - one whose request was refused for want of a place (see Ordinary), or
+//     was answered a moment ago and is still open: the server is waiting
+//     for the rest of a body it will not read, or for the answer to arrive
+//     before it closes;
 //   - one that has waited for a request for some time: nobody is using it,
 //     and whoever holds it can open another;
-//   - one that has only just been opened, or just had a request: its owner is
-//     about to use it;
+//   - one that just had a request, and then one that has only just been
+//     opened: its owner is about to use it, and the one that has had nothing
+//     read yet the more so. Whoever asks again and again on every
+//     connection has those closed before a connection that just arrived;
 //   - last, one with a request that is nobody's: a sign-in, a page being
 //     loaded. Whoever keeps every other place just used, to have these
 //     closed, has the oldest of their own closed instead.
 //
 // What a signed-in account has under way is never closed here, nor what the
 // cluster's API server sends with its token: a change is not cut off halfway,
-// and an account can have only so many (maxPerAccount).
+// and an account can have only so many (maxPerAccount), and all the accounts
+// that do not administer the cluster only so many together (maxOrdinary).
 func (l *fewListener) makeRoom() bool {
 	l.mu.Lock()
 	var found *placedConn
 	now := time.Now()
 	rank := func(c *placedConn) int {
 		switch {
-		case c.doing == answered && now.Sub(c.since) >= answering:
-			return 4
+		case c.doing == refused, c.doing == answered && now.Sub(c.since) >= answering:
+			return 5
 		case c.doing == waiting && now.Sub(c.since) >= inUse:
+			return 4
+		case c.doing == waiting && c.used:
 			return 3
 		case c.doing == waiting:
 			return 2
@@ -191,16 +209,19 @@ type placedConn struct {
 	l    *fewListener
 	once sync.Once
 	// These are the listener's, under its lock.
-	doing   int
-	since   time.Time
-	account string
-	stream  bool
+	doing    int
+	since    time.Time
+	used     bool // it has had a request
+	account  string
+	stream   bool
+	ordinary bool
 }
 
 func (c *placedConn) does(what int) {
 	c.l.mu.Lock()
 	defer c.l.mu.Unlock()
 	c.doing, c.since = what, time.Now()
+	c.used = c.used || what == serving
 	c.forget()
 }
 
@@ -209,6 +230,10 @@ func (c *placedConn) forget() {
 	if c.stream {
 		c.stream = false
 		c.l.streams--
+	}
+	if c.ordinary {
+		c.ordinary = false
+		c.l.ordinary--
 	}
 	if c.account == "" {
 		return
@@ -232,6 +257,24 @@ func (c *placedConn) Stream() bool {
 	}
 	c.stream = true
 	c.l.streams++
+	return true
+}
+
+// Ordinary is told that the request under way is of an account that does not
+// administer the cluster, and says whether there may be one more:
+// handler.Conn. One that may not be is the first to be closed to make room.
+func (c *placedConn) Ordinary() bool {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	if c.ordinary {
+		return true
+	}
+	if c.l.ordinary >= maxOrdinary {
+		c.doing, c.since = refused, time.Now()
+		return false
+	}
+	c.ordinary = true
+	c.l.ordinary++
 	return true
 }
 
