@@ -969,23 +969,27 @@ The Audit Log (`internal/audit`) is one append-only file per UTC day under
 are built on the day files rather than beside them.
 
 **Retention** (`retention.go`). The period is a number of days in
-`audit/retention`; none, the default, keeps everything. `Expire` runs from the
+`audit/retention`, with the account that set it on a second line; none, the
+default, keeps everything. `Expire` runs from the
 store's `Keep` loop once an hour, and from `SetRetention` at once. A removal is
 on file before any day goes, in this order:
 
-1. `SetRetention` saves the setting. If it cannot be saved it is not in effect.
+1. `SetRetention` saves the setting and who set it. If it cannot be saved it
+   is not in effect.
 2. `expire` reads the setting back from the file and removes nothing unless
    the file says the period it is about to apply. Nothing is ever removed while
    the file says for ever.
 3. It writes the entry of the removal: the days, the number of files, the
-   number of entries, the period, the account that set it, and the syslog
+   number of entries, the period, the account that set it (from the file,
+   when the removal is one by the hour or after a restart), and the syslog
    destinations that had not been sent those days. If the entry cannot be
    written, the days stay.
 4. It writes `audit/removing`, which holds the first day that is kept.
 5. It removes the day files, whole, and then `audit/removing`.
 
 A start that finds `audit/removing` removes the days before the day it names
-and writes **Removal of days finished after a restart**. So a kill at any point
+and writes **Removal of days finished after a restart**; when the setting on
+file says for ever it removes nothing more and takes the mark away. So a kill at any point
 leaves either nothing removed, or an entry that counts everything that went.
 A day is never removed in part. `PUT /api/audit/retention` is on the list of
 routes that are still served when the data volume is full (`stillAllowed`),
@@ -1026,7 +1030,16 @@ gone answers nothing. In those cases, and on any error, the whole batch is sent
 again on a new connection, after 1 s, doubling to 30 s. The place on file is
 never ahead of what was counted: at least once to the receiving program, in
 order, duplicates told by `id`. What is left is an entry that program had read
-and not yet stored when it stopped, or the same of a proxy that reads for it.
+and not yet stored when it stopped.
+
+All of this is about the peer of Sentinel's connection. When that peer is a
+proxy that ends the connection and opens its own to the receiver (HAProxy
+`mode tcp`, nginx `stream`), the proxy reads the batch and closes cleanly
+whatever the receiver behind it does: the batch counts, a receiver that is
+down or stuck loses it, and no state is shown. A clean close from such a proxy
+is the same on the wire as one from a receiver, so `deliver` cannot tell them
+apart; closing this needs a protocol with acknowledgements (RELP), which is
+not implemented.
 Over UDP an entry counts when it is sent.
 
 While a batch has not been taken the destination has a state, the time of its

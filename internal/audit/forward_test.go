@@ -230,7 +230,15 @@ func TestARemovalIsWrittenDownBeforeAnyDayGoes(t *testing.T) {
 	os.RemoveAll(l.retentionPath() + ".tmp")
 	// A removal that was cut short after its entry and its first file: the
 	// entry is there, and the start finishes the rest.
-	if err := l.saveRetention(180); err != nil {
+	// Nor does a removal that was cut short go on once the file says so.
+	os.WriteFile(l.removingPath(), []byte("2026-03-21\n"), 0600)
+	if l.Expire(); count() != 20 {
+		t.Fatalf("a removal was finished while the setting on file says for ever: %d days left", count())
+	}
+	if _, err := os.Stat(l.removingPath()); err == nil {
+		t.Error("a removal that is not to be finished is still marked as under way")
+	}
+	if err := l.saveRetention(180, "root"); err != nil {
 		t.Fatal(err)
 	}
 	os.WriteFile(l.removingPath(), []byte("2026-03-21\n"), 0600)
@@ -256,11 +264,19 @@ func TestARemovalIsWrittenDownBeforeAnyDayGoes(t *testing.T) {
 	l.Expire()
 	last := l.all(Query{Kinds: []string{KindLog}})[0]
 	whole, _ := l.Get(last.ID)
-	named := false
+	named, setBy := false, ""
 	for _, c := range whole.Changes {
 		named = named || c.Path == "notSentTo" && strings.HasPrefix(*c.Before, "siem")
+		if c.Path == "setBy" {
+			setBy = *c.After
+		}
 	}
 	if last.Action != ActionExpired || !named {
 		t.Errorf("the removal does not name who had not read the days: %+v", whole.Changes)
+	}
+	// Nor was this removal asked for by anyone just now: it names who set
+	// the period, which the file has kept.
+	if setBy != "root" {
+		t.Errorf("a removal done later names %q as who set the period, want root", setBy)
 	}
 }

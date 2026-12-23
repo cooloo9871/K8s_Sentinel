@@ -44,7 +44,7 @@ func (s *Store) SetRetention(days int, by string) error {
 	if days != 0 && days < MinRetentionDays {
 		return fmt.Errorf("the retention period is at least %d days, or 0 to keep the log for ever", MinRetentionDays)
 	}
-	err := s.saveRetention(days)
+	err := s.saveRetention(days, by)
 	if err != nil {
 		s.mu.Lock()
 		held := s.reserved
@@ -53,7 +53,7 @@ func (s *Store) SetRetention(days int, by string) error {
 		}
 		s.mu.Unlock()
 		if held {
-			err = s.saveRetention(days)
+			err = s.saveRetention(days, by)
 		}
 	}
 	if err != nil {
@@ -66,9 +66,12 @@ func (s *Store) SetRetention(days int, by string) error {
 	return nil
 }
 
-func (s *Store) saveRetention(days int) error {
+// saveRetention writes the period and, on a second line, who set it: a
+// removal that is done later, by the hour or after a restart, names them too.
+func (s *Store) saveRetention(days int, by string) error {
 	tmp := s.retentionPath() + ".tmp"
-	if err := os.WriteFile(tmp, []byte(strconv.Itoa(days)+"\n"), 0600); err != nil {
+	by = strings.NewReplacer("\n", " ", "\r", " ").Replace(by)
+	if err := os.WriteFile(tmp, []byte(strconv.Itoa(days)+"\n"+by+"\n"), 0600); err != nil {
 		os.Remove(tmp)
 		return err
 	}
@@ -100,6 +103,12 @@ func (s *Store) finishRemoval() {
 	oldest := strings.TrimSpace(string(data))
 	if _, err := time.Parse("2006-01-02", oldest); err != nil {
 		os.Remove(s.removingPath())
+		return
+	}
+	if days, _ := s.stored(); days == 0 {
+		// The setting on file says for ever: nothing more goes.
+		os.Remove(s.removingPath())
+		log.Printf("audit: a removal of the days before %s was cut short, and the retention period on file is for ever: it is not finished", oldest)
 		return
 	}
 	files := 0
@@ -136,8 +145,12 @@ func (s *Store) expire(by string) {
 	s.mu.Lock()
 	days, now, readers := s.retention, s.opts.Now().UTC(), s.readers
 	s.mu.Unlock()
-	if days == 0 || days < MinRetentionDays || s.storedRetention() != days {
+	stored, setter := s.stored()
+	if days == 0 || days < MinRetentionDays || stored != days {
 		return
+	}
+	if by == "" {
+		by = setter
 	}
 	oldest := now.AddDate(0, 0, -days).Format("2006-01-02")
 	var going []segment
@@ -216,15 +229,22 @@ func (s *Store) expire(by string) {
 
 // storedRetention is the period as the file has it now.
 func (s *Store) storedRetention() int {
+	days, _ := s.stored()
+	return days
+}
+
+// stored is the period as the file has it now, and who set it.
+func (s *Store) stored() (days int, by string) {
 	data, err := os.ReadFile(s.retentionPath())
 	if err != nil {
-		return 0
+		return 0, ""
 	}
-	days, err := strconv.Atoi(strings.TrimSpace(string(data)))
+	first, rest, _ := strings.Cut(string(data), "\n")
+	days, err = strconv.Atoi(strings.TrimSpace(first))
 	if err != nil || days < MinRetentionDays {
-		return 0
+		return 0, ""
 	}
-	return days
+	return days, strings.TrimSpace(rest)
 }
 
 // countLines is how many entries a day's file holds.
