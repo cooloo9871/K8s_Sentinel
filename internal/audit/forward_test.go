@@ -86,7 +86,7 @@ func TestDaysOlderThanTheRetentionPeriodAreRemoved(t *testing.T) {
 		t.Fatalf("%d days on file with no retention period, want 20", days())
 	}
 	for _, d := range []int{1, 30, 179, -1} {
-		if err := l.SetRetention(d); err == nil {
+		if err := l.SetRetention(d, "root"); err == nil {
 			t.Errorf("a retention period of %d days was taken", d)
 		}
 	}
@@ -95,7 +95,7 @@ func TestDaysOlderThanTheRetentionPeriodAreRemoved(t *testing.T) {
 	}
 	// Now is 2026-09-17, 200 days after the first entry: 180 days back is
 	// 2026-03-21, and the days of 1 and 11 March are older.
-	if err := l.SetRetention(180); err != nil {
+	if err := l.SetRetention(180, "root"); err != nil {
 		t.Fatal(err)
 	}
 	for _, gone := range []string{"2026-03-01", "2026-03-11"} {
@@ -111,7 +111,7 @@ func TestDaysOlderThanTheRetentionPeriodAreRemoved(t *testing.T) {
 		t.Fatalf("the log says of it: %+v", said)
 	}
 	whole, _ := l.Get(said[0].ID)
-	if got := whole.Changes; len(got) != 4 || *got[0].Before != "2026-03-01 to 2026-03-11" || *got[1].Before != "2" || *got[2].Before != "4" {
+	if got := whole.Changes; len(got) != 5 || *got[4].After != "root" || *got[0].Before != "2026-03-01 to 2026-03-11" || *got[1].Before != "2" || *got[2].Before != "4" {
 		t.Errorf("which days and how many entries: %+v", got)
 	}
 	// It is kept across a restart, and a day goes when it comes of age.
@@ -125,7 +125,7 @@ func TestDaysOlderThanTheRetentionPeriodAreRemoved(t *testing.T) {
 		t.Error("a day older than the period by a day is still on file")
 	}
 	// For ever again: nothing more goes.
-	if err := l.SetRetention(0); err != nil {
+	if err := l.SetRetention(0, "root"); err != nil {
 		t.Fatal(err)
 	}
 	left := days()
@@ -133,5 +133,134 @@ func TestDaysOlderThanTheRetentionPeriodAreRemoved(t *testing.T) {
 	l.Expire()
 	if days() != left {
 		t.Errorf("with the period set to for ever, %d days became %d", left, days())
+	}
+}
+
+// The review of the forwarding. A day that was over and ended in half a line
+// was where every reader stopped for good, with nothing said.
+func TestAReaderIsNotStoppedByWhatIsNotAnEntry(t *testing.T) {
+	l := newLog(t)
+	dir := strings.TrimSuffix(l.path, ".json")
+	start := l.End()
+	add := func(day, text string) {
+		t.Helper()
+		f, err := os.OpenFile(filepath.Join(dir, day+".jsonl"), os.O_APPEND|os.O_WRONLY, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.WriteString(text)
+		f.Close()
+	}
+	l.Record(change(1))
+	l.Record(change(2))
+	l.clock.add(24*time.Hour + closes)
+	// The day is over, and ends with a line that is not an entry and half
+	// of one: what a volume that filled, or a hand, leaves behind.
+	add(start.Day, "this is not an entry\n"+`{"id":"cut short","time":"20`)
+	l.Record(change(3))
+	// A file named for a day that is not yet is not the log's to read.
+	os.WriteFile(filepath.Join(dir, "2999-01-01.jsonl"), []byte("{}\n"), 0600)
+	got, at := l.read(start)
+	names := ""
+	for _, e := range got {
+		if e.Action != ActionPassed {
+			names += e.Name + " "
+		}
+	}
+	if want := change(1).Name + " " + change(2).Name + " " + change(3).Name + " "; names != want {
+		t.Fatalf("read past the day that ends in half a line: %q, want %q", names, want)
+	}
+	if at.Day == "2999-01-01" {
+		t.Error("the reader went on to a day that is not yet")
+	}
+	// Each line passed over is written down, once however many read past it.
+	l.read(start)
+	said := 0
+	for _, e := range l.all(Query{Kinds: []string{KindLog}}) {
+		if e.Action == ActionPassed {
+			said++
+		}
+	}
+	if said != 2 {
+		t.Errorf("%d entries say a line was passed over, want 2", said)
+	}
+	// While a day takes entries, half a line is waited for, not passed.
+	_, at = l.read(at)
+	add(at.Day, `{"id":"being written`)
+	if got, next := l.read(at); len(got) != 0 || next != at {
+		t.Errorf("half a line of today was not waited for: %d entries, %+v, was at %+v", len(got), next, at)
+	}
+	// A place after today, as when the clock is set back: reading goes on
+	// from now, not from a day that never comes.
+	if _, _, next, ok := l.Next(Pos{"2030-01-01", 0}); ok || next.Day > l.End().Day {
+		t.Errorf("from a place after today: %+v %v", next, ok)
+	}
+}
+
+// Sentinel was killed while it removed days: they were gone, no entry said
+// so, and the setting on file still said for ever.
+func TestARemovalIsWrittenDownBeforeAnyDayGoes(t *testing.T) {
+	l := newLog(t)
+	for day := 0; day < 200; day += 10 {
+		l.Record(change(day))
+		l.clock.add(10 * 24 * time.Hour)
+	}
+	dir := strings.TrimSuffix(l.path, ".json")
+	count := func() (n int) {
+		for range l.segments() {
+			n++
+		}
+		return n
+	}
+	// The period in memory without the file saying so removes nothing.
+	l.mu.Lock()
+	l.retention = 180
+	l.mu.Unlock()
+	if l.Expire(); count() != 20 {
+		t.Fatalf("days were removed while the setting on file says for ever: %d left", count())
+	}
+	l.mu.Lock()
+	l.retention = 0
+	l.mu.Unlock()
+	// A setting that cannot be saved is not in effect, and removes nothing.
+	os.MkdirAll(l.retentionPath()+".tmp/in the way", 0700)
+	if err := l.SetRetention(180, "root"); err == nil || l.Retention() != 0 || count() != 20 {
+		t.Fatalf("a setting that could not be saved: %v, in effect %d, %d days left", err, l.Retention(), count())
+	}
+	os.RemoveAll(l.retentionPath() + ".tmp")
+	// A removal that was cut short after its entry and its first file: the
+	// entry is there, and the start finishes the rest.
+	if err := l.saveRetention(180); err != nil {
+		t.Fatal(err)
+	}
+	os.WriteFile(l.removingPath(), []byte("2026-03-21\n"), 0600)
+	os.Remove(filepath.Join(dir, "2026-03-01.jsonl"))
+	l.open()
+	l.Expire()
+	if _, err := os.Stat(filepath.Join(dir, "2026-03-11.jsonl")); err == nil {
+		t.Error("the removal that was cut short is not finished")
+	}
+	if _, err := os.Stat(l.removingPath()); err == nil {
+		t.Error("the removal is still marked as under way")
+	}
+	late := false
+	for _, e := range l.all(Query{Kinds: []string{KindLog}}) {
+		late = late || e.Action == ActionExpiredLate
+	}
+	if !late {
+		t.Error("nothing says the removal was finished after a restart")
+	}
+	// Whoever has not read the days that go is named.
+	l.Readers(func(before string) []string { return []string{"siem (" + before + ")"} })
+	l.clock.add(20 * 24 * time.Hour)
+	l.Expire()
+	last := l.all(Query{Kinds: []string{KindLog}})[0]
+	whole, _ := l.Get(last.ID)
+	named := false
+	for _, c := range whole.Changes {
+		named = named || c.Path == "notSentTo" && strings.HasPrefix(*c.Before, "siem")
+	}
+	if last.Action != ActionExpired || !named {
+		t.Errorf("the removal does not name who had not read the days: %+v", whole.Changes)
 	}
 }

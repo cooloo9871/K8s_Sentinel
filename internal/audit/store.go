@@ -228,6 +228,13 @@ type Store struct {
 	lastSweep             time.Time
 	// For how many days a day is kept, 0 for ever: see Expire.
 	retention int
+	// Held while days are removed: one removal at a time.
+	removal sync.Mutex
+	// Who has not read which days yet, asked when days are removed: see
+	// Readers.
+	readers func(before string) []string
+	// The lines that were not sent on and have been written down: see Next.
+	passedOver map[Pos]bool
 	// The lines found on file that are not entries, by where they are.
 	unreadable map[string]bool
 }

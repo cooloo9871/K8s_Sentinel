@@ -228,6 +228,8 @@ export interface RsyslogConfig {
   policies: string[]
   enabled: boolean
   delivery?: DeliveryStatus
+  // There while the destination has not taken the Audit Log up to its end.
+  auditLog?: { behindSince: string; error: string }
 }
 
 export const rsyslogApi = {

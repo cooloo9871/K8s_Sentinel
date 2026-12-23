@@ -21,22 +21,27 @@ func getAuditRetention(store *audit.Store) http.HandlerFunc {
 
 func setAuditRetention(store *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var cfg auditRetention
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
+		// days has to be there: a body without it is not a wish to keep the
+		// log for ever.
+		var body struct {
+			Days *int `json:"days"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil || body.Days == nil {
+			http.Error(w, "days is required: 180 or more, or 0 to keep the log for ever", http.StatusBadRequest)
 			return
 		}
+		cfg := auditRetention{*body.Days}
 		if cfg.Days != 0 && cfg.Days < audit.MinRetentionDays {
-			http.Error(w, "days must be at least 180, or 0 to keep the log for ever", http.StatusBadRequest)
+			http.Error(w, "The log is kept for 180 days or more, or for ever.", http.StatusBadRequest)
 			return
 		}
 		a := auditOf(r)
 		a.turn()
 		a.target("", "Audit log")
 		a.was(auditRetention{store.Retention()})
-		if err := store.SetRetention(cfg.Days); err != nil {
+		if err := store.SetRetention(cfg.Days, claimsFromCtx(r).Username); err != nil {
 			a.now(auditRetention{store.Retention()})
-			writeError(w, http.StatusInternalServerError, "The retention period is in effect and could not be saved: "+err.Error())
+			writeError(w, http.StatusInternalServerError, "The retention period could not be saved, and is as it was: "+err.Error())
 			return
 		}
 		a.now(auditRetention{store.Retention()})

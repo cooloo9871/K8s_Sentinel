@@ -109,7 +109,8 @@ func main() {
 	rsyslogs := rsyslog.NewStore(data("rsyslog.json"))
 	rsyslogDispatch := rsyslog.NewDispatcher(rsyslogs, securityStore, admissionStore)
 	go rsyslogDispatch.Run(ctx)
-	go rsyslog.NewAuditForwarder(rsyslogs, auditStore, rsyslogDispatch, data("audit-forward.json")).Run(ctx)
+	auditForward := rsyslog.NewAuditForwarder(rsyslogs, auditStore, data("audit-forward.json"))
+	go auditForward.Run(ctx)
 
 	// Registry scanning: Trivy in a Job per image, in Sentinel's own namespace.
 	registries := registry.NewStore(data("registries.json"))
@@ -207,6 +208,7 @@ func main() {
 		Dispatcher:      dispatcher,
 		Rsyslog:         rsyslogs,
 		RsyslogDispatch: rsyslogDispatch,
+		AuditForward:    auditForward,
 		Admission:       admissionStore,
 		Security:        securityStore,
 		Audit:           auditStore,

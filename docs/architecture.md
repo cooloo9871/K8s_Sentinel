@@ -970,13 +970,26 @@ are built on the day files rather than beside them.
 
 **Retention** (`retention.go`). The period is a number of days in
 `audit/retention`; none, the default, keeps everything. `Expire` runs from the
-store's `Keep` loop once an hour, and from `SetRetention` at once: it removes
-the day files older than the period whole, then writes one entry saying which
-days, how many files and how many entries. A day is never removed in part, so
-the entries of a kept day are all there. `PUT /api/audit/retention` is on the
-list of routes that are still served when the data volume is full
-(`stillAllowed`), because it frees room: the days go first, and the setting is
-saved in the room they left, or, when no day was old enough, in the room of the
+store's `Keep` loop once an hour, and from `SetRetention` at once. A removal is
+on file before any day goes, in this order:
+
+1. `SetRetention` saves the setting. If it cannot be saved it is not in effect.
+2. `expire` reads the setting back from the file and removes nothing unless
+   the file says the period it is about to apply. Nothing is ever removed while
+   the file says for ever.
+3. It writes the entry of the removal: the days, the number of files, the
+   number of entries, the period, the account that set it, and the syslog
+   destinations that had not been sent those days. If the entry cannot be
+   written, the days stay.
+4. It writes `audit/removing`, which holds the first day that is kept.
+5. It removes the day files, whole, and then `audit/removing`.
+
+A start that finds `audit/removing` removes the days before the day it names
+and writes **Removal of days finished after a restart**. So a kill at any point
+leaves either nothing removed, or an entry that counts everything that went.
+A day is never removed in part. `PUT /api/audit/retention` is on the list of
+routes that are still served when the data volume is full (`stillAllowed`),
+because it frees room: the setting and the entry are written in the room of the
 log's reserve.
 
 **Forwarding** (`internal/rsyslog/audit.go`). `AuditForwarder` runs one sender
@@ -988,25 +1001,47 @@ midnight, since a late summary is still written into the day it belongs to).
 The places are kept in `audit-forward.json`, written by temp file and rename
 when they change, at most once a second.
 
+`Next` never waits for good. A complete line that is not an entry, and half a
+line at the end of a day that is closed, are passed over, each with one entry,
+**Line passed over, not an entry**, that gives the day, the offset and the
+length. A file named for a day after today is not read, and a place after today
+(the clock was set back) is moved to the end of the log.
+
 ```
-audit/2026-12-23.jsonl ──Next(place)──▶ sender ──RFC 5424──▶ destination
-                                          │
+audit/2026-12-23.jsonl ──Next(place)──▶ sender ──batch, FIN──▶ destination
+                                          │ ◀──────────FIN──────────┘
                           taken ──▶ audit-forward.json
 ```
 
-Syslog has no acknowledgement, so "taken" is defined by the transport. Over TCP
-a goroutine reads from the connection; a syslog server sends nothing, so the
-read returning means the connection is over. An entry counts as taken when its
-connection is still open one second after the write. When a write fails or the
-connection closes, the sender goes back to the first entry not yet counted and
-dials again, waiting 1 s, doubling to 30 s. Over UDP an entry counts when it is
-sent. The place on file is never ahead of what was counted, so a crash sends
-again and never skips: at least once, in order, duplicates told by `id`.
+Syslog has no acknowledgement, and a write that succeeded says only that the
+kernel took the bytes: they can sit in either side's buffers and go with a
+receiver that is restarted. So over TCP `deliver` sends a batch (what the log
+holds from the place on, up to 256 KiB) on a connection of its own, closes its
+sending side, and waits up to five minutes for the receiver's close (a peer
+that is gone is found sooner by TCP keep-alive). The batch
+counts as taken only when the read ends in a clean end of file and `SIOCOUTQ`
+says nothing is unacknowledged. A receiver that closes or dies with any of the
+batch unread makes the kernel answer with a reset, not a close; one that is
+gone answers nothing. In those cases, and on any error, the whole batch is sent
+again on a new connection, after 1 s, doubling to 30 s. The place on file is
+never ahead of what was counted: at least once to the receiving program, in
+order, duplicates told by `id`. What is left is an entry that program had read
+and not yet stored when it stopped, or the same of a proxy that reads for it.
+Over UDP an entry counts when it is sent.
+
+While a batch has not been taken the destination has a state, the time of its
+oldest entry not taken and the last error, which `GET /api/rsyslog` gives as
+`auditLog` and the Syslog page shows.
 
 Nothing is queued. A destination that is away for a month costs one place, and
 resumes from it; if retention removed days it had not sent, `Next` passes over
-them to the oldest day there is. A config that stops taking the log loses its
-place, and one that starts gets the end of the log as its place.
+them to the oldest day there is, and the entry of the removal names the
+destination. A config gets its place, the end of the log, in the request that
+makes it take the log (`Begin`). A sender whose config is disabled, no longer
+takes the log, or is deleted goes on for two seconds and then to the end of the
+log as it is then, for at most 30 seconds, to the address it had: the entry of
+the change is the last the destination gets. A disabled config keeps its place
+and is sent what it missed when it is enabled; the other two lose theirs.
 
 The message is `<PRI>1 <entry time> <hostname> sentinel-audit - - - <entry>`,
 where the entry is the line from the file, untouched: what the log withheld was

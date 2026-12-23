@@ -2,6 +2,7 @@ package handler
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
 // The Audit Log's retention period is a setting like the others: only an
@@ -31,6 +33,10 @@ func TestTheAuditLogsRetentionPeriod(t *testing.T) {
 		if w, _ := s.as("root", http.MethodPut, "/api/audit/retention", map[string]int{"days": days}); w.Code != http.StatusBadRequest {
 			t.Errorf("%d days: %d %s", days, w.Code, w.Body)
 		}
+	}
+	// A body that does not say is not a wish to keep the log for ever.
+	if w, _ := s.as("root", http.MethodPut, "/api/audit/retention", map[string]int{}); w.Code != http.StatusBadRequest {
+		t.Errorf("no days: %d %s", w.Code, w.Body)
 	}
 	e := s.do(http.MethodPut, "/api/audit/retention", map[string]int{"days": 365})
 	s.want(e, kindRetention, verbChange, "", "Audit log", "days: 0 → 365")
@@ -55,6 +61,9 @@ func TestTheAuditLogsRetentionPeriod(t *testing.T) {
 	removed := s.log.Page(context.Background(), audit.Query{Kinds: []string{audit.KindLog}}).Entries
 	if len(removed) != 1 || removed[0].Action != audit.ActionExpired || removed[0].Name != "2020-01-01" {
 		t.Errorf("the log says of the removal: %+v", removed)
+	}
+	if whole, _ := s.log.Get(removed[0].ID); !strings.Contains(strings.Join(changes(&whole), "\n"), "setBy: ∅ → root") {
+		t.Errorf("the removal does not say whose setting it was: %v", changes(&whole))
 	}
 }
 
@@ -126,4 +135,68 @@ func TestQuarantineSaysWhatItChanged(t *testing.T) {
 		"label: sentinel.io/quarantine=true → ∅",
 		"quarantinedBy: root → ∅",
 		"quarantinedAt: "+at+" → ∅")
+}
+
+// The review of the forwarding. An account that manages the notifications and
+// may not read the Audit Log could point a destination at itself and be sent
+// all of it.
+func TestOnlyWhoMayReadTheAuditLogSendsItOn(t *testing.T) {
+	s := newAuditServer(t)
+	s.do(http.MethodPost, "/api/roles", map[string]any{"name": "notify", "permissions": map[string]string{"notifications": "manage"}})
+	if err := s.users.Create("nt1", "longenough", auth.Role("notify"), nil); err != nil {
+		t.Fatal(err)
+	}
+	cfg := map[string]any{"name": "mine", "host": "192.0.2.5", "port": 514, "protocol": "tcp", "facility": 16, "eventTypes": []string{"audit"}, "enabled": false}
+	w, e := s.as("nt1", http.MethodPost, "/api/rsyslog", cfg)
+	if w.Code != http.StatusForbidden || e == nil || e.Status != http.StatusForbidden || e.User != "nt1" || e.Name != "mine" {
+		t.Fatalf("it makes a destination for the Audit Log: %d %s, entry %+v", w.Code, w.Body, e)
+	}
+	// What it could do before, it can do still.
+	cfg["eventTypes"], cfg["severities"] = []string{"security"}, []string{"critical"}
+	w, _ = s.as("nt1", http.MethodPost, "/api/rsyslog", cfg)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("a destination for events: %d %s", w.Code, w.Body)
+	}
+	var own struct{ ID string }
+	json.Unmarshal(w.Body.Bytes(), &own)
+	cfg["eventTypes"] = []string{"security", "audit"}
+	if w, e := s.as("nt1", http.MethodPut, "/api/rsyslog/"+own.ID, cfg); w.Code != http.StatusForbidden || e == nil {
+		t.Errorf("it adds the Audit Log to its destination: %d, entry %+v", w.Code, e)
+	}
+	// Nor does it turn one that takes the Audit Log to itself, or end it.
+	cfg["name"] = "siem"
+	w, _ = s.as("root", http.MethodPost, "/api/rsyslog", cfg)
+	var siem struct{ ID string }
+	json.Unmarshal(w.Body.Bytes(), &siem)
+	cfg["host"], cfg["eventTypes"] = "192.0.2.66", []string{"security"}
+	if w, e := s.as("nt1", http.MethodPut, "/api/rsyslog/"+siem.ID, cfg); w.Code != http.StatusForbidden || e == nil {
+		t.Errorf("it changes a destination that takes the Audit Log: %d, entry %+v", w.Code, e)
+	}
+	if w, e := s.as("nt1", http.MethodDelete, "/api/rsyslog/"+siem.ID, nil); w.Code != http.StatusForbidden || e == nil {
+		t.Errorf("it deletes a destination that takes the Audit Log: %d, entry %+v", w.Code, e)
+	}
+	if w, _ := s.as("root", http.MethodDelete, "/api/rsyslog/"+siem.ID, nil); w.Code != http.StatusNoContent {
+		t.Errorf("an administrator deletes it: %d", w.Code)
+	}
+}
+
+// A quarantine that made the cluster-wide policy and then failed, as for a
+// pod that is gone, left the policy with no entry saying it was made.
+func TestAQuarantineThatFailsSaysItMadeThePolicy(t *testing.T) {
+	s := newAuditServer(t)
+	s.typed.Resources = append(s.typed.Resources, &metav1.APIResourceList{
+		GroupVersion: "cilium.io/v2", APIResources: []metav1.APIResource{{Name: "ciliumclusterwidenetworkpolicies"}},
+	})
+	w, e := s.as("root", http.MethodPost, "/api/quarantine", map[string]string{"namespace": "shop", "pod": "gone"})
+	if w.Code != http.StatusBadRequest || e == nil || e.Status != http.StatusBadRequest {
+		t.Fatalf("a pod that is not there: %d, entry %+v", w.Code, e)
+	}
+	if got := changes(e); len(got) != 1 || got[0] != "policy: ∅ → CiliumClusterwideNetworkPolicy sentinel-quarantine" {
+		t.Errorf("the entry says of the policy: %v", got)
+	}
+	// The second time the policy is there, and nothing was made.
+	_, e = s.as("root", http.MethodPost, "/api/quarantine", map[string]string{"namespace": "shop", "pod": "gone"})
+	if e == nil || len(e.Changes) != 0 {
+		t.Errorf("the second failure: %+v", e)
+	}
 }

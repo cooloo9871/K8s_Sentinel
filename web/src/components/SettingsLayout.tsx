@@ -78,6 +78,8 @@ export interface EventFilter { eventTypes: string[]; severities: string[]; names
 
 // audit: the destination can also take the Audit Log; three types need the row.
 export function EventFilterFields({ value, onChange, audit }: { value: EventFilter; onChange: (patch: Partial<EventFilter>) => void; audit?: boolean }) {
+  // The Audit Log is sent whole: the rest is for the events.
+  const events = value.eventTypes.length === 0 || value.eventTypes.some(t => t !== 'audit')
   return (
     <>
       <Field label="Event type" className={audit ? 'col-span-4' : 'col-span-2'}>
@@ -85,6 +87,7 @@ export function EventFilterFields({ value, onChange, audit }: { value: EventFilt
           options={[{ value: 'security', label: 'Security Events' }, { value: 'admission', label: 'Admission Events' },
             ...(audit ? [{ value: 'audit', label: 'Audit Log' }] : [])]} />
       </Field>
+      {events && <>
       <Field label="Severity" className={audit ? 'col-span-2 col-start-1' : 'col-span-2'}>
         <Ticks value={value.severities} onChange={severities => onChange({ severities })}
           options={[{ value: 'warning', label: 'Warning' }, { value: 'critical', label: 'Critical' }]} />
@@ -97,6 +100,7 @@ export function EventFilterFields({ value, onChange, audit }: { value: EventFilt
         <CommaListInput names className="h-8 font-mono text-xs" placeholder="All policies"
           value={value.policies} onChange={policies => onChange({ policies })} />
       </Field>
+      </>}
     </>
   )
 }

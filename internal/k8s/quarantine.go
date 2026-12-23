@@ -245,6 +245,10 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) (was,
 	)
 	after, err := s.patchPod(ctx, namespace, pod, patch)
 	if err != nil {
+		if created {
+			// The pod is as it was, and the policy is there that was not.
+			return Quarantined{}, Quarantined{Policy: policy}, err
+		}
 		return was, now, err
 	}
 	s.invalidateAttribution()

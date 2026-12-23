@@ -9,6 +9,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
 	"github.com/cooloo9871/K8s_Sentinel/internal/rsyslog"
 )
@@ -18,9 +19,25 @@ import (
 type rsyslogStatus struct {
 	rsyslog.Config
 	Delivery *delivery.Status `json:"delivery,omitempty"`
+	// AuditLog is there when the destination has not taken the Audit Log up
+	// to its end.
+	AuditLog *rsyslog.AuditState `json:"auditLog,omitempty"`
 }
 
-func listRsyslog(store *rsyslog.Store, dispatcher *rsyslog.Dispatcher) http.HandlerFunc {
+// mayForwardAudit refuses a change to a destination that takes the Audit Log
+// from an account that may not read the Audit Log: it would be sent all of
+// it. The refusal is written down like any other.
+func mayForwardAudit(w http.ResponseWriter, r *http.Request, cfgs ...rsyslog.Config) bool {
+	for _, c := range cfgs {
+		if c.MatchesEventType(rsyslog.EventAudit) && !can(r, auth.AreaSystem, auth.LevelView) {
+			writeError(w, http.StatusForbidden, "this account's role does not allow sending the Audit Log on: it takes System")
+			return false
+		}
+	}
+	return true
+}
+
+func listRsyslog(store *rsyslog.Store, dispatcher *rsyslog.Dispatcher, forward *rsyslog.AuditForwarder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		cfgs := store.List()
 		out := make([]rsyslogStatus, len(cfgs))
@@ -29,6 +46,7 @@ func listRsyslog(store *rsyslog.Store, dispatcher *rsyslog.Dispatcher) http.Hand
 			if dispatcher != nil {
 				out[i].Delivery = dispatcher.Delivery(cfg.ID)
 			}
+			out[i].AuditLog = forward.State(cfg.ID)
 		}
 		writeJSON(w, http.StatusOK, out)
 	}
@@ -69,7 +87,7 @@ func validSyslogConfig(cfg rsyslog.Config) error {
 	return validFilters(events, cfg.Severities)
 }
 
-func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
+func createRsyslog(store *rsyslog.Store, forward *rsyslog.AuditForwarder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var cfg rsyslog.Config
 		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
@@ -82,7 +100,13 @@ func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 		}
 		cfg.ID = fmt.Sprintf("rsyslog-%d", time.Now().UnixMilli())
 		auditOf(r).target("", cfg.Name)
+		if !mayForwardAudit(w, r, cfg) {
+			return
+		}
 		auditOf(r).on(cfg.ID)
+		if cfg.MatchesEventType(rsyslog.EventAudit) {
+			forward.Begin(cfg.ID)
+		}
 		if err := store.Create(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
@@ -94,7 +118,7 @@ func createRsyslog(store *rsyslog.Store) http.HandlerFunc {
 	}
 }
 
-func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
+func updateRsyslog(store *rsyslog.Store, forward *rsyslog.AuditForwarder) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
 		var cfg rsyslog.Config
@@ -108,10 +132,17 @@ func updateRsyslog(store *rsyslog.Store) http.HandlerFunc {
 		}
 		cfg.ID = id
 		auditOf(r).on(id)
-		if old, found := store.Get(id); found {
-			auditOf(r).was(old)
-		}
 		auditOf(r).target("", cfg.Name)
+		old, found := store.Get(id)
+		if !mayForwardAudit(w, r, old, cfg) {
+			return
+		}
+		if found {
+			auditOf(r).was(old)
+			if cfg.MatchesEventType(rsyslog.EventAudit) {
+				forward.Begin(id)
+			}
+		}
 		if !store.Update(cfg) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -129,6 +160,9 @@ func deleteRsyslog(store *rsyslog.Store) http.HandlerFunc {
 		auditOf(r).on(id)
 		if old, found := store.Get(id); found {
 			auditOf(r).target("", old.Name)
+			if !mayForwardAudit(w, r, old) {
+				return
+			}
 			auditOf(r).was(old)
 		}
 		if !store.Delete(id) {

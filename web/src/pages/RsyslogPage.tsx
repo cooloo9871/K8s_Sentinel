@@ -14,6 +14,7 @@ import {
 import { rsyslogApi, type RsyslogConfig } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { formatTWTime } from '../utils/time'
 
 
 const EMPTY: Omit<RsyslogConfig, 'id'> = {
@@ -214,7 +215,11 @@ export function RsyslogPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {configs.map(cfg => (
+                {configs.map(cfg => {
+                  // The Audit Log is sent whole: the three columns are for events.
+                  const events = cfg.eventTypes.some(t => t !== 'audit')
+                  const list = (names?: string[]) => !events ? '' : names?.length ? names.join(', ') : 'All'
+                  return (
                   <TableRow key={cfg.id} className={cfg.enabled ? '' : 'opacity-60'}>
                     <TableCell className={`font-medium ${CELL_WRAP}`}>{cfg.name}</TableCell>
                     <TableCell className={`font-mono text-xs text-muted-foreground ${CELL_WRAP}`}>
@@ -222,10 +227,19 @@ export function RsyslogPage() {
                       <Badge variant="outline" className="ml-2 font-sans text-[10px] uppercase">{cfg.protocol}</Badge>
                     </TableCell>
                     <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.eventTypes.map(t => EVENT_TYPES[t] ?? t).join(', ')}</TableCell>
-                    <TableCell><SeverityBadges severities={cfg.severities} /></TableCell>
-                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.namespaces.length ? cfg.namespaces.join(', ') : 'All'}</TableCell>
-                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.policies.length ? cfg.policies.join(', ') : 'All'}</TableCell>
-                    <TableCell><StatusBadges enabled={cfg.enabled} delivery={cfg.delivery} /></TableCell>
+                    <TableCell><SeverityBadges severities={events ? cfg.severities ?? [] : []} /></TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{list(cfg.namespaces)}</TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{list(cfg.policies)}</TableCell>
+                    <TableCell>
+                      <div className="flex flex-wrap gap-1">
+                        <StatusBadges enabled={cfg.enabled} delivery={cfg.delivery} />
+                        {cfg.auditLog && (
+                          <Badge variant="destructive" className="text-[10px]" title={cfg.auditLog.error}>
+                            Audit Log behind since {formatTWTime(cfg.auditLog.behindSince)}
+                          </Badge>
+                        )}
+                      </div>
+                    </TableCell>
                     {isAdmin && (
                       <TableCell className="text-right">
                         <RowActions>
@@ -239,7 +253,8 @@ export function RsyslogPage() {
                       </TableCell>
                     )}
                   </TableRow>
-                ))}
+                  )
+                })}
               </TableBody>
             </Table>
           </CardContent>

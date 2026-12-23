@@ -36,6 +36,11 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 		auditOf(r).target(body.Namespace, body.Pod)
 		was, now, err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username)
 		if err != nil {
+			if now.Policy != "" {
+				auditOf(r).was(was)
+				auditOf(r).now(now)
+				auditOf(r).didPartOf()
+			}
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
