@@ -167,7 +167,7 @@ func TestChangePasswordIsAuditedOnSuccessAndFailure(t *testing.T) {
 			next.ServeHTTP(w, withClaims(req, "admin", auth.RoleAdmin))
 		})
 	})
-	r.With(auditMiddleware(store)).
+	r.With(auditMiddleware(store, nil)).
 		Put("/api/users/{username}/password", changePasswordHandler(users, []byte("0123456789abcdef0123456789abcdef")))
 
 	serve := func(body string) {

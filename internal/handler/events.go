@@ -20,7 +20,6 @@ func streamTetragonEvents(store *k8s.Store) http.HandlerFunc {
 		// Set SSE headers before any goroutine work to avoid header-after-write issues.
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 
 		// Send an initial comment to confirm SSE connection is live.

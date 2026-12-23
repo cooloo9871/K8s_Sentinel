@@ -33,7 +33,12 @@ func setSecurityRetention(store *security.Store) http.HandlerFunc {
 			http.Error(w, "ttlDays must be 1–90", http.StatusBadRequest)
 			return
 		}
+		a := auditOf(r)
+		a.turn()
+		a.target("", "Security events")
+		a.was(store.GetRetention())
 		store.SetRetention(cfg)
+		a.now(store.GetRetention())
 		writeJSON(w, http.StatusOK, cfg) // echo back validated cfg directly
 	}
 }
@@ -59,7 +64,12 @@ func setAdmissionRetention(store *admission.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, "ttlDays must be 1–365")
 			return
 		}
+		a := auditOf(r)
+		a.turn()
+		a.target("", "Admission events")
+		a.was(store.GetRetention())
 		store.SetRetention(cfg)
+		a.now(store.GetRetention())
 		writeJSON(w, http.StatusOK, cfg)
 	}
 }

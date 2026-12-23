@@ -4,6 +4,7 @@ import (
 	"context"
 	"io/fs"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
@@ -100,7 +101,8 @@ func main() {
 	go securityStore.Run(ctx, store)
 
 	alerts := alert.NewStore(data("alerts.json"))
-	auditStore := audit.NewStore(data("audit.json"))
+	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
+	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
 
@@ -239,10 +241,26 @@ func main() {
 		// write timeouts are deliberately not set: the event streams are
 		// long-lived by design and either one would cut them off.
 		ReadHeaderTimeout: 15 * time.Second,
+		// A connection kept open between requests is given up after this long:
+		// one that asks for nothing holds a file descriptor all the same. It
+		// does not touch a stream, which is a request still being answered.
+		IdleTimeout: 2 * time.Minute,
+	}
+	ln, err := listen(ctx, srv.Addr)
+	if err != nil {
+		log.Fatalf("listen: %v", err)
+	}
+	few := ln.(*fewListener)
+	srv.Handler, srv.ConnState = few.served(mux), few.state
+	srv.ConnContext = func(ctx context.Context, c net.Conn) context.Context {
+		if p, ok := c.(*placedConn); ok {
+			return handler.WithConn(ctx, p)
+		}
+		return ctx
 	}
 	go func() {
 		log.Printf("starting sentinel on :8080")
-		if err := srv.ListenAndServe(); err != nil && err != http.ErrServerClosed {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			log.Fatalf("listen: %v", err)
 		}
 	}()
@@ -254,6 +272,8 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 	}
+	// What the audit log has counted and not yet written.
+	auditStore.Flush()
 	log.Printf("shutdown complete")
 }
 

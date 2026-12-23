@@ -44,7 +44,7 @@ export function FilterPopover({ sections, label = 'Filter' }: {
           {active > 0 && <span className="ml-1.5 size-1.5 rounded-full bg-primary" />}
         </Button>
       </PopoverTrigger>
-      <PopoverContent className="w-56 p-1">
+      <PopoverContent className="max-h-(--radix-popover-content-available-height) w-56 overflow-y-auto p-1">
         {sections.map((s, i) => (
           <div key={s.label} className={i > 0 ? 'mt-1 border-t pt-1' : undefined}>
             <p className="px-2 py-1 text-[11px] font-medium uppercase tracking-wide text-muted-foreground">

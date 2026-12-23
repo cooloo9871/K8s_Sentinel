@@ -33,7 +33,9 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 		if refuseOutside(w, r, body.Namespace) {
 			return
 		}
+		auditOf(r).target(body.Namespace, body.Pod)
 		if err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username); err != nil {
+			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -47,7 +49,9 @@ func releasePod(store *k8s.Store) http.HandlerFunc {
 		if refuseOutside(w, r, ns) {
 			return
 		}
+		auditOf(r).target(ns, pod)
 		if err := store.Release(r.Context(), ns, pod); err != nil {
+			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}

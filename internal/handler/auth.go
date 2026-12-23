@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -67,6 +68,24 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 			if def, ok := roles.Get(u.Role); ok {
 				claims.Perms = def.Permissions
 			}
+			// Whoever does not administer the cluster shares so many places
+			// with the others who do not: see Conn. The refusal waits a
+			// moment, or a client that asks again at once keeps the server
+			// busy refusing it; meanwhile its connection is the first to be
+			// closed to make room.
+			c := ConnOf(r.Context())
+			if c != nil && !(len(u.Namespaces) == 0 && claims.Perms.Can(auth.AreaSystem, auth.LevelManage)) && !c.Ordinary() {
+				select {
+				case <-time.After(time.Second):
+				case <-r.Context().Done():
+				}
+				writeError(w, http.StatusServiceUnavailable, tooManyOrdinary)
+				return
+			}
+			if c != nil && !c.Serve(claims.Username) {
+				writeError(w, http.StatusTooManyRequests, tooManyUnderWay)
+				return
+			}
 			ctx := context.WithValue(r.Context(), claimsKey, claims)
 			next.ServeHTTP(w, r.WithContext(ctx))
 		})
@@ -96,6 +115,8 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			return
 		}
 		action, source := "Sign in", ""
+		detail := &auditRec{}
+		defer detail.left()
 		u, ok := users.Authenticate(body.Username, body.Password)
 		// A name that is a local account's is that account's alone: it is not
 		// tried against Active Directory, where another could answer to it.
@@ -103,15 +124,15 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			action, source = "Sign in (Active Directory)", auth.SourceDirectory
 			var status int
 			var refusal string
-			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password); status != http.StatusOK {
-				recordLogin(auditStore, action, source, body.Username, ip, status)
+			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password, detail); status != http.StatusOK {
+				recordLogin(auditStore, action, source, body.Username, ip, status, refusal, detail)
 				http.Error(w, refusal, status)
 				return
 			}
 			ok = true
 		}
 		if !ok {
-			recordLogin(auditStore, action, source, body.Username, ip, http.StatusUnauthorized)
+			recordLogin(auditStore, action, source, body.Username, ip, http.StatusUnauthorized, "invalid credentials", detail)
 			http.Error(w, "invalid credentials", http.StatusUnauthorized)
 			return
 		}
@@ -131,7 +152,8 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			SameSite: http.SameSiteStrictMode,
 			MaxAge:   users.GetSessionTTL(),
 		})
-		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK)
+		recordLogin(auditStore, action, source, u.Username, ip, http.StatusOK, "", detail)
+		takenAway.set(takenAway.password, u.Username, false)
 		writeJSON(w, http.StatusOK, map[string]any{
 			"username":           u.Username,
 			"role":               u.Role,
@@ -145,20 +167,30 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 // recordLogin logs a sign-in attempt: the account it was for, the source IP as
 // the target, and the outcome as the status (200 ok, 401 wrong credentials, and
 // through Active Directory 403 in no mapped group, 503 not reachable). Failed attempts are the point — the log answers "who tried to
-// sign in as whom, from where". The password is never recorded.
-func recordLogin(store *audit.Store, action, source, username, ip string, status int) {
+// sign in as whom, from where". The password is never recorded. A sign-in
+// through Active Directory can change the account, by what its groups give it
+// now: detail has it as it was and as it is.
+func recordLogin(store *audit.Store, action, source, username, ip string, status int, reason string, detail *auditRec) {
+	defer detail.left()
 	if store == nil {
 		return
 	}
-	store.Record(audit.Entry{
+	e := audit.Entry{
 		User:   username,
 		Source: source,
 		Action: action,
+		Kind:   kindSession,
+		Verb:   verbSignIn,
 		Target: ip,
+		IP:     ip,
 		Method: http.MethodPost,
 		Path:   "/api/auth/login",
 		Status: status,
-	})
+		Reason: reason,
+	}
+	describeChange(&e, detail, auditKinds[kindSession])
+	e.Verb = verbSignIn
+	store.Record(e)
 }
 
 // clientIP is the source the login limiter keys on. By default it is the
@@ -203,12 +235,15 @@ func setSessionTTLHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "sessionTTL must be a positive integer (seconds)", http.StatusBadRequest)
 			return
 		}
+		auditOf(r).turn()
+		auditOf(r).was(map[string]int{"sessionTTL": users.GetSessionTTL()})
 		users.SetSessionTTL(body.SessionTTL)
+		auditOf(r).now(map[string]int{"sessionTTL": users.GetSessionTTL()})
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
 
-func logoutHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
+func logoutHandler(users *auth.UserStore, secret []byte, auditStore *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// The cookie is parsed here rather than read from the request context,
 		// because this route is deliberately public — so that logging out works
@@ -219,7 +254,22 @@ func logoutHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
 		if c, err := r.Cookie("sentinel_token"); err == nil {
 			if claims, err := auth.ParseToken(secret, c.Value); err == nil &&
 				claims.ID != "" && claims.ExpiresAt != nil {
+				ended := !users.IsTokenRevoked(claims.ID)
 				users.RevokeToken(claims.ID, claims.ExpiresAt.Time)
+				inFlight.ended(claims.Username, claims.ID)
+				// Only a session that was still good is one that was ended.
+				if auditStore != nil && ended {
+					ip := clientIP(r)
+					// Which kind of account it is, is not in the token.
+					source := claims.Source
+					if u, ok := users.Get(claims.Username); ok {
+						source = u.Source
+					}
+					auditStore.Record(audit.Entry{
+						User: claims.Username, Source: source, Action: "Sign out", Kind: kindSession, Verb: verbSignOut,
+						Target: ip, IP: ip, Method: http.MethodPost, Path: "/api/auth/logout", Status: http.StatusNoContent,
+					})
+				}
 			}
 		}
 		http.SetCookie(w, &http.Cookie{
@@ -314,6 +364,13 @@ func lastFullAdmin(users *auth.UserStore, username string) bool {
 	return n == 1
 }
 
+// anAdminIsKept is held from looking whether an account is the last such one
+// until what would take that from it is done. The accounts have a turn each,
+// so two administrators removing each other at the same moment wait for
+// nobody; without this each would find the other still there, and both would
+// go.
+var anAdminIsKept sync.Mutex
+
 const lastAdminRefusal = "this is the last account with the admin role and the whole cluster; give another account that first"
 
 func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
@@ -334,6 +391,75 @@ func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
 			resp = append(resp, userResp{Username: u.Username, Role: u.Role, Namespaces: nonNil(u.Namespaces), CreatedAt: u.CreatedAt, Source: u.Source, Assigned: u.Assigned})
 		}
 		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+// auditUser says which account a request is about, and gives the account as
+// it stands to one side of the entry: was, before the change, or now, after.
+// takenAway is what has been taken from each account and cannot be taken
+// again until it has been given back. An administrator's deleting an account,
+// taking from it every role that manages something, and setting its password
+// are how an account that is misused is stopped, and they are never refused
+// for the log's sake: not at the ceiling of all accounts, and not when
+// administrators together have written more than they may (see takesAway),
+// which other administrators can bring about. What bounds them instead is
+// that each can be done to an account only once before something that is
+// limited is done to it: an account is created before it is deleted, is given
+// a role that manages something before that is taken from it, and signs in
+// before its password is set to any purpose (nobody is signed in to an
+// account that has not signed in since it was made, or since its password
+// was last set). Whatever else these three routes do (give a role, take one
+// that managed nothing, set a password a second time) needs room in the log
+// like any change of an administrator's.
+//
+// It is kept in memory: after a restart each can be done once more.
+var takenAway = &takenOnce{role: map[string]bool{}, password: map[string]bool{}}
+
+type takenOnce struct {
+	mu             sync.Mutex
+	role, password map[string]bool
+}
+
+func (t *takenOnce) is(what map[string]bool, account string) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return what[strings.ToLower(account)]
+}
+
+func (t *takenOnce) set(what map[string]bool, account string, taken bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	if taken {
+		what[strings.ToLower(account)] = true
+	} else {
+		delete(what, strings.ToLower(account))
+	}
+}
+
+// manages says whether a role lets an account change anything.
+func manages(roles *auth.RoleStore, role auth.Role) bool {
+	def, _ := roles.Get(role)
+	for _, level := range def.Permissions {
+		if level == auth.LevelManage {
+			return true
+		}
+	}
+	return false
+}
+
+// refusedRoom answers a request for whose entry there is no room.
+func refusedRoom(w http.ResponseWriter, refusal *logRefusal) bool {
+	if refusal != nil {
+		writeError(w, refusal.status, refusal.message)
+	}
+	return refusal != nil
+}
+
+func auditUser(r *http.Request, users *auth.UserStore, username string, side func(*auditRec, any)) {
+	a := auditOf(r)
+	a.target("", username)
+	if u, ok := users.Get(username); ok {
+		side(a, u)
 	}
 }
 
@@ -369,13 +495,21 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *a
 			return
 		}
 		if fromDirectory {
-			addDirectoryUser(w, users, settings, directory, body.Username, body.Role, namespaces)
+			addDirectoryUser(w, r, users, roles, settings, directory, body.Username, body.Role, namespaces)
 			return
 		}
-		if err := users.Create(body.Username, body.Password, body.Role, namespaces); err != nil {
+		auditOf(r).target("", body.Username)
+		if !onRole(roles, body.Role, func() { err = users.Create(body.Username, body.Password, body.Role, namespaces) }) {
+			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
+			return
+		}
+		if err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		// Nobody has signed in to it yet: see takenAway.
+		takenAway.set(takenAway.password, body.Username, true)
+		auditUser(r, users, body.Username, (*auditRec).now)
 		w.WriteHeader(http.StatusCreated)
 	}
 }
@@ -403,6 +537,9 @@ func setUserNamespacesHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if len(namespaces) > 0 && lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
@@ -411,6 +548,9 @@ func setUserNamespacesHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		// Its streams were opened with the namespaces it had.
+		liveStreams.ended(username, "")
+		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -434,14 +574,35 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		before, _ := users.Get(username)
+		demotes := manages(roles, before.Role) && !manages(roles, body.Role)
+		if refusedRoom(w, auditOf(r).takes(demotes && !takenAway.is(takenAway.role, username))) {
+			return
+		}
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if body.Role != auth.RoleAdmin && lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
 		}
-		if !users.SetRole(username, body.Role) {
+		found := false
+		if !onRole(roles, body.Role, func() { found = users.SetRole(username, body.Role) }) {
+			http.Error(w, fmt.Sprintf("there is no role named %q", body.Role), http.StatusBadRequest)
+			return
+		}
+		if !found {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		// Its streams were opened with the role it had.
+		liveStreams.ended(username, "")
+		if demotes {
+			takenAway.set(takenAway.role, username, true)
+		} else if manages(roles, body.Role) {
+			takenAway.set(takenAway.role, username, false)
+		}
+		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -453,6 +614,9 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "cannot delete yourself", http.StatusBadRequest)
 			return
 		}
+		auditUser(r, users, username, (*auditRec).was)
+		anAdminIsKept.Lock()
+		defer anAdminIsKept.Unlock()
 		if lastFullAdmin(users, username) {
 			http.Error(w, lastAdminRefusal, http.StatusConflict)
 			return
@@ -461,20 +625,34 @@ func deleteUserHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		takenAway.set(takenAway.role, username, false)
+		takenAway.set(takenAway.password, username, false)
+		// Its sessions are over, and so is whatever they were still sending.
+		inFlight.ended(username, "")
 		w.WriteHeader(http.StatusNoContent)
 	}
+}
+
+// How many current passwords are checked at once: see changePasswordHandler.
+var proving = make(chan struct{}, 2)
+
+// ownOrAdministered lets through a change of the account's own password, and
+// of another's by whoever manages the accounts of the whole cluster: anyone
+// else could otherwise take over any account.
+func ownOrAdministered(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if claimsFromCtx(r).Username != chi.URLParam(r, "username") && !administers(r) {
+			http.Error(w, "forbidden", http.StatusForbidden)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
 }
 
 func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		claims := claimsFromCtx(r)
 		username := chi.URLParam(r, "username")
-		// Another account's password is for whoever manages the accounts of the
-		// whole cluster to set: anyone else could otherwise take over any account.
-		if claims.Username != username && (!can(r, auth.AreaSystem, auth.LevelManage) || len(claims.Namespaces) > 0) {
-			http.Error(w, "forbidden", http.StatusForbidden)
-			return
-		}
 		if refuseDirectoryAccount(w, users, username) {
 			return
 		}
@@ -494,10 +672,25 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 		// bootstrap password, which is public knowledge anyway, so asking for
 		// it again protects nothing.
 		if claims.Username == username && !users.RequiresPasswordChange(username) {
-			if _, ok := users.Authenticate(username, body.CurrentPassword); !ok {
+			// The check costs a hash, so few are made at once, and it is made
+			// before the account's turn is taken: one that fails holds up
+			// nobody's change.
+			select {
+			case proving <- struct{}{}:
+			case <-r.Context().Done():
+				http.Error(w, "the request was given up", http.StatusServiceUnavailable)
+				return
+			}
+			_, ok := users.Authenticate(username, body.CurrentPassword)
+			<-proving
+			if !ok {
 				http.Error(w, "current password is incorrect", http.StatusForbidden)
 				return
 			}
+		}
+		auditUser(r, users, username, (*auditRec).was)
+		if refusedRoom(w, auditOf(r).takes(!takenAway.is(takenAway.password, username))) {
+			return
 		}
 		if err := users.ChangePassword(username, body.Password); err != nil {
 			status := http.StatusBadRequest
@@ -507,8 +700,15 @@ func changePasswordHandler(users *auth.UserStore, secret []byte) http.HandlerFun
 			http.Error(w, err.Error(), status)
 			return
 		}
-		// The change ends every session of that account, this one included when
-		// it is the user's own, so they are given a new one.
+		if auditOf(r).room != nil {
+			takenAway.set(takenAway.password, username, true)
+		}
+		auditUser(r, users, username, (*auditRec).now)
+		// The change ends every session of that account, and with them the
+		// requests they were still sending: see flights.ended.
+		inFlight.ended(username, "")
+		// This one is ended too when it is the user's own, so they are given a
+		// new one.
 		if claims.Username == username {
 			if u, ok := users.Get(username); ok {
 				ttl := users.GetSessionTTL()

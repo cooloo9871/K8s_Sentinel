@@ -1,11 +1,14 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"log"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -66,6 +69,7 @@ func New(cfg Config) http.Handler {
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
 	// Before the access logger, so the token never reaches the log.
 	r.Use(liftWebhookToken)
+	r.Use(unreadBodies)
 	r.Use(securityHeaders)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
@@ -79,28 +83,31 @@ func New(cfg Config) http.Handler {
 
 	// Public auth
 	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
-	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret))
+	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret, cfg.Audit))
+
+	// The routes with logGate among their checks; filled in once they are all
+	// there. See auditMiddleware.
+	gated := map[string]bool{}
 
 	// Authenticated routes
 	r.Group(func(r chi.Router) {
 		r.Use(authMiddleware(cfg.Secret, cfg.Users, cfg.Roles))
+		// Records every state-changing request behind the session (skips GET),
+		// what a role or a namespace limit refuses included.
+		r.Use(auditMiddleware(cfg.Audit, gated))
 		// A user who must change their password can reach only /me and their own
 		// password change until they do.
 		r.Use(mustChangeGate(cfg.Users))
 		// No request a signed-in user sends is anywhere near this size.
 		r.Use(middleware.RequestSize(4 << 20))
 
-		// Records every state-changing request it sits in front of (skips GET).
-		// It goes after the permission check, so what a role refuses is not
-		// written down as something that was attempted on the cluster.
-		audited := auditMiddleware(cfg.Audit)
 		view, manage := auth.LevelView, auth.LevelManage
 
 		// Open to every signed-in account: who it is, its own password, and what
 		// the forms need to offer choices. Each of these answers with what is in
 		// the account's namespaces; see scope.go.
 		r.Get("/api/auth/me", meHandler(cfg.Users))
-		r.With(audited).Put("/api/users/{username}/password", changePasswordHandler(cfg.Users, cfg.Secret))
+		r.With(ownOrAdministered, logGate).Put("/api/users/{username}/password", changePasswordHandler(cfg.Users, cfg.Secret))
 		r.Get("/api/namespaces", listNamespaces(cfg.Store))
 		r.Get("/api/pods/{namespace}/{pod}/labels", getPodLabels(cfg.Store))
 		r.Post("/api/selector-preview", selectorPreview(cfg.Store))
@@ -116,15 +123,18 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/discovery/profiles", getDiscoveryProfiles(cfg.Store))
 			r.With(clusterWide).Get("/api/mode", getMode(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaTracing, manage), audited)
-				r.Post("/api/policies", createPolicy(cfg.Store))
-				r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
-				r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
-				r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
-				r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
-				r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
+				r.Use(need(auth.AreaTracing, manage))
 				r.Group(func(r chi.Router) {
-					r.Use(clusterWide)
+					r.Use(logGate)
+					r.Post("/api/policies", createPolicy(cfg.Store))
+					r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
+					r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
+					r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
+					r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
+					r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
+				})
+				r.Group(func(r chi.Router) {
+					r.Use(clusterWide, logGate)
 					r.Put("/api/mode", setMode(cfg.Store))
 				})
 			})
@@ -137,7 +147,7 @@ func New(cfg Config) http.Handler {
 			r.Use(needAny(perm{auth.AreaTracing, view}, perm{auth.AreaNetwork, view}, perm{auth.AreaAdmission, view}))
 			r.Get("/api/templates", listTemplates(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide, audited)
+				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide, logGate)
 				r.Post("/api/templates", createTemplate(cfg.Store))
 				r.Put("/api/templates/{id}", updateTemplate(cfg.Store))
 				r.Delete("/api/templates/{id}", deleteTemplate(cfg.Store))
@@ -151,11 +161,11 @@ func New(cfg Config) http.Handler {
 			// whole: a connection has two ends, and the far one is seldom its own.
 			r.Get("/api/network-topology", getNetworkTopology(cfg.Store))
 			r.Get("/api/cilium/status", getCiliumStatus(cfg.Store))
-			r.Get("/api/cilium/flows/stream", streamCiliumFlows(cfg.Store))
+			r.Get("/api/cilium/flows/stream", liveStream(cfg.Users, streamCiliumFlows(cfg.Store)))
 			r.Get("/api/cnp", listCNP(cfg.Store))
 			r.Get("/api/cnp/{name}", getCNP(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaNetwork, manage), audited)
+				r.Use(need(auth.AreaNetwork, manage), logGate)
 				r.Post("/api/cnp", applyCNP(cfg.Store))
 				r.Put("/api/cnp/{name}", applyCNP(cfg.Store))
 				r.Delete("/api/cnp/{name}", deleteCNP(cfg.Store))
@@ -171,7 +181,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/vap-bindings", listVAPBindings(cfg.Store))
 			r.Get("/api/vap-bindings/{name}", getVAPBinding(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaAdmission, manage), audited)
+				r.Use(need(auth.AreaAdmission, manage), logGate)
 				r.Post("/api/vap", applyVAP(cfg.Store, cfg.VulnGate.Refresh))
 				r.Put("/api/vap/{name}", applyVAP(cfg.Store, cfg.VulnGate.Refresh))
 				r.Delete("/api/vap/{name}", deleteVAP(cfg.Store))
@@ -186,7 +196,7 @@ func New(cfg Config) http.Handler {
 			r.Use(need(auth.AreaQuarantine, view))
 			r.Get("/api/quarantine", listQuarantined(cfg.Store))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaQuarantine, manage), audited)
+				r.Use(need(auth.AreaQuarantine, manage), logGate)
 				r.Post("/api/quarantine", quarantinePod(cfg.Store))
 				r.Delete("/api/quarantine/{namespace}/{pod}", releasePod(cfg.Store))
 			})
@@ -195,11 +205,11 @@ func New(cfg Config) http.Handler {
 		// Events, and whether they are arriving.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaEvents, view))
-			r.Get("/api/events/stream", streamTetragonEvents(cfg.Store))
+			r.Get("/api/events/stream", liveStream(cfg.Users, streamTetragonEvents(cfg.Store)))
 			r.Get("/api/admission-events", listAdmissionEvents(cfg.Admission))
-			r.Get("/api/admission-events/stream", streamAdmissionEvents(cfg.Admission))
+			r.Get("/api/admission-events/stream", liveStream(cfg.Users, streamAdmissionEvents(cfg.Admission)))
 			r.Get("/api/security-events", listSecurityEvents(cfg.Security))
-			r.Get("/api/security-events/stream", streamSecurityEvents(cfg.Security))
+			r.Get("/api/security-events/stream", liveStream(cfg.Users, streamSecurityEvents(cfg.Security)))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))
@@ -227,12 +237,12 @@ func New(cfg Config) http.Handler {
 				r.Get("/api/registries/{id}/images", registryImages(cfg.Registries, cfg.RegistryScans))
 				r.Get("/api/registries/{id}/findings", registryFindings(cfg.RegistryScans))
 				r.Group(func(r chi.Router) {
-					r.Use(need(auth.AreaVulnerabilities, manage), audited)
+					r.Use(need(auth.AreaVulnerabilities, manage), logGate)
 					r.Post("/api/registries", createRegistry(cfg.Registries, cfg.RegistryScans))
 					r.Post("/api/registries/test", testRegistry(cfg.Registries))
 					r.Put("/api/registries/{id}", updateRegistry(cfg.Registries, cfg.RegistryScans))
 					r.Delete("/api/registries/{id}", deleteRegistry(cfg.Registries, cfg.RegistryScans))
-					r.Post("/api/registries/{id}/scan", scanRegistry(cfg.RegistryScans))
+					r.Post("/api/registries/{id}/scan", scanRegistry(cfg.Registries, cfg.RegistryScans))
 				})
 			})
 		})
@@ -243,7 +253,7 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/alerts", listAlerts(cfg.Alerts, cfg.Dispatcher))
 			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog, cfg.RsyslogDispatch))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaNotifications, manage), audited)
+				r.Use(need(auth.AreaNotifications, manage), logGate)
 				r.Post("/api/alerts/test", testAlert(cfg.Dispatcher))
 				r.Post("/api/alerts", createAlert(cfg.Alerts))
 				r.Put("/api/alerts/{id}", updateAlert(cfg.Alerts))
@@ -259,13 +269,14 @@ func New(cfg Config) http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(clusterWide, need(auth.AreaSystem, view))
 			r.Get("/api/audit", listAudit(cfg.Audit))
+			r.Get("/api/audit/export", exportAudit(cfg.Audit))
 			r.Get("/api/users", listUsersHandler(cfg.Users))
 			r.Get("/api/roles", listRolesHandler(cfg.Roles, cfg.Users))
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
 			r.Get("/api/settings/internal-networks", getInternalNetworks(cfg.Store))
 			r.Get("/api/settings/directory", getDirectorySettings(cfg.DirectorySettings))
 			r.Group(func(r chi.Router) {
-				r.Use(need(auth.AreaSystem, manage), audited)
+				r.Use(need(auth.AreaSystem, manage), logGate)
 				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles, cfg.DirectorySettings, cfg.Directory))
 				r.Put("/api/users/{username}/namespaces", setUserNamespacesHandler(cfg.Users))
 				r.Put("/api/users/{username}/role", setUserRoleHandler(cfg.Users, cfg.Roles))
@@ -283,6 +294,9 @@ func New(cfg Config) http.Handler {
 			})
 		})
 	})
+	for route := range gatedRoutes(r) {
+		gated[route] = true
+	}
 
 	return r
 }
@@ -319,6 +333,138 @@ func sameOriginWrites(next http.Handler) http.Handler {
 			}
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+// Conn is the connection a request arrived on, as the server that accepted it
+// knows it. Serve tells it whose request is under way, and is false when that
+// account has as many under way as it may: the server never closes those to
+// make room for a new connection, so there are only so many.
+//
+// Stream tells it that the request is an event stream, which stays under way
+// until the page that shows it is closed, and is false when there are as many
+// of those as there may be.
+//
+// Ordinary tells it that the request is of an account that does not
+// administer the cluster, and is false when those accounts together have as
+// many under way as they may: the rest of the places are for the health
+// probes, for signing in, and for an administrator.
+type Conn interface {
+	Serve(account string) bool
+	Stream() bool
+	Ordinary() bool
+}
+
+// apiServer is whose request it is when the cluster's API server sends its
+// audit events with the token it was given: no account, and not nobody.
+const apiServer = "\x00kube-apiserver"
+
+type connKey struct{}
+
+// WithConn is for the server's http.Server.ConnContext.
+func WithConn(ctx context.Context, c Conn) context.Context {
+	return context.WithValue(ctx, connKey{}, c)
+}
+
+func ConnOf(ctx context.Context) Conn {
+	c, _ := ctx.Value(connKey{}).(Conn)
+	return c
+}
+
+const tooManyStreams = "Too many pages are open on Sentinel, by all accounts together, for another to be kept up to date as things happen. Close the pages that are not in use."
+
+// liveStreams is the event streams that are open, by account. A stream is a
+// request that stays under way, so what ends an account's sessions has to end
+// its streams as well: one that was open when the account was deleted would
+// go on receiving events, and holding its connection, until its page closed.
+// So would one opened with a role or with namespaces the account no longer
+// has. A page whose stream ends opens it again, with the session it has now.
+var liveStreams = &streams{of: map[string]map[*stream]struct{}{}}
+
+type stream struct {
+	session string
+	end     func()
+}
+
+type streams struct {
+	mu sync.Mutex
+	of map[string]map[*stream]struct{}
+}
+
+// ended ends the streams of a session, and with "" of every session of the
+// account.
+func (s *streams) ended(user, session string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for st := range s.of[user] {
+		if session == "" || st.session == session {
+			st.end()
+		}
+	}
+}
+
+// liveStream goes in front of an event stream's handler.
+func liveStream(users *auth.UserStore, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c := ConnOf(r.Context()); c != nil && !c.Stream() {
+			writeError(w, http.StatusServiceUnavailable, tooManyStreams)
+			return
+		}
+		// The connection goes with the stream, and its place with it.
+		w.Header().Set("Connection", "close")
+		ctx, end := context.WithCancel(r.Context())
+		defer end()
+		user, st := usernameFromCtx(r), &stream{end: end}
+		if c := claimsFromCtx(r); c != nil {
+			st.session = c.ID
+		}
+		liveStreams.mu.Lock()
+		if liveStreams.of[user] == nil {
+			liveStreams.of[user] = map[*stream]struct{}{}
+		}
+		liveStreams.of[user][st] = struct{}{}
+		liveStreams.mu.Unlock()
+		defer func() {
+			liveStreams.mu.Lock()
+			if delete(liveStreams.of[user], st); len(liveStreams.of[user]) == 0 {
+				delete(liveStreams.of, user)
+			}
+			liveStreams.mu.Unlock()
+		}()
+		// The session was found good before the stream was listed here. If
+		// it ended in between, nothing has ended the stream: so look again.
+		if c := claimsFromCtx(r); c != nil && !stillAs(users, c) {
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		next(w, r.WithContext(ctx))
+	}
+}
+
+// stillAs says whether a session is still good, for the same role and
+// namespaces as when its request was let in.
+func stillAs(users *auth.UserStore, c *auth.Claims) bool {
+	u, ok := users.Get(c.Username)
+	return ok && !users.IsTokenRevoked(c.ID) && !(c.IssuedAt != nil && c.IssuedAt.Unix() < u.PasswordChangedAt) &&
+		u.Role == c.Role && slices.Equal(u.Namespaces, c.Namespaces)
+}
+
+const tooManyOrdinary = "Sentinel has as many requests under way as it serves at once. Try again shortly."
+
+const tooManyUnderWay = "This account has too many requests under way at once. Close the pages that are not in use, or try again shortly."
+
+// unreadBodies gives what is left of a request's body, once the request has
+// been answered, two seconds to arrive. The server reads the rest of a short
+// body before it sends the answer, to keep the connection for the next
+// request, and without this it waits for a body that is never sent for as
+// long as the connection stays open: the answer is not sent, and the
+// connection is held, by anyone, signed in or not.
+func unreadBodies(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		next.ServeHTTP(w, r)
+		if r.ContentLength != 0 && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(2 * time.Second))
+		}
 	})
 }
 

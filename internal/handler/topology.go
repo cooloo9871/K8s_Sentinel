@@ -266,6 +266,9 @@ func setInternalNetworks(k8sStore *k8s.Store) http.HandlerFunc {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
+		a := auditOf(r)
+		a.turn()
+		a.was(map[string]any{"networks": k8sStore.InternalNetworks()})
 		saved, err := k8sStore.SetInternalNetworks(body.Networks)
 		if errors.Is(err, k8s.ErrInvalidInternalNetworks) {
 			http.Error(w, err.Error(), http.StatusBadRequest)
@@ -275,6 +278,7 @@ func setInternalNetworks(k8sStore *k8s.Store) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		a.now(map[string]any{"networks": saved})
 		writeJSON(w, http.StatusOK, map[string]any{"networks": saved})
 	}
 }
@@ -296,10 +300,15 @@ func setTopologyHistoryConfig(k8sStore *k8s.Store) http.HandlerFunc {
 			http.Error(w, fmt.Sprintf("days must be %d–%d", k8s.TopoHistoryMinDays, k8s.TopoHistoryMaxDays), http.StatusBadRequest)
 			return
 		}
+		a := auditOf(r)
+		a.turn()
+		a.target("", "Topology history")
+		a.was(k8sStore.TopologyHistoryConfig())
 		if err := k8sStore.SetTopologyHistoryConfig(cfg); err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
+		a.now(k8sStore.TopologyHistoryConfig())
 		writeJSON(w, http.StatusOK, cfg)
 	}
 }

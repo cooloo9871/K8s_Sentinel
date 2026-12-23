@@ -34,10 +34,31 @@ func setMode(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": "Only Monitoring can be set for all policies at once. Set Protect on each policy."})
 			return
 		}
+		auditOf(r).turn()
+		// Which policies this changes: the ones that were not in Monitoring.
+		was, now := map[string]string{}, map[string]string{}
+		if records, err := store.List(r.Context()); err == nil {
+			for _, p := range records {
+				if p.Mode == req.Mode {
+					continue
+				}
+				key := p.Name
+				if p.Namespace != "" {
+					key = p.Namespace + "/" + p.Name
+				}
+				was[key], now[key] = p.Mode, req.Mode
+			}
+		}
 		if err := store.StopEnforcing(r.Context()); err != nil {
+			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to set mode"})
 			return
 		}
+		// The fields are policy names: one called detect-secret-access is not
+		// a secret.
+		auditOf(r).names()
+		auditOf(r).was(was)
+		auditOf(r).now(now)
 		writeJSON(w, http.StatusOK, map[string]string{"mode": req.Mode})
 	}
 }

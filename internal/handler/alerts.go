@@ -96,10 +96,13 @@ func createAlert(store *alert.Store) http.HandlerFunc {
 			return
 		}
 		rule.ID = fmt.Sprintf("alert-%d", time.Now().UnixMilli())
+		auditOf(r).target("", rule.Name)
+		auditOf(r).on(rule.ID)
 		if err := store.Create(rule); err != nil {
 			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
+		auditOf(r).now(rule)
 		writeJSON(w, http.StatusCreated, rule)
 	}
 }
@@ -117,10 +120,16 @@ func updateAlert(store *alert.Store) http.HandlerFunc {
 			return
 		}
 		rule.ID = id
+		auditOf(r).on(id)
+		if old, found := store.Get(id); found {
+			auditOf(r).was(old)
+		}
+		auditOf(r).target("", rule.Name)
 		if !store.Update(rule) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
 		}
+		auditOf(r).now(rule)
 		writeJSON(w, http.StatusOK, rule)
 	}
 }
@@ -128,6 +137,11 @@ func updateAlert(store *alert.Store) http.HandlerFunc {
 func deleteAlert(store *alert.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
+		auditOf(r).on(id)
+		if old, found := store.Get(id); found {
+			auditOf(r).target("", old.Name)
+			auditOf(r).was(old)
+		}
 		if !store.Delete(id) {
 			http.Error(w, "not found", http.StatusNotFound)
 			return
@@ -149,6 +163,8 @@ func testAlert(disp *alert.Dispatcher) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
+		auditOf(r).now(body)
+		auditOf(r).reachesOut()
 		if err := disp.SendTest(body.WebhookURL); err != nil {
 			http.Error(w, err.Error(), http.StatusBadGateway)
 			return

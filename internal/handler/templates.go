@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 	"net/http"
 
@@ -47,6 +48,16 @@ func fileTemplate(w http.ResponseWriter, r *http.Request, t *k8s.CustomTemplate)
 	return true
 }
 
+// auditTemplate is a template as the log records it: its YAML read as the
+// manifest it is, so a change to it is named by the field that changed.
+func auditTemplate(t k8s.CustomTemplate) any {
+	tree := audit.Tree(t).(map[string]any)
+	if manifest := audit.Manifest(t.YAML); manifest != nil {
+		tree["yaml"] = manifest
+	}
+	return tree
+}
+
 func createTemplate(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var t k8s.CustomTemplate
@@ -61,10 +72,13 @@ func createTemplate(store *k8s.Store) http.HandlerFunc {
 		if !fileTemplate(w, r, &t) {
 			return
 		}
+		auditOf(r).target("", t.Name)
+		auditOf(r).on(t.ID)
 		if !store.Templates.Add(t) {
 			writeJSON(w, http.StatusConflict, map[string]string{"error": "a template with this id already exists"})
 			return
 		}
+		auditOf(r).now(auditTemplate(t))
 		writeJSON(w, http.StatusCreated, t)
 	}
 }
@@ -78,12 +92,14 @@ func updateTemplate(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		t.ID = id
+		auditOf(r).on(id)
 		// Both what it is and what it would become are the account's to manage.
 		old, found := store.Templates.Get(id)
 		if !found {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "template not found"})
 			return
 		}
+		auditOf(r).target("", old.Name)
 		if !can(r, templateArea[old.Category], auth.LevelManage) {
 			writeError(w, http.StatusForbidden, "your role does not manage this kind of policy")
 			return
@@ -95,6 +111,9 @@ func updateTemplate(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusNotFound, map[string]string{"error": "template not found"})
 			return
 		}
+		auditOf(r).target("", t.Name)
+		auditOf(r).was(auditTemplate(old))
+		auditOf(r).now(auditTemplate(t))
 		writeJSON(w, http.StatusOK, t)
 	}
 }
@@ -102,7 +121,13 @@ func updateTemplate(store *k8s.Store) http.HandlerFunc {
 func deleteTemplate(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		id := chi.URLParam(r, "id")
-		if old, found := store.Templates.Get(id); found && !can(r, templateArea[old.Category], auth.LevelManage) {
+		auditOf(r).on(id)
+		old, found := store.Templates.Get(id)
+		if found {
+			auditOf(r).target("", old.Name)
+			auditOf(r).was(auditTemplate(old))
+		}
+		if found && !can(r, templateArea[old.Category], auth.LevelManage) {
 			writeError(w, http.StatusForbidden, "your role does not manage this kind of policy")
 			return
 		}
