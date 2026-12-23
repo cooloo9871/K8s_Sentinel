@@ -36,6 +36,7 @@ import (
 type auditServer struct {
 	t        *testing.T
 	h        http.Handler
+	typed    *k8sfake.Clientset
 	log      *audit.Store
 	dir      string
 	space    *audit.Space // the volume the log believes it is on
@@ -79,7 +80,8 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		lists[schema.GroupVersionResource{Group: gvr[0], Version: gvr[1], Resource: gvr[2]}] = kind
 	}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists)
-	cluster := k8s.NewStore(dyn, k8sfake.NewSimpleClientset(), nil, at("templates.json"))
+	typed := k8sfake.NewSimpleClientset()
+	cluster := k8s.NewStore(dyn, typed, nil, at("templates.json"))
 	cluster.LoadInternalNetworks(at("internal-networks.json"))
 
 	answers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -91,7 +93,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 	alerts, syslogs, registries := alert.NewStore(at("alerts.json")), rsyslog.NewStore(at("rsyslog.json")), registry.NewStore(at("registries.json"))
 	space := &audit.Space{Free: 10 << 30, Total: 20 << 30}
 	s := &auditServer{
-		t: t, dyn: dyn, dir: dir, space: space,
+		t: t, dyn: dyn, typed: typed, dir: dir, space: space,
 		users: users, registry: answers.URL, hook: answers.URL + "/services/T0/B0/",
 		secret: []byte("0123456789abcdef0123456789abcdef"),
 	}
@@ -661,6 +663,7 @@ func TestEveryAuditedFieldIsClassified(t *testing.T) {
 		v      any
 	}{
 		{kindUser, "", auth.User{}},
+		{kindPod, "", k8s.Quarantined{}},
 		{kindSession, "", auth.User{}},
 		{kindRole, "", auth.RoleDef{}},
 		{kindDirectory, "", auth.DirectoryConfig{}},

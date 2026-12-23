@@ -1,4 +1,4 @@
-// The Event Retention page has one Save over three settings, each kept by its
+// The Event Retention page has one Save over several settings, each kept by its
 // own request. What is here decides which requests go out and says, for each,
 // what the server holds afterwards, so the page never has to guess.
 
@@ -32,7 +32,7 @@ export function changed(p: Pick<Part, 'value' | 'saved' | 'unconfirmed'>): boole
 }
 
 // Sends each part that differs from what the server holds, one after another,
-// and goes on past a failure: the three are independent, and each request
+// and goes on past a failure: they are independent, and each request
 // replaces its whole setting, so sending one again does no harm. A part that
 // is already saved is not sent, which is what makes pressing Save again after
 // a partial failure a retry of only what failed.

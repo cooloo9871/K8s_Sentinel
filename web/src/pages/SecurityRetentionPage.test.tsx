@@ -3,8 +3,8 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 
 // The server: what it holds for each of the three settings, and how the next
 // requests to it go. Every request is counted.
-type Kind = 'security' | 'admission' | 'topology'
-const START = { security: { ttlDays: 7, maxWarnings: 500, maxCriticals: 200 }, admission: { ttlDays: 31, maxEvents: 1000 }, topology: { days: 5 } }
+type Kind = 'security' | 'admission' | 'topology' | 'audit'
+const START = { security: { ttlDays: 7, maxWarnings: 500, maxCriticals: 200 }, admission: { ttlDays: 31, maxEvents: 1000 }, topology: { days: 5 }, audit: { days: 0 } }
 const server = vi.hoisted(() => ({
   holds: {} as Record<string, unknown>,
   calls: [] as string[],
@@ -25,7 +25,7 @@ vi.mock('../api/client', () => {
       return structuredClone(value)
     },
   })
-  return { securityRetentionApi: api('security'), admissionRetentionApi: api('admission'), topologyRetentionApi: api('topology') }
+  return { securityRetentionApi: api('security'), admissionRetentionApi: api('admission'), topologyRetentionApi: api('topology'), auditRetentionApi: api('audit') }
 })
 vi.mock('../layout/AuthContext', () => ({ useAuth: () => ({ can: () => true }) }))
 vi.mock('../layout/AppToaster', () => ({ useToast: () => toast }))
@@ -72,6 +72,18 @@ describe('Event Retention', () => {
     expect(puts()).toEqual(['PUT admission {"ttlDays":40,"maxEvents":1000}'])
     expect(toast.success).toHaveBeenCalledWith('Retention updated.')
     expect(saveButton()).toBeDisabled()
+  })
+
+  it('keeps the Audit Log for ever until a number of days is given', async () => {
+    await open()
+    expect(field('Audit Log', /Keep for/)).toHaveValue(null)
+    expect(field('Audit Log', /Keep for/).placeholder).toBe('Forever')
+    type('Audit Log', /Keep for/, '200')
+    await save()
+    expect(puts()).toEqual(['PUT audit {"days":200}'])
+    type('Audit Log', /Keep for/, '')
+    await save()
+    expect(puts()[1]).toBe('PUT audit {"days":0}')
   })
 
   it('lets nothing be typed while a save is on its way', async () => {

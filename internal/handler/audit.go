@@ -29,6 +29,7 @@ var stillAllowed = map[string]string{
 	"PUT /api/security-events/retention":       "lowering it frees room",
 	"PUT /api/admission-events/retention":      "lowering it frees room",
 	"PUT /api/network-topology/retention":      "lowering it frees room",
+	"PUT /api/audit/retention":                 "it removes old days of the log itself",
 	"DELETE /api/registries/{id}":              "removes the scan results kept for it",
 	"DELETE /api/discovery/profiles":           "removes what was learned",
 	"POST /api/quarantine":                     "containing a pod cannot wait for a disk",

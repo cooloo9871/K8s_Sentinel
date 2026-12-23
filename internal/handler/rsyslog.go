@@ -56,7 +56,17 @@ func validSyslogConfig(cfg rsyslog.Config) error {
 	if err := validSyslogTarget(cfg); err != nil {
 		return err
 	}
-	return validFilters(cfg.EventTypes, cfg.Severities)
+	// The Audit Log is sent whole: the severities and the rest are for events.
+	var events []string
+	for _, t := range cfg.EventTypes {
+		if t != rsyslog.EventAudit {
+			events = append(events, t)
+		}
+	}
+	if len(events) == 0 && len(cfg.EventTypes) > 0 {
+		return nil
+	}
+	return validFilters(events, cfg.Severities)
 }
 
 func createRsyslog(store *rsyslog.Store) http.HandlerFunc {

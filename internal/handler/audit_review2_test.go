@@ -549,6 +549,7 @@ func TestTheRoleIsAskedBeforeTheLog(t *testing.T) {
 		"DELETE /api/registries/{id}",
 		"POST /api/quarantine",
 		"PUT /api/admission-events/retention",
+		"PUT /api/audit/retention",
 		"PUT /api/network-topology/retention",
 		"PUT /api/security-events/retention",
 	}

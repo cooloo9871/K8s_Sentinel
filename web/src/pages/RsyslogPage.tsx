@@ -22,6 +22,8 @@ const EMPTY: Omit<RsyslogConfig, 'id'> = {
   eventTypes: ['security', 'admission'], severities: ['warning', 'critical'], namespaces: [], policies: [], enabled: true,
 }
 
+const EVENT_TYPES: Record<string, string> = { security: 'Security Events', admission: 'Admission Events', audit: 'Audit Log' }
+
 function ConfigForm({
   initial, onSave, onCancel, saving,
 }: {
@@ -32,6 +34,8 @@ function ConfigForm({
 }) {
   const [form, setForm] = useState(initial)
   const set = (patch: Partial<typeof form>) => setForm(f => ({ ...f, ...patch }))
+  // The Audit Log has no severity: one is needed only for the events.
+  const eventsChosen = form.eventTypes.some(t => t !== 'audit')
 
   return (
     <div className="flex flex-col gap-4">
@@ -54,12 +58,12 @@ function ConfigForm({
             ))}
           </div>
         </Field>
-        <EventFilterFields value={form} onChange={set} />
+        <EventFilterFields audit value={form} onChange={set} />
       </div>
       <FormActions>
         <Button variant="outline" size="sm" onClick={onCancel} disabled={saving}>Cancel</Button>
         <Button size="sm" onClick={() => onSave(form)}
-          disabled={saving || !form.name.trim() || !form.host.trim() || form.eventTypes.length === 0 || form.severities.length === 0}>
+          disabled={saving || !form.name.trim() || !form.host.trim() || form.eventTypes.length === 0 || (eventsChosen && form.severities.length === 0)}>
           {saving ? 'Saving…' : 'Save'}
         </Button>
       </FormActions>
@@ -201,6 +205,7 @@ export function RsyslogPage() {
                 <TableRow>
                   <TableHead>Name</TableHead>
                   <TableHead>Host</TableHead>
+                  <TableHead>Event type</TableHead>
                   <TableHead>Severity</TableHead>
                   <TableHead>Namespaces</TableHead>
                   <TableHead>Policies</TableHead>
@@ -216,6 +221,7 @@ export function RsyslogPage() {
                       {cfg.host}:{cfg.port}
                       <Badge variant="outline" className="ml-2 font-sans text-[10px] uppercase">{cfg.protocol}</Badge>
                     </TableCell>
+                    <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.eventTypes.map(t => EVENT_TYPES[t] ?? t).join(', ')}</TableCell>
                     <TableCell><SeverityBadges severities={cfg.severities} /></TableCell>
                     <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.namespaces.length ? cfg.namespaces.join(', ') : 'All'}</TableCell>
                     <TableCell className={`text-muted-foreground ${CELL_WRAP}`}>{cfg.policies.length ? cfg.policies.join(', ') : 'All'}</TableCell>

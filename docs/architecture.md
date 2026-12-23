@@ -940,6 +940,7 @@ server.
 | Data | Where |
 |---|---|
 | Users, JWT secret, security events, admission events, alert rules, rsyslog configs, templates | JSON under `DATA_DIR` |
+| The Audit Log, its retention period, the places of the syslog destinations in it | `audit/` and `audit-forward.json` under `DATA_DIR` (7.1) |
 | Topology buffer, SSE subscriptions, token revocation list, assorted caches | Memory |
 
 File writes are **asynchronous**: snapshot plus generation number, a stale goroutine
@@ -960,6 +961,60 @@ abandons its write, and the rename happens inside the mutex to eliminate the TOC
 
 Retention caps are per severity (default 500 warnings / 300 criticals / 7 days), with
 the oldest evicted first.
+
+### 7.1 The Audit Log on file, its retention and its way to syslog
+
+The Audit Log (`internal/audit`) is one append-only file per UTC day under
+`audit/`, and an entry's id is its time and its offset in that file. Two things
+are built on the day files rather than beside them.
+
+**Retention** (`retention.go`). The period is a number of days in
+`audit/retention`; none, the default, keeps everything. `Expire` runs from the
+store's `Keep` loop once an hour, and from `SetRetention` at once: it removes
+the day files older than the period whole, then writes one entry saying which
+days, how many files and how many entries. A day is never removed in part, so
+the entries of a kept day are all there. `PUT /api/audit/retention` is on the
+list of routes that are still served when the data volume is full
+(`stillAllowed`), because it frees room: the days go first, and the setting is
+saved in the room they left, or, when no day was old enough, in the room of the
+log's reserve.
+
+**Forwarding** (`internal/rsyslog/audit.go`). `AuditForwarder` runs one sender
+per enabled syslog config whose event types include `audit`. A sender does not
+subscribe to anything: it reads the log's files from a place (`audit.Pos`, a day
+and an offset) with `Store.Next`, which returns one complete line at a time and
+moves to the next day only once the earlier one is closed (two minutes after
+midnight, since a late summary is still written into the day it belongs to).
+The places are kept in `audit-forward.json`, written by temp file and rename
+when they change, at most once a second.
+
+```
+audit/2026-12-23.jsonl ──Next(place)──▶ sender ──RFC 5424──▶ destination
+                                          │
+                          taken ──▶ audit-forward.json
+```
+
+Syslog has no acknowledgement, so "taken" is defined by the transport. Over TCP
+a goroutine reads from the connection; a syslog server sends nothing, so the
+read returning means the connection is over. An entry counts as taken when its
+connection is still open one second after the write. When a write fails or the
+connection closes, the sender goes back to the first entry not yet counted and
+dials again, waiting 1 s, doubling to 30 s. Over UDP an entry counts when it is
+sent. The place on file is never ahead of what was counted, so a crash sends
+again and never skips: at least once, in order, duplicates told by `id`.
+
+Nothing is queued. A destination that is away for a month costs one place, and
+resumes from it; if retention removed days it had not sent, `Next` passes over
+them to the oldest day there is. A config that stops taking the log loses its
+place, and one that starts gets the end of the log as its place.
+
+The message is `<PRI>1 <entry time> <hostname> sentinel-audit - - - <entry>`,
+where the entry is the line from the file, untouched: what the log withheld was
+never written, so there is nothing to withhold again. Over TCP it ends in a
+line feed (non-transparent framing, as the event messages use) and is sent
+whole, up to the log's 128 KiB an entry. Over UDP it is cut to 2048 bytes by
+`shortened`, which drops the whole objects, then changes, then the longer
+texts, and marks the result `"truncated":true`.
 
 ---
 

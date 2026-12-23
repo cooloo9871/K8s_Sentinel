@@ -644,6 +644,8 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | `topology-history/` | Every connection the Network Topology saw, one compressed file an hour, for the days the retention says. Tens of kilobytes an hour on a small cluster; it grows with the number of pods that talk to each other, and with pods that come and go |
 | `alerts.json` | Webhook alert rules |
 | `rsyslog.json` | Syslog forwarding settings |
+| `audit/` | The Audit Log, one file a day, with the retention period in `retention`. Kept for ever unless **Settings → Event Retention → Audit Log** says otherwise |
+| `audit-forward.json` | For each syslog destination that takes the Audit Log, the place in the log it has been sent up to |
 | `admission-events.json` | Admission events (default 500, 30-day TTL) |
 | `security-events.json` | Security events (default 800, 7-day TTL) |
 | `registries.json` | Registries to scan, including their credentials |

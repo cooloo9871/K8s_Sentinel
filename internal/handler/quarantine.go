@@ -34,11 +34,14 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditOf(r).target(body.Namespace, body.Pod)
-		if err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username); err != nil {
+		was, now, err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username)
+		if err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditOf(r).was(was)
+		auditOf(r).now(now)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }
@@ -50,11 +53,14 @@ func releasePod(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditOf(r).target(ns, pod)
-		if err := store.Release(r.Context(), ns, pod); err != nil {
+		was, err := store.Release(r.Context(), ns, pod)
+		if err != nil {
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		auditOf(r).was(was)
+		auditOf(r).now(k8s.Quarantined{})
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

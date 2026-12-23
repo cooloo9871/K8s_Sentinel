@@ -226,6 +226,8 @@ type Store struct {
 	// When each last refused something: see Usage.
 	refused, refusedApart time.Time
 	lastSweep             time.Time
+	// For how many days a day is kept, 0 for ever: see Expire.
+	retention int
 	// The lines found on file that are not entries, by where they are.
 	unreadable map[string]bool
 }
@@ -461,6 +463,7 @@ func NewStoreWith(path string, opts Options) *Store {
 		log.Printf("audit: %v", err)
 	}
 	s.loadAccounts()
+	s.loadRetention()
 	s.adopt()
 	if info, err := os.Lstat(s.reservePath()); err == nil && info.Mode().IsRegular() && info.Size() >= s.opts.Reserve {
 		s.reserved = true
@@ -975,11 +978,16 @@ func (s *Store) giveBack(user string, apart bool, now time.Time) {
 func (s *Store) Keep(ctx context.Context) {
 	t := time.NewTicker(5 * time.Second)
 	defer t.Stop()
+	var expired time.Time
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-t.C:
+			if now := s.opts.Now(); now.Sub(expired) >= time.Hour {
+				expired = now
+				s.Expire()
+			}
 			s.mu.Lock()
 			s.sweep(s.opts.Now().UTC())
 			_ = s.ready()
