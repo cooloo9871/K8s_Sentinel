@@ -170,6 +170,75 @@ func TestAnAccountHasSoManyRequestsUnderWay(t *testing.T) {
 	}
 }
 
+// Whoever keeps every place just used does not get a sign-in or a page load
+// closed for the next connection: the oldest of their own is. A request of
+// nobody's that has been under way for long goes before those.
+func TestARequestOfNobodyIsClosedLast(t *testing.T) {
+	few, accepted, dial := listening(t, 4)
+	var used []*placedConn
+	for i := 0; i < 2; i++ {
+		dial()
+		c := next(t, accepted, "a connection that is kept just used")
+		few.state(c, http.StateActive)
+		few.state(c, http.StateIdle)
+		used = append(used, c)
+	}
+	used[0].ago(500 * time.Millisecond)
+	dial()
+	signIn := next(t, accepted, "a sign-in")
+	few.state(signIn, http.StateActive)
+	dial()
+	page := next(t, accepted, "a page that is loaded slowly")
+	few.state(page, http.StateActive)
+	page.ago(time.Minute)
+	// The API server's, under way for as long: it is somebody's.
+	dial()
+	api := next(t, accepted, "the API server's")
+	few.state(api, http.StateActive)
+	api.Serve("\x00kube-apiserver")
+	api.ago(time.Minute)
+	if few.has(used[0]) || !few.has(used[1]) || !few.has(signIn) || !few.has(page) {
+		t.Fatalf("the older of the just used, still open: %v; the newer: %v; the sign-in: %v; the page: %v", few.has(used[0]), few.has(used[1]), few.has(signIn), few.has(page))
+	}
+	// With nothing else left to close, the oldest request of nobody goes.
+	for i := 0; i < 2; i++ {
+		dial()
+		mine := next(t, accepted, "one more")
+		few.state(mine, http.StateActive)
+		mine.Serve("someone")
+	}
+	if few.has(used[1]) || few.has(page) || !few.has(signIn) || !few.has(api) {
+		t.Errorf("just used, still open: %v; the page: %v; the sign-in: %v; the API server's: %v", few.has(used[1]), few.has(page), few.has(signIn), few.has(api))
+	}
+}
+
+// Event streams have a share of the places and no more.
+func TestStreamsLeavePlacesForRequests(t *testing.T) {
+	few, accepted, dial := listening(t, 8)
+	few.streams = maxStreams - 1
+	dial()
+	a := next(t, accepted, "a stream")
+	few.state(a, http.StateActive)
+	dial()
+	b := next(t, accepted, "another")
+	few.state(b, http.StateActive)
+	if !a.Stream() || !a.Stream() || b.Stream() {
+		t.Fatalf("%d streams are counted, of %d at most", few.streams, maxStreams)
+	}
+	// The first ends, and its connection is kept: there may be another.
+	few.state(a, http.StateIdle)
+	if !b.Stream() {
+		t.Error("a stream is refused with one fewer open")
+	}
+	b.Close()
+	if few.streams != maxStreams-1 {
+		t.Errorf("%d streams are counted after both ended", few.streams)
+	}
+	if maxStreams >= maxConnections-100 {
+		t.Errorf("streams may have %d of %d places", maxStreams, maxConnections)
+	}
+}
+
 // The runtime is told to leave the kernel what it keeps of the connections.
 func TestTheRuntimeLeavesRoomForTheConnections(t *testing.T) {
 	const limit = 256 << 20

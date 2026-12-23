@@ -534,6 +534,8 @@ func setUserNamespacesHandler(users *auth.UserStore) http.HandlerFunc {
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		// Its streams were opened with the namespaces it had.
+		liveStreams.ended(username, "")
 		auditUser(r, users, username, (*auditRec).now)
 		w.WriteHeader(http.StatusNoContent)
 	}
@@ -579,6 +581,8 @@ func setUserRoleHandler(users *auth.UserStore, roles *auth.RoleStore) http.Handl
 			http.Error(w, "user not found", http.StatusNotFound)
 			return
 		}
+		// Its streams were opened with the role it had.
+		liveStreams.ended(username, "")
 		if demotes {
 			takenAway.set(takenAway.role, username, true)
 		} else if manages(roles, body.Role) {

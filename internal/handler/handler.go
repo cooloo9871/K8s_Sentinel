@@ -7,6 +7,7 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -159,7 +160,7 @@ func New(cfg Config) http.Handler {
 			// whole: a connection has two ends, and the far one is seldom its own.
 			r.Get("/api/network-topology", getNetworkTopology(cfg.Store))
 			r.Get("/api/cilium/status", getCiliumStatus(cfg.Store))
-			r.Get("/api/cilium/flows/stream", streamCiliumFlows(cfg.Store))
+			r.Get("/api/cilium/flows/stream", liveStream(streamCiliumFlows(cfg.Store)))
 			r.Get("/api/cnp", listCNP(cfg.Store))
 			r.Get("/api/cnp/{name}", getCNP(cfg.Store))
 			r.Group(func(r chi.Router) {
@@ -203,11 +204,11 @@ func New(cfg Config) http.Handler {
 		// Events, and whether they are arriving.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaEvents, view))
-			r.Get("/api/events/stream", streamTetragonEvents(cfg.Store))
+			r.Get("/api/events/stream", liveStream(streamTetragonEvents(cfg.Store)))
 			r.Get("/api/admission-events", listAdmissionEvents(cfg.Admission))
-			r.Get("/api/admission-events/stream", streamAdmissionEvents(cfg.Admission))
+			r.Get("/api/admission-events/stream", liveStream(streamAdmissionEvents(cfg.Admission)))
 			r.Get("/api/security-events", listSecurityEvents(cfg.Security))
-			r.Get("/api/security-events/stream", streamSecurityEvents(cfg.Security))
+			r.Get("/api/security-events/stream", liveStream(streamSecurityEvents(cfg.Security)))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))
@@ -338,7 +339,18 @@ func sameOriginWrites(next http.Handler) http.Handler {
 // knows it. Serve tells it whose request is under way, and is false when that
 // account has as many under way as it may: the server never closes those to
 // make room for a new connection, so there are only so many.
-type Conn interface{ Serve(account string) bool }
+//
+// Stream tells it that the request is an event stream, which stays under way
+// until the page that shows it is closed, and is false when there are as many
+// of those as there may be.
+type Conn interface {
+	Serve(account string) bool
+	Stream() bool
+}
+
+// apiServer is whose request it is when the cluster's API server sends its
+// audit events with the token it was given: no account, and not nobody.
+const apiServer = "\x00kube-apiserver"
 
 type connKey struct{}
 
@@ -350,6 +362,70 @@ func WithConn(ctx context.Context, c Conn) context.Context {
 func ConnOf(ctx context.Context) Conn {
 	c, _ := ctx.Value(connKey{}).(Conn)
 	return c
+}
+
+const tooManyStreams = "Too many pages are open on Sentinel, by all accounts together, for another to be kept up to date as things happen. Close the pages that are not in use."
+
+// liveStreams is the event streams that are open, by account. A stream is a
+// request that stays under way, so what ends an account's sessions has to end
+// its streams as well: one that was open when the account was deleted would
+// go on receiving events, and holding its connection, until its page closed.
+// So would one opened with a role or with namespaces the account no longer
+// has. A page whose stream ends opens it again, with the session it has now.
+var liveStreams = &streams{of: map[string]map[*stream]struct{}{}}
+
+type stream struct {
+	session string
+	end     func()
+}
+
+type streams struct {
+	mu sync.Mutex
+	of map[string]map[*stream]struct{}
+}
+
+// ended ends the streams of a session, and with "" of every session of the
+// account.
+func (s *streams) ended(user, session string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for st := range s.of[user] {
+		if session == "" || st.session == session {
+			st.end()
+		}
+	}
+}
+
+// liveStream goes in front of an event stream's handler.
+func liveStream(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if c := ConnOf(r.Context()); c != nil && !c.Stream() {
+			writeError(w, http.StatusServiceUnavailable, tooManyStreams)
+			return
+		}
+		// The connection goes with the stream, and its place with it.
+		w.Header().Set("Connection", "close")
+		ctx, end := context.WithCancel(r.Context())
+		defer end()
+		user, st := usernameFromCtx(r), &stream{end: end}
+		if c := claimsFromCtx(r); c != nil {
+			st.session = c.ID
+		}
+		liveStreams.mu.Lock()
+		if liveStreams.of[user] == nil {
+			liveStreams.of[user] = map[*stream]struct{}{}
+		}
+		liveStreams.of[user][st] = struct{}{}
+		liveStreams.mu.Unlock()
+		defer func() {
+			liveStreams.mu.Lock()
+			if delete(liveStreams.of[user], st); len(liveStreams.of[user]) == 0 {
+				delete(liveStreams.of, user)
+			}
+			liveStreams.mu.Unlock()
+		}()
+		next(w, r.WithContext(ctx))
+	}
 }
 
 const tooManyUnderWay = "This account has too many requests under way at once. Close the pages that are not in use, or try again shortly."

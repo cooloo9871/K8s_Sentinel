@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 )
 
 // The sixth review, should-fix 1. Administrators can together use up the room
@@ -119,8 +120,14 @@ func TestAnAdministratorCanAlwaysTakeAnAccountAway(t *testing.T) {
 }
 
 type connOf struct {
-	full   bool
-	served []string
+	full    bool
+	served  []string
+	streams int
+}
+
+func (c *connOf) Stream() bool {
+	c.streams++
+	return !c.full
 }
 
 func (c *connOf) Serve(account string) bool {
@@ -156,3 +163,94 @@ func TestTheServerIsToldWhoseRequestIsUnderWay(t *testing.T) {
 		t.Errorf("one more than the account may have under way: %d", got)
 	}
 }
+
+// The seventh review, should-fix 2. An event stream that is open ends when
+// the account's sessions do, and when what it was opened with is no longer
+// what the account has: it does not go on receiving events, or holding its
+// connection, until the page is closed.
+func TestAnAccountsStreamsEndWithItsSessions(t *testing.T) {
+	s := newAuditServer(t)
+	if err := s.users.Create("watcher", "longenough", auth.RoleViewer, nil); err != nil {
+		t.Fatal(err)
+	}
+	open := func(account, token string) chan struct{} {
+		t.Helper()
+		done := make(chan struct{})
+		req := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
+		req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
+		go func() {
+			s.h.ServeHTTP(httptest.NewRecorder(), req)
+			close(done)
+		}()
+		until(t, "the stream of "+account+" is open", func() bool {
+			liveStreams.mu.Lock()
+			defer liveStreams.mu.Unlock()
+			return len(liveStreams.of[account]) > 0
+		})
+		return done
+	}
+	ended := func(done chan struct{}) bool {
+		select {
+		case <-done:
+			return true
+		case <-time.After(2 * time.Second):
+			return false
+		}
+	}
+	for _, c := range []struct {
+		what, method, path string
+		body               any
+	}{
+		{"its role is changed", http.MethodPut, "/api/users/watcher/role", map[string]string{"role": "admin"}},
+		{"it is limited to a namespace", http.MethodPut, "/api/users/watcher/namespaces", map[string][]string{"namespaces": {"shop"}}},
+		{"its password is set", http.MethodPut, "/api/users/watcher/password", map[string]string{"password": "Reset-By-Admin-1"}},
+		{"it is deleted", http.MethodDelete, "/api/users/watcher", nil},
+	} {
+		if _, ok := s.users.Get("watcher"); !ok {
+			t.Fatal("no account to watch with")
+		}
+		stream, other := open("watcher", s.token("watcher")), open("root", s.token("root"))
+		if w, _ := s.as("root", c.method, c.path, c.body); w.Code >= 300 {
+			t.Fatalf("%s: %d %s", c.what, w.Code, w.Body)
+		}
+		if !ended(stream) {
+			t.Errorf("when %s, its stream stays open", c.what)
+		}
+		select {
+		case <-other:
+			t.Errorf("when %s, another account's stream ends", c.what)
+		default:
+		}
+		liveStreams.ended("root", "")
+		<-other
+	}
+	// Signing out ends the streams of that session, and of no other.
+	one, two := s.token("root"), s.token("root")
+	first, second := open("root", one), open("root", two)
+	if w := s.send(one, http.MethodPost, "/api/auth/logout", nil); w.Code >= 300 {
+		t.Fatalf("signing out: %d %s", w.Code, w.Body)
+	}
+	if !ended(first) {
+		t.Error("after signing out, the session's stream stays open")
+	}
+	select {
+	case <-second:
+		t.Error("signing out ended the stream of another session of the account")
+	default:
+	}
+	liveStreams.ended("root", "")
+	<-second
+	// There are only so many streams: the server says when.
+	req := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
+	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: s.token("root")})
+	w := httptest.NewRecorder()
+	s.h.ServeHTTP(w, req.WithContext(WithConn(req.Context(), &refusesStreams{})))
+	if w.Code != http.StatusServiceUnavailable {
+		t.Errorf("a stream with none left: %d %s", w.Code, w.Body)
+	}
+}
+
+type refusesStreams struct{}
+
+func (refusesStreams) Serve(string) bool { return true }
+func (refusesStreams) Stream() bool      { return false }

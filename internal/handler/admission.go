@@ -63,6 +63,11 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
+			// It is the API server's, then, and not to be closed to make room
+			// for a connection: see Conn.
+			if c := ConnOf(r.Context()); c != nil {
+				c.Serve(apiServer)
+			}
 		}
 		// This route sits outside the session auth, so it is the one that must
 		// not let a caller choose the allocation size. Audit batches are small;
@@ -241,7 +246,6 @@ func streamAdmissionEvents(store *admission.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")
 		w.Header().Set("Cache-Control", "no-cache")
-		w.Header().Set("Connection", "keep-alive")
 		w.Header().Set("X-Accel-Buffering", "no")
 		flusher, ok := w.(http.Flusher)
 		if !ok {

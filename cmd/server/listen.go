@@ -42,6 +42,10 @@ const (
 	// How long a connection that waits for a request counts as in use: just
 	// opened, or just done with one.
 	inUse = time.Second
+	// How many of the places event streams may have. A stream is a request
+	// that stays under way, and is never closed to make room: the rest of the
+	// places are for requests that end, the health probes among them.
+	maxStreams = maxConnections * 3 / 4
 )
 
 func listen(ctx context.Context, addr string) (net.Listener, error) {
@@ -75,6 +79,8 @@ type fewListener struct {
 	open map[*placedConn]struct{}
 	// How many connections each account has a request under way on.
 	serving map[string]int
+	// How many have an event stream under way.
+	streams int
 }
 
 // What a connection is doing, as far as making room goes.
@@ -115,14 +121,15 @@ func (l *fewListener) Accept() (net.Conn, error) {
 //     the answer to arrive before it closes;
 //   - one that has waited for a request for some time: nobody is using it,
 //     and whoever holds it can open another;
-//   - one with a request under way that is nobody's: none of those takes
-//     long, and what is not signed in cannot be told from what holds a place
-//     on purpose;
 //   - one that has only just been opened, or just had a request: its owner is
-//     about to use it, so it goes last.
+//     about to use it;
+//   - last, one with a request that is nobody's: a sign-in, a page being
+//     loaded. Whoever keeps every other place just used, to have these
+//     closed, has the oldest of their own closed instead.
 //
-// What a signed-in account has under way is never closed here: a change is
-// not cut off halfway, and an account can have only so many (maxPerAccount).
+// What a signed-in account has under way is never closed here, nor what the
+// cluster's API server sends with its token: a change is not cut off halfway,
+// and an account can have only so many (maxPerAccount).
 func (l *fewListener) makeRoom() bool {
 	l.mu.Lock()
 	var found *placedConn
@@ -133,9 +140,9 @@ func (l *fewListener) makeRoom() bool {
 			return 4
 		case c.doing == waiting && now.Sub(c.since) >= inUse:
 			return 3
-		case c.doing == serving && c.account == "":
-			return 2
 		case c.doing == waiting:
+			return 2
+		case c.doing == serving && c.account == "":
 			return 1
 		}
 		return 0
@@ -187,6 +194,7 @@ type placedConn struct {
 	doing   int
 	since   time.Time
 	account string
+	stream  bool
 }
 
 func (c *placedConn) does(what int) {
@@ -198,6 +206,10 @@ func (c *placedConn) does(what int) {
 
 // forget is called when the request an account had under way here is done.
 func (c *placedConn) forget() {
+	if c.stream {
+		c.stream = false
+		c.l.streams--
+	}
 	if c.account == "" {
 		return
 	}
@@ -205,6 +217,22 @@ func (c *placedConn) forget() {
 		delete(c.l.serving, c.account)
 	}
 	c.account = ""
+}
+
+// Stream is told that the request under way is an event stream, and says
+// whether there may be one more: handler.Conn.
+func (c *placedConn) Stream() bool {
+	c.l.mu.Lock()
+	defer c.l.mu.Unlock()
+	if c.stream {
+		return true
+	}
+	if c.l.streams >= maxStreams {
+		return false
+	}
+	c.stream = true
+	c.l.streams++
+	return true
 }
 
 // Serve is told whose request is under way on the connection, and says

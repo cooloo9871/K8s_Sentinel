@@ -223,6 +223,7 @@ func (f *flights) reading(fl *flight, cut func()) {
 // that are never sent to their end. One that has been read is carried out: it
 // was sent while the session stood.
 func (f *flights) ended(user, session string) {
+	liveStreams.ended(user, session)
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	for _, fl := range f.of[user] {
