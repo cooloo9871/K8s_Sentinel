@@ -34,6 +34,14 @@ trivy:
   # The server keeps its database in an emptyDir and downloads it again after a
   # restart, so no StorageClass is needed.
   storageClassEnabled: false
+  # Unless told otherwise, every scan asks check.trivy.dev for Trivy's latest
+  # version and sends usage data with the request. The chart has no value for
+  # either switch, and the operator passes Trivy no flag of ours: its config
+  # file is the one place they can be set.
+  configFile:
+    scan:
+      skip-version-check: true
+      disable-telemetry: true
   # The chart's 500M is not enough for a large image: the scan is OOM-killed.
   resources:
     limits:
