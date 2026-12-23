@@ -120,7 +120,13 @@ func secretData(cfg Config) map[string][]byte {
 // buildJob is the Job that scans one image. secret names the Secret holding the
 // registry credentials, or is empty when there are none.
 func (r *JobRunner) buildJob(name string, cfg Config, image, secret string) *batchv1.Job {
-	env := []corev1.EnvVar{}
+	// Without both, every scan asks check.trivy.dev for Trivy's latest version
+	// and sends usage data with the request. As variables and not flags: a
+	// Trivy too old to know them ignores a variable and refuses a flag.
+	env := []corev1.EnvVar{
+		{Name: "TRIVY_SKIP_VERSION_CHECK", Value: "true"},
+		{Name: "TRIVY_DISABLE_TELEMETRY", Value: "true"},
+	}
 	volumes := []corev1.Volume{{Name: "tmp", VolumeSource: corev1.VolumeSource{EmptyDir: &corev1.EmptyDirVolumeSource{}}}}
 	// The databases and the image's layers are unpacked in /tmp.
 	mounts := []corev1.VolumeMount{{Name: "tmp", MountPath: "/tmp"}}

@@ -150,6 +150,25 @@ fi
 existing_operator="$(kubectl get deployment -A -l app.kubernetes.io/name=trivy-operator -o name)"
 if [ -n "$existing_operator" ]; then
   echo "[trivy-operator] already installed, skipping"
+  # An operator installed before the values file switched them off still has
+  # every scan ask check.trivy.dev for Trivy's latest version and send usage
+  # data. The two settings are put on the one key of its configuration that
+  # holds them, which it reads at every scan, and nothing else of the release
+  # changes. An operator outside sentinel-system is not this installer's and is
+  # left alone, and so is a Trivy config file somebody wrote for it.
+  operator_config="$(kubectl get configmap trivy-operator-trivy-config -n sentinel-system --ignore-not-found -o name)"
+  if [ -z "$operator_config" ]; then
+    echo "[trivy-operator] not in sentinel-system, its settings are left as they are"
+  else
+    config_file="$(kubectl get configmap trivy-operator-trivy-config -n sentinel-system -o jsonpath='{.data.trivy\.configFile}')"
+    if [ -z "$config_file" ]; then
+      echo "[trivy-operator] switching off Trivy's version check and usage data"
+      kubectl patch configmap trivy-operator-trivy-config -n sentinel-system --type merge \
+        -p '{"data":{"trivy.configFile":"scan:\n  skip-version-check: true\n  disable-telemetry: true\n"}}'
+    elif ! grep -q 'skip-version-check: true' <<<"$config_file" || ! grep -q 'disable-telemetry: true' <<<"$config_file"; then
+      echo "[trivy-operator] has a Trivy config file of its own (trivy.configFile): add skip-version-check: true and disable-telemetry: true under scan: there"
+    fi
+  fi
 else
   echo "[trivy-operator] installing"
   # Server side: its CRDs are too large for the annotation a plain apply keeps.

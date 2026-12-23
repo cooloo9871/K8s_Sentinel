@@ -868,6 +868,16 @@ read-only root filesystem with an `emptyDir` at `/tmp`, which is what the
 restricted Pod Security level admits. A run stops at 500 images and
 reports how many the filters matched, so the cap is never silent.
 
+**Nothing but the database and the registry.** Trivy by default asks
+`check.trivy.dev` at every scan for its latest version and sends usage data with
+the request, `--quiet` or not. The Job sets `TRIVY_SKIP_VERSION_CHECK` and
+`TRIVY_DISABLE_TELEMETRY`; Trivy makes the request unless both are set. They
+are variables rather than flags so that an older Trivy named in `TRIVY_IMAGE`
+ignores them instead of refusing to start. The operator's scans get the same
+two settings through Trivy's config file (`deploy/trivy-operator-values.yaml`),
+the one way the operator offers (confirmed against Trivy 0.76.1 and 0.77.0 by
+the scan pods' DNS queries).
+
 **Results come back through the pod log.** Trivy's JSON report runs to megabytes
 an image, more than is safe to carry through a log the kubelet rotates, so the
 Job uses an output template: one JSON object per finding with seven fields, then

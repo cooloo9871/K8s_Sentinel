@@ -53,6 +53,13 @@ if ! grep -q '^kind: CustomResourceDefinition' "$B/manifests/trivy-operator-crds
   echo "build: the Trivy Operator chart's CRDs are not where this expects them" >&2
   exit 1
 fi
+# The chart has no value for these, only Trivy's config file. A chart that
+# stops carrying that file would have every scan call check.trivy.dev again.
+if ! grep -q '^ *skip-version-check: true$' "$B/manifests/trivy-operator.yaml" \
+  || ! grep -q '^ *disable-telemetry: true$' "$B/manifests/trivy-operator.yaml"; then
+  echo "build: the Trivy Operator chart no longer switches off Trivy's version check and usage data" >&2
+  exit 1
+fi
 cp "$DEPLOY/tetragon-grpc-policy.yaml" "$B/manifests/"
 
 # A value of the operator's configuration, without its quotes.

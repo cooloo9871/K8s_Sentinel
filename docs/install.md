@@ -332,7 +332,7 @@ What to know before you start:
 - **Its certificate has to be trusted by the nodes.** That is the container runtime's configuration on every node (containerd's `certs.d`), which the bundle does not touch; if other workloads already pull from this registry, it is done. Trivy runs in pods and does not use that configuration: either its certificate comes from a public CA, or you install with `--insecure-registry`, which turns verification off for Trivy everywhere, the registries it scans included. `bash mirror-images.sh push ... --insecure-registry` is for pushing to a registry on plain HTTP or with a certificate the pushing machine does not trust; it does not change what the cluster trusts
 - **CPU architecture.** Images are saved for the architecture of the machine that runs `save`. Run it on one that matches your nodes
 - **The vulnerability databases age.** A scan knows the vulnerabilities published up to the day the databases were saved. Run `save` and `push` again on a schedule to refresh them
-- **A Tetragon or a Trivy Operator already in the cluster is left as it is**, as with the online installers. For Tetragon, see [Requirements](#requirements) for the gRPC setting Sentinel needs
+- **A Tetragon or a Trivy Operator already in the cluster is left as it is**, as with the online installers, but for [one setting](#what-trivy-contacts) of a Trivy Operator in `sentinel-system`. For Tetragon, see [Requirements](#requirements) for the gRPC setting Sentinel needs
 - **Upgrading** is the same three steps with the new release's bundle. `install.sh` re-applies Sentinel's manifest, so the note under [Vulnerability scanning](#vulnerability-scanning) about re-applying it holds here too
 - **Uninstalling** uses the `uninstall.sh` in the bundle; see [Uninstall](#uninstall)
 
@@ -340,7 +340,7 @@ What to know before you start:
 
 The Vulnerabilities page shows what [Trivy Operator](https://github.com/aquasecurity/trivy-operator) finds. Sentinel does not scan images itself, so without the operator the page says scanning is not enabled and everything else works as before.
 
-Options A and B install the operator into `sentinel-system`, next to Sentinel, as the Helm release `trivy-operator`, and skip it when a Trivy Operator Deployment already exists in any namespace. With Option C, or to add it to an existing install, run the same command yourself after `deploy/sentinel.yaml` has created the namespace:
+Options A and B install the operator into `sentinel-system`, next to Sentinel, as the Helm release `trivy-operator`, and skip it when a Trivy Operator Deployment already exists in any namespace. Of one that is already in `sentinel-system` they change a single thing: they [switch off Trivy's version check and usage data](#what-trivy-contacts) if it is not yet. With Option C, or to add it to an existing install, run the same command yourself after `deploy/sentinel.yaml` has created the namespace:
 
 ```bash
 helm repo add aqua https://aquasecurity.github.io/helm-charts/
@@ -350,12 +350,13 @@ helm install trivy-operator aqua/trivy-operator \
   --values deploy/trivy-operator-values.yaml
 ```
 
-`deploy/trivy-operator-values.yaml` does four things:
+`deploy/trivy-operator-values.yaml` does five things:
 
 - **Turns off every scanner except the vulnerability scanner.** Sentinel reads `VulnerabilityReport` and nothing else, so configuration audit, RBAC and infrastructure assessment, compliance, exposed-secret scanning and SBOM generation would only add load. The infrastructure assessment also starts a `node-collector` pod with host access on every node
 - **Keeps the pods unprivileged.** The operator and its scan pods run as a non-root user with the default seccomp profile, which is the restricted Pod Security level, although the namespace no longer enforces it (the [flow agents](#clusters-without-cilium) share it)
 - **Runs one Trivy server for all scans.** A `trivy-server` pod holds the vulnerability database and the scan cache, and the scan pods are its clients. Left to the chart's default, every scan pod downloads the database for itself, and the containers of one scan pod compete for a single cache lock: the ones that lose fail with `cache may be in use by another process`, and a workload with several images stays partly scanned or not scanned. The server keeps its database in an `emptyDir`, so it needs no StorageClass and downloads the database again after a restart
 - **Gives a scan 15 minutes instead of 5.** Pulling a large image over a slow link can take longer than the chart's default, and a scan that runs out of time is removed without an error in the operator's log: the workload just stays not scanned
+- **Switches off Trivy's version check and usage data.** See [What Trivy contacts](#what-trivy-contacts)
 
 The operator scans every workload once after it starts and again when a workload changes or a report expires (24 hours by default). Each scan is a short-lived `scan-vulnerabilityreport-*` pod in `sentinel-system`, one per workload with one container per image, at most ten at a time (`operator.scanJobsConcurrentLimit`). A burst of them right after install is the first pass over the cluster; they are removed as they finish. Reports appear as they complete:
 
@@ -440,6 +441,39 @@ kubectl -n sentinel-system rollout restart deployment/trivy-operator
 ```
 
 **Upgrading Sentinel from a version before the Vulnerabilities page:** re-apply `deploy/sentinel.yaml`. The ClusterRole gained read-only rules for `vulnerabilityreports` and for `jobs`; without the first the page reports that Sentinel is not permitted to read reports.
+
+### What Trivy contacts
+
+A scan needs two things from outside the cluster: the vulnerability databases, which Trivy downloads from `mirror.gcr.io` unless [pointed elsewhere](#air-gapped-clusters), and the image it scans, read from that image's registry.
+
+Left to itself Trivy makes a third call. At every scan it asks `https://check.trivy.dev/updates` whether a newer Trivy exists, and sends usage data with the request: an identifier for the installation, the command, the names of some flags, the operating system and CPU architecture. Sentinel switches both off, wherever Trivy is started:
+
+| Trivy is started by | Switched off with | Takes effect |
+|---|---|---|
+| Sentinel, for a [registry scan](features.md#registry-scanning) | `TRIVY_SKIP_VERSION_CHECK` and `TRIVY_DISABLE_TELEMETRY` on the scan Job | With the Sentinel version that has it; nothing to do |
+| Trivy Operator, for a workload scan | `scan.skip-version-check` and `scan.disable-telemetry` in Trivy's config file, the `trivy.configFile` key of the operator's ConfigMap `trivy-operator-trivy-config`. The chart has no value for either, and the operator passes Trivy no other setting of yours | On a new install. **An operator installed before this goes on making the call at every scan until one of the two steps below is taken** |
+
+For an operator that is already installed, either:
+
+- **Run the installer again** (`deploy/install.sh`, `deploy/install-job.yaml`, or the offline bundle's `install.sh`). For an operator in `sentinel-system` it sets that one key and leaves the release and every other setting as they are
+- **Or run this**, which is all the installer does to it. Changing Sentinel's image is not enough: the operator's configuration is not Sentinel's to rewrite, and Sentinel has no permission to
+
+```bash
+kubectl -n sentinel-system patch configmap trivy-operator-trivy-config --type merge \
+  -p '{"data":{"trivy.configFile":"scan:\n  skip-version-check: true\n  disable-telemetry: true\n"}}'
+```
+
+To check that it is in effect:
+
+```bash
+kubectl -n sentinel-system get configmap trivy-operator-trivy-config -o jsonpath='{.data.trivy\.configFile}'
+```
+
+It prints the two settings, both `true`. The operator reads its configuration at every scan, so the next scan runs without the call and nothing needs a restart; a scan pod then has `--config /etc/trivy/trivy-config.yaml` in its command.
+
+- **A later `helm upgrade`** keeps the setting, with the current `deploy/trivy-operator-values.yaml` or with an earlier copy of it
+- **An operator with a Trivy config file already** (`trivy.configFile` holds something): the command above would replace it, and the installers leave it alone and say so. Add `skip-version-check: true` and `disable-telemetry: true` under `scan:` in that file instead
+- **An operator in another namespace** is not touched by the installers. The same command works there, with its namespace
 
 ### Images only the nodes can pull
 
@@ -528,6 +562,8 @@ helm install trivy-operator aqua/trivy-operator \
 ```
 
 Registry scans are started by Sentinel, not by the operator, so they take the same locations from Sentinel's own environment: `TRIVY_IMAGE`, `TRIVY_DB_REPOSITORY` and `TRIVY_JAVA_DB_REPOSITORY` (see [Environment variables](#environment-variables)).
+
+With those set Trivy asks for nothing outside the cluster: its version check is [switched off](#what-trivy-contacts).
 
 The database is only as current as the copy in your registry, so refresh the mirror on a schedule. The operator's own image and the registries your workloads pull from need the same treatment; the [Trivy Operator documentation](https://aquasecurity.github.io/trivy-operator/) covers private registries and credentials.
 

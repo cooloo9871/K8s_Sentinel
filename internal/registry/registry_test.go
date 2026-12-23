@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/yaml"
 )
 
 func TestMatchGlob(t *testing.T) {
@@ -442,10 +444,12 @@ func TestBuildJobIsRestrictedAndCarriesNoPassword(t *testing.T) {
 		env[e.Name] = e.Value
 	}
 	want := map[string]string{
-		"DOCKER_CONFIG":       "/docker",
-		"TRIVY_INSECURE":      "true",
-		"TRIVY_NON_SSL":       "true",
-		"TRIVY_DB_REPOSITORY": "mirror.internal/trivy-db",
+		"TRIVY_SKIP_VERSION_CHECK": "true",
+		"TRIVY_DISABLE_TELEMETRY":  "true",
+		"DOCKER_CONFIG":            "/docker",
+		"TRIVY_INSECURE":           "true",
+		"TRIVY_NON_SSL":            "true",
+		"TRIVY_DB_REPOSITORY":      "mirror.internal/trivy-db",
 	}
 	if !reflect.DeepEqual(env, want) {
 		t.Errorf("env = %v\n want %v", env, want)
@@ -473,11 +477,57 @@ func TestBuildJobIsRestrictedAndCarriesNoPassword(t *testing.T) {
 
 	// No credentials, https: none of that.
 	plain := r.buildJob("j", validConfig(), "x/y:1", "")
-	if n := len(plain.Spec.Template.Spec.Containers[0].Env); n != 1 {
-		t.Errorf("env has %d entries for an anonymous https registry, want only the DB repository", n)
+	if n := len(plain.Spec.Template.Spec.Containers[0].Env); n != 3 {
+		t.Errorf("env has %d entries for an anonymous https registry, want only the DB repository and the two switches", n)
 	}
 	if n := len(plain.Spec.Template.Spec.Volumes); n != 1 {
 		t.Errorf("an anonymous scan mounts %d volumes, want only /tmp", n)
+	}
+}
+
+// Trivy asks check.trivy.dev for its latest version and sends usage data with
+// the request on every scan unless both switches are given. Nobody running
+// Sentinel asked for that call, and an air-gapped cluster cannot make it.
+func TestBuildJobSwitchesOffTrivysVersionCheckAndTelemetry(t *testing.T) {
+	withAll := validConfig()
+	withAll.URL = "http://registry.internal:5000"
+	withAll.Username, withAll.Password, withAll.CACert = "robot", "s3cret", "PEM"
+	for name, job := range map[string]*batchv1.Job{
+		"anonymous": (&JobRunner{TrivyImage: "trivy:x"}).buildJob("j", validConfig(), "x/y:1", ""),
+		"mirrored":  (&JobRunner{TrivyImage: "trivy:x", DBRepository: "m/db", JavaDBRepository: "m/java", Insecure: true}).buildJob("j", withAll, "x/y:1", "j"),
+	} {
+		for _, c := range job.Spec.Template.Spec.Containers {
+			for _, switchOff := range []string{"TRIVY_SKIP_VERSION_CHECK", "TRIVY_DISABLE_TELEMETRY"} {
+				if !slices.Contains(c.Env, corev1.EnvVar{Name: switchOff, Value: "true"}) {
+					t.Errorf("%s: Trivy runs without %s=true: %v", name, switchOff, c.Env)
+				}
+			}
+		}
+	}
+}
+
+// The other Trivy Sentinel brings is the one Trivy Operator starts, which takes
+// no variable or flag from outside: the switches reach it in Trivy's config
+// file, from the values the installers and the offline bundle install it with.
+func TestOperatorValuesSwitchOffTrivysVersionCheckAndTelemetry(t *testing.T) {
+	raw, err := os.ReadFile("../../deploy/trivy-operator-values.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var values struct {
+		Trivy struct {
+			ConfigFile struct {
+				Scan map[string]any `json:"scan"`
+			} `json:"configFile"`
+		} `json:"trivy"`
+	}
+	if err := yaml.Unmarshal(raw, &values); err != nil {
+		t.Fatal(err)
+	}
+	for _, key := range []string{"skip-version-check", "disable-telemetry"} {
+		if values.Trivy.ConfigFile.Scan[key] != true {
+			t.Errorf("trivy.configFile.scan.%s = %v, want true", key, values.Trivy.ConfigFile.Scan[key])
+		}
 	}
 }
 
@@ -1066,6 +1116,8 @@ func TestBuildJobMountsTheCA(t *testing.T) {
 	}
 	// SSL_CERT_DIR adds to the system bundle. SSL_CERT_FILE would replace it,
 	// and Trivy could no longer download its database.
+	delete(env, "TRIVY_SKIP_VERSION_CHECK")
+	delete(env, "TRIVY_DISABLE_TELEMETRY")
 	if !reflect.DeepEqual(env, map[string]string{"SSL_CERT_DIR": "/registry-ca"}) {
 		t.Errorf("env = %v", env)
 	}
