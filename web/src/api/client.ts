@@ -228,6 +228,8 @@ export interface RsyslogConfig {
   policies: string[]
   enabled: boolean
   delivery?: DeliveryStatus
+  // There while the destination has not taken the Audit Log up to its end.
+  auditLog?: { behindSince: string; error: string }
 }
 
 export const rsyslogApi = {
@@ -496,6 +498,16 @@ export const topologyRetentionApi = {
     api.get('/network-topology/retention').then((r) => r.data),
   set: (cfg: TopologyRetention): Promise<TopologyRetention> =>
     api.put('/network-topology/retention', cfg).then((r) => r.data),
+}
+
+// days 0: kept for ever.
+export interface AuditRetention { days: number }
+
+export const auditRetentionApi = {
+  get: (): Promise<AuditRetention> =>
+    api.get('/audit/retention').then((r) => r.data),
+  set: (cfg: AuditRetention): Promise<AuditRetention> =>
+    api.put('/audit/retention', cfg).then((r) => r.data),
 }
 
 export interface InternalNetwork { name: string; cidr: string }

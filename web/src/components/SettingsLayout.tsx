@@ -76,18 +76,23 @@ function Ticks<T extends string>({ options, value, onChange }: {
 // things, in the same order.
 export interface EventFilter { eventTypes: string[]; severities: string[]; namespaces: string[]; policies: string[] }
 
-export function EventFilterFields({ value, onChange }: { value: EventFilter; onChange: (patch: Partial<EventFilter>) => void }) {
+// audit: the destination can also take the Audit Log; three types need the row.
+export function EventFilterFields({ value, onChange, audit }: { value: EventFilter; onChange: (patch: Partial<EventFilter>) => void; audit?: boolean }) {
+  // The Audit Log is sent whole: the rest is for the events.
+  const events = value.eventTypes.length === 0 || value.eventTypes.some(t => t !== 'audit')
   return (
     <>
-      <Field label="Event type" className="col-span-2">
+      <Field label="Event type" className={audit ? 'col-span-4' : 'col-span-2'}>
         <Ticks value={value.eventTypes} onChange={eventTypes => onChange({ eventTypes })}
-          options={[{ value: 'security', label: 'Security Events' }, { value: 'admission', label: 'Admission Events' }]} />
+          options={[{ value: 'security', label: 'Security Events' }, { value: 'admission', label: 'Admission Events' },
+            ...(audit ? [{ value: 'audit', label: 'Audit Log' }] : [])]} />
       </Field>
-      <Field label="Severity" className="col-span-2">
+      {events && <>
+      <Field label="Severity" className={audit ? 'col-span-2 col-start-1' : 'col-span-2'}>
         <Ticks value={value.severities} onChange={severities => onChange({ severities })}
           options={[{ value: 'warning', label: 'Warning' }, { value: 'critical', label: 'Critical' }]} />
       </Field>
-      <Field label="Namespaces (comma-separated)" className="col-span-2">
+      <Field label="Namespaces (comma-separated)" className={audit ? 'col-span-2 col-start-1' : 'col-span-2'}>
         <CommaListInput names className="h-8 font-mono text-xs" placeholder="All namespaces"
           value={value.namespaces} onChange={namespaces => onChange({ namespaces })} />
       </Field>
@@ -95,6 +100,7 @@ export function EventFilterFields({ value, onChange }: { value: EventFilter; onC
         <CommaListInput names className="h-8 font-mono text-xs" placeholder="All policies"
           value={value.policies} onChange={policies => onChange({ policies })} />
       </Field>
+      </>}
     </>
   )
 }

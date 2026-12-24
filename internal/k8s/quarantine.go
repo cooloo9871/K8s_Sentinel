@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -168,41 +169,73 @@ func (s *Store) serves(gvr schema.GroupVersionResource) bool {
 // ensureQuarantinePolicy creates the standing policy if it is not there yet, so
 // the first quarantine does not silently do nothing. Cilium's kind where the
 // cluster has it, as before; otherwise AdminNetworkPolicy.
-func (s *Store) ensureQuarantinePolicy(ctx context.Context) error {
+//
+// It says which policy that is, and whether this call made it.
+func (s *Store) ensureQuarantinePolicy(ctx context.Context) (name string, created bool, err error) {
 	if s.typed == nil {
-		return fmt.Errorf("kubernetes client not initialised")
+		return "", false, fmt.Errorf("kubernetes client not initialised")
 	}
 	gvr, policy := ccnpGVR, quarantinePolicy
 	if !s.serves(ccnpGVR) {
 		if !s.serves(anpGVR) {
-			return fmt.Errorf("quarantine needs Cilium or the AdminNetworkPolicy API, and this cluster has neither")
+			return "", false, fmt.Errorf("quarantine needs Cilium or the AdminNetworkPolicy API, and this cluster has neither")
 		}
 		gvr, policy = anpGVR, adminQuarantinePolicy
 	}
-	_, err := s.client.Resource(gvr).Get(ctx, quarantinePolicyName, metav1.GetOptions{})
+	made := policy()
+	name = made.GetKind() + " " + quarantinePolicyName
+	_, err = s.client.Resource(gvr).Get(ctx, quarantinePolicyName, metav1.GetOptions{})
 	if err == nil {
-		return nil
+		return name, false, nil
 	}
 	if !k8serrors.IsNotFound(err) {
-		return fmt.Errorf("check quarantine policy: %w", err)
+		return "", false, fmt.Errorf("check quarantine policy: %w", err)
 	}
-	if _, err := s.client.Resource(gvr).Create(ctx, policy(), metav1.CreateOptions{}); err != nil {
+	if _, err := s.client.Resource(gvr).Create(ctx, made, metav1.CreateOptions{}); err != nil {
 		if k8serrors.IsAlreadyExists(err) {
-			return nil // another request got there first
+			return name, false, nil // another request got there first
 		}
-		return fmt.Errorf("create quarantine policy: %w", err)
+		return "", false, fmt.Errorf("create quarantine policy: %w", err)
 	}
-	return nil
+	return name, true, nil
+}
+
+// Quarantined is what quarantine puts on a pod, and the cluster-wide policy
+// that makes the label mean something. Empty is a pod that is not contained.
+type Quarantined struct {
+	Label  string `json:"label,omitempty"`
+	By     string `json:"quarantinedBy,omitempty"`
+	At     string `json:"quarantinedAt,omitempty"`
+	Policy string `json:"policy,omitempty"`
+}
+
+func quarantinedOf(p *corev1.Pod, policy string) Quarantined {
+	q := Quarantined{By: p.Annotations[quarantineByAnnotation], At: p.Annotations[quarantineAtAnnotation], Policy: policy}
+	if v, ok := p.Labels[QuarantineLabel]; ok {
+		q.Label = QuarantineLabel + "=" + v
+	}
+	return q
 }
 
 // Quarantine contains a pod. The policy is ensured first: labelling a pod when
 // nothing selects the label would report success and contain nothing.
-func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) error {
+//
+// It returns what the pod carried before and carries now, for the Audit Log.
+// The policy is in the first only when it was there already: the first
+// quarantine on a cluster is what creates it.
+func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) (was, now Quarantined, err error) {
 	if namespace == "" || pod == "" {
-		return fmt.Errorf("namespace and pod are required")
+		return was, now, fmt.Errorf("namespace and pod are required")
 	}
-	if err := s.ensureQuarantinePolicy(ctx); err != nil {
-		return err
+	policy, created, err := s.ensureQuarantinePolicy(ctx)
+	if err != nil {
+		return was, now, err
+	}
+	if before, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{}); err == nil {
+		was = quarantinedOf(before, policy)
+	}
+	if created {
+		was.Policy = ""
 	}
 	patch := fmt.Sprintf(
 		`{"metadata":{"labels":{%q:"true"},"annotations":{%q:%q,%q:%q}}}`,
@@ -210,58 +243,70 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) error
 		quarantineByAnnotation, by,
 		quarantineAtAnnotation, time.Now().UTC().Format(time.RFC3339),
 	)
-	if err := s.patchPod(ctx, namespace, pod, patch); err != nil {
-		return err
+	after, err := s.patchPod(ctx, namespace, pod, patch)
+	if err != nil {
+		if created {
+			// The pod is as it was, and the policy is there that was not.
+			return Quarantined{}, Quarantined{Policy: policy}, err
+		}
+		return was, now, err
 	}
 	s.invalidateAttribution()
-	return nil
+	return was, quarantinedOf(after, policy), nil
 }
 
 // Release lets a pod back onto the network by removing the label. The
 // annotations go with it, so a pod quarantined again later does not carry the
 // previous decision's timestamp.
-func (s *Store) Release(ctx context.Context, namespace, pod string) error {
+//
+// It returns what the pod carried before, for the Audit Log.
+func (s *Store) Release(ctx context.Context, namespace, pod string) (was Quarantined, err error) {
+	if s.typed != nil {
+		if before, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{}); err == nil {
+			was = quarantinedOf(before, "")
+		}
+	}
 	patch := fmt.Sprintf(
 		`{"metadata":{"labels":{%q:null},"annotations":{%q:null,%q:null}}}`,
 		QuarantineLabel, quarantineByAnnotation, quarantineAtAnnotation,
 	)
-	if err := s.patchPod(ctx, namespace, pod, patch); err != nil {
-		return err
+	if _, err := s.patchPod(ctx, namespace, pod, patch); err != nil {
+		return was, err
 	}
 	s.invalidateAttribution()
 	// The denials in the topology buffer were caused by the policy just lifted,
 	// so they describe a state that no longer exists.
 	s.PruneBlockedFor(namespace, pod)
-	return nil
+	return was, nil
 }
 
-func (s *Store) patchPod(ctx context.Context, namespace, pod, patch string) error {
+func (s *Store) patchPod(ctx context.Context, namespace, pod, patch string) (*corev1.Pod, error) {
 	if s.typed == nil {
-		return fmt.Errorf("kubernetes client not initialised")
+		return nil, fmt.Errorf("kubernetes client not initialised")
 	}
-	_, err := s.typed.CoreV1().Pods(namespace).Patch(
+	patched, err := s.typed.CoreV1().Pods(namespace).Patch(
 		ctx, pod, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
 	switch {
 	case err == nil:
-		return nil
+		return patched, nil
 	case k8serrors.IsNotFound(err):
 		// The commonest refusal by far: events outlive the pods that raised them,
 		// so the button is still there on an event whose workload was replaced
 		// hours ago. "not found" alone reads like a bug in Sentinel.
-		return fmt.Errorf("pod %s/%s no longer exists; it was probably replaced since this event",
+		return nil, fmt.Errorf("pod %s/%s no longer exists; it was probably replaced since this event",
 			namespace, pod)
 	case k8serrors.IsForbidden(err) && strings.Contains(err.Error(), "security context constraint"):
 		// OpenShift checks a pod again when it is changed, against what the
 		// one changing it and the pod's own ServiceAccount may use. A pod an
 		// administrator made directly runs under the administrator's rights,
 		// which neither has.
-		return fmt.Errorf("OpenShift refused the label on pod %s/%s: it runs under a security context constraint that neither its ServiceAccount nor Sentinel may use, as a pod created directly by an administrator does",
+		return nil, fmt.Errorf("OpenShift refused the label on pod %s/%s: it runs under a security context constraint that neither its ServiceAccount nor Sentinel may use, as a pod created directly by an administrator does",
 			namespace, pod)
 	case k8serrors.IsForbidden(err):
-		return fmt.Errorf("not allowed to label pod %s/%s; the ClusterRole needs pods/patch: %w",
+		return nil, fmt.Errorf("not allowed to label pod %s/%s; the ClusterRole needs pods/patch: %w",
 			namespace, pod, err)
 	default:
-		return fmt.Errorf("label pod %s/%s: %w", namespace, pod, err)
+		return nil, fmt.Errorf("label pod %s/%s: %w", namespace, pod, err)
 	}
 }
 

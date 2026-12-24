@@ -51,7 +51,7 @@ func quarantineStore(objs ...*corev1.Pod) *Store {
 func TestQuarantineLabelsThePod(t *testing.T) {
 	s := quarantineStore(suspectPod())
 
-	if err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
 		t.Fatalf("Quarantine: %v", err)
 	}
 
@@ -76,7 +76,7 @@ func TestQuarantineLabelsThePod(t *testing.T) {
 func TestQuarantineCreatesTheStandingPolicy(t *testing.T) {
 	s := quarantineStore(suspectPod())
 
-	if err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
 		t.Fatalf("Quarantine: %v", err)
 	}
 
@@ -117,10 +117,10 @@ func TestQuarantineCreatesTheStandingPolicy(t *testing.T) {
 func TestQuarantineIsRepeatable(t *testing.T) {
 	s := quarantineStore(suspectPod())
 	ctx := context.Background()
-	if err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
 		t.Fatalf("first: %v", err)
 	}
-	if err := s.Quarantine(ctx, "demo", "compromised", "sam"); err != nil {
+	if _, _, err := s.Quarantine(ctx, "demo", "compromised", "sam"); err != nil {
 		t.Fatalf("second: %v", err)
 	}
 }
@@ -128,10 +128,10 @@ func TestQuarantineIsRepeatable(t *testing.T) {
 func TestReleaseRemovesTheLabelAndTheRecord(t *testing.T) {
 	s := quarantineStore(suspectPod())
 	ctx := context.Background()
-	if err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Release(ctx, "demo", "compromised"); err != nil {
+	if _, err := s.Release(ctx, "demo", "compromised"); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
 
@@ -153,7 +153,7 @@ func TestListQuarantinedReadsTheCluster(t *testing.T) {
 		ObjectMeta: metav1.ObjectMeta{Name: "healthy", Namespace: "demo"},
 	})
 	ctx := context.Background()
-	if err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(ctx, "demo", "compromised", "andy"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -171,7 +171,7 @@ func TestListQuarantinedReadsTheCluster(t *testing.T) {
 
 func TestQuarantineNeedsAPod(t *testing.T) {
 	s := quarantineStore()
-	if err := s.Quarantine(context.Background(), "demo", "", "andy"); err == nil {
+	if _, _, err := s.Quarantine(context.Background(), "demo", "", "andy"); err == nil {
 		t.Error("an empty pod name was accepted")
 	}
 }
@@ -196,7 +196,7 @@ func TestReleaseClearsTheDenialsItCaused(t *testing.T) {
 			Verdict: "allowed", Count: 9, LastSeen: now},
 	})
 
-	if err := s.Release(context.Background(), "demo", "compromised"); err != nil {
+	if _, err := s.Release(context.Background(), "demo", "compromised"); err != nil {
 		t.Fatalf("Release: %v", err)
 	}
 
@@ -223,7 +223,7 @@ func TestReleaseClearsTheDenialsItCaused(t *testing.T) {
 func TestQuarantiningAGonePodSaysWhy(t *testing.T) {
 	s := quarantineStore() // no pods at all
 
-	err := s.Quarantine(context.Background(), "demo", "long-gone", "andy")
+	_, _, err := s.Quarantine(context.Background(), "demo", "long-gone", "andy")
 	if err == nil {
 		t.Fatal("quarantining a pod that does not exist reported success")
 	}
@@ -242,7 +242,7 @@ func TestQuarantineWithoutCiliumUsesAdminNetworkPolicy(t *testing.T) {
 	})
 	s := NewStore(dyn, typed, nil, "")
 
-	if err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
+	if _, _, err := s.Quarantine(context.Background(), "demo", "compromised", "andy"); err != nil {
 		t.Fatalf("Quarantine: %v", err)
 	}
 	got, err := dyn.Resource(anpGVR).Get(context.Background(), quarantinePolicyName, metav1.GetOptions{})
@@ -273,7 +273,7 @@ func TestQuarantineRefusedWhereNothingCanIsolate(t *testing.T) {
 	typed := k8sfake.NewSimpleClientset(suspectPod())
 	s := NewStore(emptyPolicyClient(), typed, nil, "")
 
-	err := s.Quarantine(context.Background(), "demo", "compromised", "andy")
+	_, _, err := s.Quarantine(context.Background(), "demo", "compromised", "andy")
 	if err == nil || !strings.Contains(err.Error(), "AdminNetworkPolicy") {
 		t.Fatalf("err = %v, want a refusal naming what is missing", err)
 	}

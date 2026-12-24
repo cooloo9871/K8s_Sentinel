@@ -644,10 +644,14 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | `topology-history/` | Every connection the Network Topology saw, one compressed file an hour, for the days the retention says. Tens of kilobytes an hour on a small cluster; it grows with the number of pods that talk to each other, and with pods that come and go |
 | `alerts.json` | Webhook alert rules |
 | `rsyslog.json` | Syslog forwarding settings |
+| `audit/` | The Audit Log, one file a day, with the retention period in `retention`. Kept for ever unless **Settings → Event Retention → Audit Log** says otherwise |
+| `audit-forward.json` | For each syslog destination that takes the Audit Log, the place in the log it has been sent up to |
 | `admission-events.json` | Admission events (default 500, 30-day TTL) |
 | `security-events.json` | Security events (default 800, 7-day TTL) |
 | `registries.json` | Registries to scan, including their credentials |
 | `registry-scans/` | Registry scan results, a directory per registry |
+
+A syslog destination that takes the Audit Log over TCP is sent each entry until the receiver has read it, and is shown as behind while it has not, **only when Sentinel's connection ends at the syslog receiver itself**: give the destination the receiver's own address, or one that reaches it through layer-4 pass-through that carries the connection's close from end to end. Through a proxy or load balancer that ends the TCP connection and opens its own (HAProxy in `mode tcp`, nginx `stream`) nothing is guaranteed and nothing is shown: entries sent while the receiver behind it is stopped or stuck are lost, and Sentinel cannot tell. See [Syslog](features.md) for what was measured.
 
 ```yaml
 volumeMounts:

@@ -35,6 +35,7 @@ type Config struct {
 	Dispatcher      *alert.Dispatcher
 	Rsyslog         *rsyslog.Store
 	RsyslogDispatch *rsyslog.Dispatcher
+	AuditForward    *rsyslog.AuditForwarder
 	Admission       *admission.Store
 	Security        *security.Store
 	Audit           *audit.Store
@@ -251,7 +252,7 @@ func New(cfg Config) http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(clusterWide, need(auth.AreaNotifications, view))
 			r.Get("/api/alerts", listAlerts(cfg.Alerts, cfg.Dispatcher))
-			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog, cfg.RsyslogDispatch))
+			r.Get("/api/rsyslog", listRsyslog(cfg.Rsyslog, cfg.RsyslogDispatch, cfg.AuditForward))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNotifications, manage), logGate)
 				r.Post("/api/alerts/test", testAlert(cfg.Dispatcher))
@@ -259,8 +260,8 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/alerts/{id}", updateAlert(cfg.Alerts))
 				r.Delete("/api/alerts/{id}", deleteAlert(cfg.Alerts))
 				r.Post("/api/rsyslog/test", testRsyslog(cfg.RsyslogDispatch))
-				r.Post("/api/rsyslog", createRsyslog(cfg.Rsyslog))
-				r.Put("/api/rsyslog/{id}", updateRsyslog(cfg.Rsyslog))
+				r.Post("/api/rsyslog", createRsyslog(cfg.Rsyslog, cfg.AuditForward))
+				r.Put("/api/rsyslog/{id}", updateRsyslog(cfg.Rsyslog, cfg.AuditForward))
 				r.Delete("/api/rsyslog/{id}", deleteRsyslog(cfg.Rsyslog))
 			})
 		})
@@ -270,6 +271,7 @@ func New(cfg Config) http.Handler {
 			r.Use(clusterWide, need(auth.AreaSystem, view))
 			r.Get("/api/audit", listAudit(cfg.Audit))
 			r.Get("/api/audit/export", exportAudit(cfg.Audit))
+			r.Get("/api/audit/retention", getAuditRetention(cfg.Audit))
 			r.Get("/api/users", listUsersHandler(cfg.Users))
 			r.Get("/api/roles", listRolesHandler(cfg.Roles, cfg.Users))
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
@@ -288,6 +290,7 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
 				r.Put("/api/network-topology/retention", setTopologyHistoryConfig(cfg.Store))
+				r.Put("/api/audit/retention", setAuditRetention(cfg.Audit))
 				r.Put("/api/settings/internal-networks", setInternalNetworks(cfg.Store))
 				r.Put("/api/settings/directory", setDirectorySettings(cfg.DirectorySettings, cfg.Roles, cfg.Users))
 				r.Post("/api/settings/directory/test", testDirectorySettings(cfg.DirectorySettings, cfg.Directory))

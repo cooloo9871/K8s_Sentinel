@@ -469,8 +469,8 @@ func TestAnAdministratorTakesAccountsAwayAtTheCeiling(t *testing.T) {
 	if w, _ := s.as("root", http.MethodDelete, "/api/users/mk5", nil); w.Code != http.StatusInsufficientStorage {
 		t.Errorf("deleting an account on a full volume: %d %s", w.Code, w.Body)
 	}
-	if len(stillAllowed) != 7 {
-		t.Errorf("%d routes are allowed on a full volume, which is the owner's list of 7", len(stillAllowed))
+	if len(stillAllowed) != 8 {
+		t.Errorf("%d routes are allowed on a full volume, which is the owner's list of 7 and the Audit Log's own retention", len(stillAllowed))
 	}
 }
 

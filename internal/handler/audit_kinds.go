@@ -107,6 +107,7 @@ var auditRoutes = map[string]auditSpec{
 	"PUT /api/security-events/retention":  {kindRetention, verbChange, "Set security event retention"},
 	"PUT /api/admission-events/retention": {kindRetention, verbChange, "Set admission event retention"},
 	"PUT /api/network-topology/retention": {kindRetention, verbChange, "Set topology history retention"},
+	"PUT /api/audit/retention":            {kindRetention, verbChange, "Set audit log retention"},
 	"PUT /api/settings/internal-networks": {kindNetworks, verbChange, "Set internal networks"},
 	"PUT /api/settings/directory":         {kindDirectory, verbChange, "Set Active Directory settings"},
 	"POST /api/settings/directory/test":   {kindDirectory, verbTest, "Test Active Directory settings"},
@@ -151,7 +152,10 @@ var auditKinds = map[string]audit.Schema{
 	kindAdmission: nil,
 	kindBinding:   nil,
 
-	kindPod:     {},
+	// k8s.Quarantined
+	kindPod: {
+		"label": {Class: plain}, "quarantinedBy": {Class: plain}, "quarantinedAt": {Class: plain}, "policy": {Class: plain},
+	},
 	kindSession: userFields,
 	kindUser:    userFields,
 

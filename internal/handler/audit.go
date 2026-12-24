@@ -29,6 +29,7 @@ var stillAllowed = map[string]string{
 	"PUT /api/security-events/retention":       "lowering it frees room",
 	"PUT /api/admission-events/retention":      "lowering it frees room",
 	"PUT /api/network-topology/retention":      "lowering it frees room",
+	"PUT /api/audit/retention":                 "it removes old days of the log itself",
 	"DELETE /api/registries/{id}":              "removes the scan results kept for it",
 	"DELETE /api/discovery/profiles":           "removes what was learned",
 	"POST /api/quarantine":                     "containing a pod cannot wait for a disk",
@@ -522,6 +523,7 @@ type auditRec struct {
 	schema audit.Schema
 	// A test is about to reach out: see reachesOut.
 	outbound bool
+	partly   bool
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
 	// room sets room aside for the entry of an administrator's taking an
@@ -630,6 +632,10 @@ func (a *auditRec) cause(err error) { a.err = err }
 // written as that; refused before, it is a refusal like any other.
 func (a *auditRec) reachesOut() { a.outbound = true }
 
+// didPartOf is what a handler says when the request failed and had changed
+// something by then: was and now are that, and the entry lists it.
+func (a *auditRec) didPartOf() { a.partly = true }
+
 // names says the fields of was and now are names somebody chose (a policy's),
 // not fields: none of them is read as a credential's.
 func (a *auditRec) names() { a.schema = audit.Schema{"*": {Class: audit.Plain}} }
@@ -663,10 +669,10 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 		e.Reason = reasonWritten(rec.said.Bytes(), detail.err, body, e.Namespace, e.Name, e.User)
 		// Nothing changed, so there are no changes to list. A test changes
 		// nothing either way: one that reached out lists what was tried.
-		if !detail.outbound {
+		if !detail.outbound && !detail.partly {
 			return e
 		}
-		e.Outbound = true
+		e.Outbound = detail.outbound
 	}
 	schema, classified := auditKinds[spec.kind]
 	if !classified {
