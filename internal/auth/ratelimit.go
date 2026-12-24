@@ -71,6 +71,17 @@ func (l *LoginLimiter) gcLocked() {
 	}
 }
 
+// Forgive takes back one attempt: the one that was counted and then not
+// looked at, because Sentinel was busy. Whoever is told to come back is not
+// to find, when they do, that being told so used up their attempts.
+func (l *LoginLimiter) Forgive(key string) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if w := l.attempts[key]; w != nil && w.count > 0 {
+		w.count--
+	}
+}
+
 // Reset clears a key, called on a successful login so a legitimate user is not
 // throttled by their own earlier typos.
 func (l *LoginLimiter) Reset(key string) {

@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -28,6 +29,15 @@ const (
 	// use is longer than one window; a manifest of two megabytes takes some
 	// hundred and thirty round trips, where it took a handful.
 	receiveBuffer = 16 << 10
+	// The same for what Sentinel has sent and the other side has not read:
+	// an answer that nobody reads is the kernel's to keep too, megabytes of
+	// it for each connection while the buffer is left to grow, and a few
+	// hundred connections that asked for the page's script and read nothing
+	// were all the memory the Pod may have. The kernel keeps twice this, so
+	// every connection together has at most 64 MiB waiting to be read. Only
+	// so much is on its way at a time: the page's script, 340 KB, takes ten
+	// round trips, a second on a link of 100 ms.
+	sendBuffer = 32 << 10
 	// A browser holds a few connections for a signed-in user, the streams of
 	// the page it shows among them. When this many are open and another
 	// arrives, one that nobody is waiting on is closed for it: see makeRoom.
@@ -56,6 +66,12 @@ const (
 	maxOrdinary = maxConnections * 7 / 8
 )
 
+// How long a write may wait for the other side to read. A reader that
+// takes nothing for this long is gone, or was never going to read: its
+// connection is closed, and its place is free. It is counted for each
+// write, so an answer of any length gets through to a slow reader.
+var unread = 30 * time.Second
+
 func listen(ctx context.Context, addr string) (net.Listener, error) {
 	lc := net.ListenConfig{Control: func(_, _ string, c syscall.RawConn) error {
 		var failed error
@@ -63,6 +79,9 @@ func listen(ctx context.Context, addr string) (net.Listener, error) {
 			// Set on the listening socket, it is what every connection
 			// accepted from it starts with and stays at.
 			failed = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, receiveBuffer)
+			if failed == nil {
+				failed = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF, sendBuffer)
+			}
 		}); err != nil {
 			return err
 		}
@@ -208,6 +227,8 @@ type placedConn struct {
 	net.Conn
 	l    *fewListener
 	once sync.Once
+	// A handler has set a deadline for its own writes: see Write.
+	timed atomic.Bool
 	// These are the listener's, under its lock.
 	doing    int
 	since    time.Time
@@ -292,6 +313,25 @@ func (c *placedConn) Serve(account string) bool {
 	c.l.serving[account]++
 	c.account = account
 	return true
+}
+
+// Write gives each write so long to be taken (unread), unless whoever writes
+// has set a time of its own.
+func (c *placedConn) Write(b []byte) (int, error) {
+	if !c.timed.Load() {
+		_ = c.Conn.SetWriteDeadline(time.Now().Add(unread))
+	}
+	return c.Conn.Write(b)
+}
+
+func (c *placedConn) SetWriteDeadline(t time.Time) error {
+	c.timed.Store(!t.IsZero())
+	return c.Conn.SetWriteDeadline(t)
+}
+
+func (c *placedConn) SetDeadline(t time.Time) error {
+	c.timed.Store(!t.IsZero())
+	return c.Conn.SetDeadline(t)
 }
 
 func (c *placedConn) Close() error {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"maps"
 	"net/http"
 	"net/url"
 	"slices"
@@ -83,7 +84,7 @@ func New(cfg Config) http.Handler {
 	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
 
 	// Public auth
-	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
+	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
 	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret, cfg.Audit))
 
 	// The routes with logGate among their checks; filled in once they are all
@@ -110,18 +111,18 @@ func New(cfg Config) http.Handler {
 		r.Get("/api/auth/me", meHandler(cfg.Users))
 		r.With(ownOrAdministered, logGate).Put("/api/users/{username}/password", changePasswordHandler(cfg.Users, cfg.Secret))
 		r.Get("/api/namespaces", listNamespaces(cfg.Store))
-		r.Get("/api/pods/{namespace}/{pod}/labels", getPodLabels(cfg.Store))
-		r.Post("/api/selector-preview", selectorPreview(cfg.Store))
+		r.Get("/api/pods/{namespace}/{pod}/labels", bounded(getPodLabels(cfg.Store)))
+		r.Post("/api/selector-preview", bounded(selectorPreview(cfg.Store)))
 		r.Get("/api/cluster/cidr", getClusterCIDR(cfg.Store))
 
 		// Tracing Policy, with the templates and the discovery it is written from.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaTracing, view))
-			r.Get("/api/policies", listPolicies(cfg.Store))
+			r.Get("/api/policies", bounded(listPolicies(cfg.Store)))
 			r.Post("/api/policies/preview", previewPolicy)
-			r.Get("/api/policies/{name}", getPolicy(cfg.Store))
-			r.Get("/api/workloads", listWorkloads(cfg.Store))
-			r.Get("/api/discovery/profiles", getDiscoveryProfiles(cfg.Store))
+			r.Get("/api/policies/{name}", bounded(getPolicy(cfg.Store)))
+			r.Get("/api/workloads", bounded(listWorkloads(cfg.Store)))
+			r.Get("/api/discovery/profiles", bounded(getDiscoveryProfiles(cfg.Store)))
 			r.With(clusterWide).Get("/api/mode", getMode(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage))
@@ -146,7 +147,7 @@ func New(cfg Config) http.Handler {
 		// each template.
 		r.Group(func(r chi.Router) {
 			r.Use(needAny(perm{auth.AreaTracing, view}, perm{auth.AreaNetwork, view}, perm{auth.AreaAdmission, view}))
-			r.Get("/api/templates", listTemplates(cfg.Store))
+			r.Get("/api/templates", bounded(listTemplates(cfg.Store)))
 			r.Group(func(r chi.Router) {
 				r.Use(needAny(perm{auth.AreaTracing, manage}, perm{auth.AreaNetwork, manage}, perm{auth.AreaAdmission, manage}), clusterWide, logGate)
 				r.Post("/api/templates", createTemplate(cfg.Store))
@@ -160,11 +161,11 @@ func New(cfg Config) http.Handler {
 			r.Use(need(auth.AreaNetwork, view))
 			// The topology is the one view an account limited to namespaces sees
 			// whole: a connection has two ends, and the far one is seldom its own.
-			r.Get("/api/network-topology", getNetworkTopology(cfg.Store))
+			r.Get("/api/network-topology", bounded(getNetworkTopology(cfg.Store)))
 			r.Get("/api/cilium/status", getCiliumStatus(cfg.Store))
-			r.Get("/api/cilium/flows/stream", liveStream(cfg.Users, streamCiliumFlows(cfg.Store)))
-			r.Get("/api/cnp", listCNP(cfg.Store))
-			r.Get("/api/cnp/{name}", getCNP(cfg.Store))
+			r.Get("/api/cilium/flows/stream", liveStream(cfg.Users, cfg.Roles, streamCiliumFlows(cfg.Store)))
+			r.Get("/api/cnp", bounded(listCNP(cfg.Store)))
+			r.Get("/api/cnp/{name}", bounded(getCNP(cfg.Store)))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNetwork, manage), logGate)
 				r.Post("/api/cnp", applyCNP(cfg.Store))
@@ -177,10 +178,10 @@ func New(cfg Config) http.Handler {
 		// namespaces has those marked for them; see vap_scope.go.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaAdmission, view))
-			r.Get("/api/vap", listVAP(cfg.Store))
-			r.Get("/api/vap/{name}", getVAP(cfg.Store))
-			r.Get("/api/vap-bindings", listVAPBindings(cfg.Store))
-			r.Get("/api/vap-bindings/{name}", getVAPBinding(cfg.Store))
+			r.Get("/api/vap", bounded(listVAP(cfg.Store)))
+			r.Get("/api/vap/{name}", bounded(getVAP(cfg.Store)))
+			r.Get("/api/vap-bindings", bounded(listVAPBindings(cfg.Store)))
+			r.Get("/api/vap-bindings/{name}", bounded(getVAPBinding(cfg.Store)))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaAdmission, manage), logGate)
 				r.Post("/api/vap", applyVAP(cfg.Store, cfg.VulnGate.Refresh))
@@ -195,7 +196,7 @@ func New(cfg Config) http.Handler {
 		// Quarantine.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaQuarantine, view))
-			r.Get("/api/quarantine", listQuarantined(cfg.Store))
+			r.Get("/api/quarantine", bounded(listQuarantined(cfg.Store)))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaQuarantine, manage), logGate)
 				r.Post("/api/quarantine", quarantinePod(cfg.Store))
@@ -206,11 +207,11 @@ func New(cfg Config) http.Handler {
 		// Events, and whether they are arriving.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaEvents, view))
-			r.Get("/api/events/stream", liveStream(cfg.Users, streamTetragonEvents(cfg.Store)))
-			r.Get("/api/admission-events", listAdmissionEvents(cfg.Admission))
-			r.Get("/api/admission-events/stream", liveStream(cfg.Users, streamAdmissionEvents(cfg.Admission)))
-			r.Get("/api/security-events", listSecurityEvents(cfg.Security))
-			r.Get("/api/security-events/stream", liveStream(cfg.Users, streamSecurityEvents(cfg.Security)))
+			r.Get("/api/events/stream", liveStream(cfg.Users, cfg.Roles, streamTetragonEvents(cfg.Store)))
+			r.Get("/api/admission-events", bounded(listAdmissionEvents(cfg.Admission)))
+			r.Get("/api/admission-events/stream", liveStream(cfg.Users, cfg.Roles, streamAdmissionEvents(cfg.Admission)))
+			r.Get("/api/security-events", bounded(listSecurityEvents(cfg.Security)))
+			r.Get("/api/security-events/stream", liveStream(cfg.Users, cfg.Roles, streamSecurityEvents(cfg.Security)))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))
@@ -229,14 +230,14 @@ func New(cfg Config) http.Handler {
 		// Vulnerabilities, of what runs and of what a registry holds.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaVulnerabilities, view))
-			r.Get("/api/vulnerabilities", getVulnerabilities(cfg.Store))
-			r.Get("/api/vulnerabilities/match", matchVulnerabilities(cfg.Store))
-			r.Get("/api/vulnerabilities/{namespace}/{kind}/{name}", getWorkloadVulnerabilities(cfg.Store))
+			r.Get("/api/vulnerabilities", bounded(getVulnerabilities(cfg.Store)))
+			r.Get("/api/vulnerabilities/match", bounded(matchVulnerabilities(cfg.Store)))
+			r.Get("/api/vulnerabilities/{namespace}/{kind}/{name}", bounded(getWorkloadVulnerabilities(cfg.Store)))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/registries", listRegistries(cfg.Registries, cfg.RegistryScans))
-				r.Get("/api/registries/{id}/images", registryImages(cfg.Registries, cfg.RegistryScans))
-				r.Get("/api/registries/{id}/findings", registryFindings(cfg.RegistryScans))
+				r.Get("/api/registries/{id}/images", bounded(registryImages(cfg.Registries, cfg.RegistryScans)))
+				r.Get("/api/registries/{id}/findings", bounded(registryFindings(cfg.RegistryScans)))
 				r.Group(func(r chi.Router) {
 					r.Use(need(auth.AreaVulnerabilities, manage), logGate)
 					r.Post("/api/registries", createRegistry(cfg.Registries, cfg.RegistryScans))
@@ -284,7 +285,7 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/users/{username}/role", setUserRoleHandler(cfg.Users, cfg.Roles))
 				r.Delete("/api/users/{username}", deleteUserHandler(cfg.Users))
 				r.Post("/api/roles", createRoleHandler(cfg.Roles))
-				r.Put("/api/roles/{name}", updateRoleHandler(cfg.Roles))
+				r.Put("/api/roles/{name}", updateRoleHandler(cfg.Roles, cfg.Users))
 				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users, cfg.DirectorySettings))
 				r.Put("/api/settings/session-ttl", setSessionTTLHandler(cfg.Users))
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
@@ -407,7 +408,7 @@ func (s *streams) ended(user, session string) {
 }
 
 // liveStream goes in front of an event stream's handler.
-func liveStream(users *auth.UserStore, next http.HandlerFunc) http.HandlerFunc {
+func liveStream(users *auth.UserStore, roles *auth.RoleStore, next http.HandlerFunc) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if c := ConnOf(r.Context()); c != nil && !c.Stream() {
 			writeError(w, http.StatusServiceUnavailable, tooManyStreams)
@@ -436,9 +437,16 @@ func liveStream(users *auth.UserStore, next http.HandlerFunc) http.HandlerFunc {
 		}()
 		// The session was found good before the stream was listed here. If
 		// it ended in between, nothing has ended the stream: so look again.
-		if c := claimsFromCtx(r); c != nil && !stillAs(users, c) {
-			http.Error(w, "unauthorized", http.StatusUnauthorized)
-			return
+		// The same for what its role grants, which may have been changed.
+		if c := claimsFromCtx(r); c != nil {
+			if !stillAs(users, c) {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
+			if def, ok := roles.Get(c.Role); !ok || !maps.Equal(def.Permissions, c.Perms) {
+				writeError(w, http.StatusForbidden, "this account's role was changed: ask again")
+				return
+			}
 		}
 		next(w, r.WithContext(ctx))
 	}

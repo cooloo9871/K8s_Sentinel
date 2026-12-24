@@ -1140,7 +1140,43 @@ server by a gate that, while the flag is set, allows only `GET /api/auth/me` and
 the account's own password change. Passwords are at least 8 characters. Failed
 logins are rate limited per source IP (5 per minute, then a brief block), keyed
 on the source rather than the username so an attacker cannot lock a real user
-out. Changing your own password requires the current one; an admin resetting
+out. A password check costs a hash (some 60 ms of a processor), so
+`signIns` (`internal/handler/signin.go`) lets few be made at once: an address
+has one under way at a time, and there are three lines, each checked one at a
+time, of at most 16, 16 and 128 waiting, one for addresses an account that manages the system has signed in from, one
+for addresses any other account has, and one for all others. The first is
+apart because accounts that manage nothing can sign in rightly, again and
+again, from their own addresses: four of them filled the line there was for
+both. Those addresses are kept in memory for each account, the last 8
+of each, for 4096 accounts; when there are more, room is made by the account
+that signed in longest ago among those that do not manage the system, so no
+other account's sign-ins put an administrator's addresses out. A sign-in that
+finds its line full is answered 503 without a hash, and `Forgive` takes it back
+out of the address's five attempts a minute, as it does the 429 of an address
+with one under way.
+
+The lists that grow with the cluster are answered through `bounded`
+(`internal/handler/lists.go`): the policies of every kind, workloads, the
+topology, the events, the vulnerability reports and the registries' images and
+findings, and the routes that answer one policy, which can be half a megabyte
+(16 requests for one of 544 KB had the Pod killed as well). Each is built in memory from what the cluster answers; with 2.4 MB of
+network policies one answer costs some 20 MB while it is built, and 16 at once
+from one view-only account had the Pod killed. Through the gate an account has
+one such request under way at a time and up to 16 waiting (a further one is
+429). There are four turns to build: a list takes one, two when its last
+answer was over 256 KiB, all four when it was over 1 MiB or there has been none
+since Sentinel started, so large lists are
+built one at a time. An account that manages the system takes its turn ahead of
+the others and is not refused for waiting, so it reads a list that takes
+longer than 20 seconds to build next after the one being built; it does not
+build beside a large one, since two at once are what the memory does not hold. What was built is kept as the bytes of the answer only, and the
+answers being written have a sum of at most 32 MiB, 24 MiB of it for accounts
+that do not manage the system; an answer larger than what is left goes out when
+it is the only one. A request of another account that has not had its turn in
+20 seconds is answered 503 with `Retry-After`; the web client asks a read
+again twice, as told, before a page shows the refusal. Unbounded, 300 connections that each
+signed in from another address kept the Pod's processors on hashes until the
+liveness probe timed out. Changing your own password requires the current one; an admin resetting
 another account's does not. Every sign-in attempt is written to the audit log —
 success, wrong credentials, and rate-limited alike — recording the account it
 targeted, the source IP, and the outcome (the password is never recorded).
