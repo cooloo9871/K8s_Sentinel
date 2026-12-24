@@ -31,10 +31,10 @@ func keepWithinMemoryLimit() {
 
 // runtimeShare is how much of the container's memory the runtime is told it
 // may use: nine tenths of what is left once the kernel has what it may keep of
-// the connections (see receiveBuffer), which is counted against the container
+// the connections (see receiveBuffer and sendBuffer), which is counted against the container
 // and is not the runtime's to collect.
 func runtimeShare(limit int64) int64 {
-	if kernel := int64(maxConnections * 2 * receiveBuffer); limit > 2*kernel {
+	if kernel := int64(maxConnections * 2 * (receiveBuffer + sendBuffer)); limit > 2*kernel {
 		limit -= kernel
 	}
 	return limit / 10 * 9

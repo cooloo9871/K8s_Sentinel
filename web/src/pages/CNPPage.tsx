@@ -449,19 +449,25 @@ export function CNPPage() {
   // arrives; keying on `loading` would re-run openEdit — and overwrite what the
   // user is typing — the moment anything refreshes the list.
   const [policiesLoaded, setPoliciesLoaded] = useState(false)
+  // The list was refused by Sentinel itself, not by the cluster.
+  const [refused, setRefused] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
     try {
       const res = await cnpApi.list()
+      setRefused(false)
       setAvailable(res.available)
       if (res.kinds) setKinds(res.kinds)
       setUnavailableMsg(res.message ?? '')
       setPolicies(res.policies ?? [])
       setPoliciesLoaded(true)
-    } catch {
+    } catch (e) {
+      // What the server said, when it answered: busy is not a matter of RBAC.
+      const answered = !!(e as { response?: unknown })?.response
       setAvailable(false)
-      setUnavailableMsg('Failed to reach the Sentinel API.')
+      setRefused(answered)
+      setUnavailableMsg(answered && e instanceof Error && e.message ? e.message : 'Failed to reach the Sentinel API.')
     } finally {
       setLoading(false)
     }
@@ -629,11 +635,13 @@ export function CNPPage() {
               {unavailableMsg && (
                 <p className="font-mono text-[11px] text-amber-600/80">{unavailableMsg}</p>
               )}
-              <p className="text-xs text-amber-600">
-                Confirm K8s Sentinel&apos;s RBAC grants access to{' '}
-                <code className="font-mono">networkpolicies</code> and, on a Cilium cluster,{' '}
-                <code className="font-mono">ciliumnetworkpolicies</code>.
-              </p>
+              {!refused && (
+                <p className="text-xs text-amber-600">
+                  Confirm K8s Sentinel&apos;s RBAC grants access to{' '}
+                  <code className="font-mono">networkpolicies</code> and, on a Cilium cluster,{' '}
+                  <code className="font-mono">ciliumnetworkpolicies</code>.
+                </p>
+              )}
             </div>
           </CardContent>
         </Card>

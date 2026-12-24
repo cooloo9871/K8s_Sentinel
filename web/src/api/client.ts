@@ -21,9 +21,21 @@ export const SESSION_CHECK = 'sentinel:session-check'
 // Fired when a change is refused because the audit log cannot be written.
 export const AUDIT_FULL = 'sentinel:audit-full'
 
+// How often a read that the server put off is asked again before the page is
+// told.
+const AGAIN = 2
+
 api.interceptors.response.use(
   (res) => res,
   (err) => {
+    // Busy, and it says when to ask again: a read is asked again then, as the
+    // answer says to, before anything is shown as failed.
+    const cfg = err?.config as ({ method?: string; again?: number } | undefined)
+    const wait = Number(err?.response?.headers?.['retry-after'])
+    if (cfg && (cfg.method ?? 'get').toLowerCase() === 'get' && [429, 503].includes(err?.response?.status) && wait > 0 && (cfg.again ?? 0) < AGAIN) {
+      cfg.again = (cfg.again ?? 0) + 1
+      return new Promise((resolve) => setTimeout(resolve, Math.min(wait, 5) * 1000)).then(() => api.request(cfg))
+    }
     // The server says why it refused — writeError sends {"error": "..."} and
     // http.Error sends a bare string — but axios replaces message with
     // "Request failed with status code 400". Callers were each digging the real

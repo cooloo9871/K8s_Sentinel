@@ -15,6 +15,13 @@ describe('signInError', () => {
     expect(signInError(new Error('Network Error'))).toContain('Could not reach')
   })
 
+  // Told to come back because Sentinel is busy: not too many attempts.
+  it('says when the sign-in was not checked because Sentinel is busy', () => {
+    expect(signInError({ response: { status: 429 }, message: 'a sign-in from this address is under way, try again shortly' })).toBe('A sign-in from this address is under way. Try again in a moment.')
+    expect(signInError({ response: { status: 503 }, message: 'Sentinel is busy with sign-ins, try again shortly' })).toBe('K8s Sentinel is busy with sign-ins. Try again in a moment.')
+    expect(signInError({ response: { status: 429 }, message: 'too many attempts, try again shortly' })).toBe('Too many attempts. Try again in a minute.')
+  })
+
   // Signing in with an Active Directory account has two more ways to fail,
   // and neither is a wrong password.
   it('tells an AD account without access from a wrong password', () => {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"net"
 	"net/http"
+	"syscall"
 	"testing"
 	"time"
 )
@@ -242,7 +243,7 @@ func TestStreamsLeavePlacesForRequests(t *testing.T) {
 // The runtime is told to leave the kernel what it keeps of the connections.
 func TestTheRuntimeLeavesRoomForTheConnections(t *testing.T) {
 	const limit = 256 << 20
-	kernel := int64(maxConnections * 2 * receiveBuffer)
+	kernel := int64(maxConnections * 2 * (receiveBuffer + sendBuffer))
 	if got := runtimeShare(limit); got+kernel > limit || got < limit/2 {
 		t.Errorf("of %d the runtime is told %d, with %d kept by the kernel", limit, got, kernel)
 	}
@@ -307,5 +308,51 @@ func TestAConnectionThatJustArrivedOutlastsOneJustUsed(t *testing.T) {
 	next(t, accepted, "one more")
 	if few.has(used) || !few.has(arrived) {
 		t.Errorf("just used, still open: %v; just arrived: %v", few.has(used), few.has(arrived))
+	}
+}
+
+// A follow-up of the eighth review. A few hundred connections that asked for
+// the page's script and read nothing were all the memory the Pod may have:
+// the kernel kept megabytes of the answer for each.
+func TestAnAnswerNobodyReadsIsBoundedAndGivenUp(t *testing.T) {
+	old := unread
+	unread = 300 * time.Millisecond
+	t.Cleanup(func() { unread = old })
+	_, accepted, dial := listening(t, 4)
+	dial()
+	c := next(t, accepted, "the connection")
+	raw, err := c.Conn.(*net.TCPConn).SyscallConn()
+	if err != nil {
+		t.Fatal(err)
+	}
+	var kept int
+	_ = raw.Control(func(fd uintptr) { kept, _ = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_SNDBUF) })
+	if kept > 2*sendBuffer {
+		t.Errorf("the kernel keeps up to %d bytes of an answer, not %d", kept, 2*sendBuffer)
+	}
+	// Nobody reads: what fits in the buffers is taken, and then the write
+	// waits no longer than it is given.
+	began, sent := time.Now(), 0
+	for {
+		n, err := c.Write(make([]byte, 64<<10))
+		if sent += n; err != nil {
+			break
+		}
+		if time.Since(began) > 10*time.Second {
+			t.Fatalf("%d bytes written to a connection nobody reads, and still writing", sent)
+		}
+	}
+	// A handler that sets a time of its own keeps it.
+	dial()
+	c = next(t, accepted, "another connection")
+	_ = c.SetWriteDeadline(time.Now().Add(2 * time.Second))
+	began = time.Now()
+	for {
+		if _, err := c.Write(make([]byte, 64<<10)); err != nil {
+			break
+		}
+	}
+	if took := time.Since(began); took < time.Second {
+		t.Errorf("a write with a time of its own was given up after %v", took)
 	}
 }

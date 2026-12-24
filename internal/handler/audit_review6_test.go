@@ -4,6 +4,7 @@ import (
 	"context"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -269,7 +270,7 @@ func TestAnAccountsStreamsEndWithItsSessions(t *testing.T) {
 	gone := httptest.NewRequest(http.MethodGet, "/api/security-events/stream", nil)
 	gone = gone.WithContext(context.WithValue(gone.Context(), claimsKey, &auth.Claims{Username: "watcher"}))
 	late := httptest.NewRecorder()
-	liveStream(s.users, func(http.ResponseWriter, *http.Request) { t.Error("a stream is opened for an account that is gone") })(late, gone)
+	liveStream(s.users, auth.NewRoleStore(filepath.Join(t.TempDir(), "roles.json")), func(http.ResponseWriter, *http.Request) { t.Error("a stream is opened for an account that is gone") })(late, gone)
 	if late.Code != http.StatusUnauthorized {
 		t.Errorf("a stream opened as its account is deleted: %d", late.Code)
 	}

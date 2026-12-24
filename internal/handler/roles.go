@@ -81,8 +81,11 @@ func createRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 }
 
 // updateRoleHandler changes what a role grants. Every account that has it gets
-// the new levels on its next request; nobody is signed out.
-func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
+// the new levels on its next request; nobody is signed out. An event stream
+// is a request that stays under way, so the streams of those accounts are
+// ended, whatever the change was: the page opens its stream again, and gets
+// what the role allows now.
+func updateRoleHandler(roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Permissions auth.Permissions `json:"permissions"`
@@ -98,6 +101,11 @@ func updateRoleHandler(roles *auth.RoleStore) http.HandlerFunc {
 			return
 		}
 		auditRole(r, roles, name, (*auditRec).now)
+		for _, u := range users.List() {
+			if u.Role == name {
+				liveStreams.ended(u.Username, "")
+			}
+		}
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

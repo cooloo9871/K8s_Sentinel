@@ -92,7 +92,7 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 	}
 }
 
-func loginHandler(users *auth.UserStore, directory Directory, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
+func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directory Directory, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
 		// The rate-limit check comes first, and a blocked attempt is NOT audited:
@@ -117,7 +117,23 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 		action, source := "Sign in", ""
 		detail := &auditRec{}
 		defer detail.left()
+		// Few passwords are checked at once: see signIns. One that is not
+		// checked is not recorded, as one the limiter refused is not.
+		entered, checked := signIns.enter(r.Context(), ip)
+		if entered != signInGo {
+			// No password was checked: it is not one of the address's
+			// attempts.
+			limiter.Forgive(ip)
+			if entered == signInOne {
+				http.Error(w, "a sign-in from this address is under way, try again shortly", http.StatusTooManyRequests)
+				return
+			}
+			w.Header().Set("Retry-After", "2")
+			http.Error(w, "Sentinel is busy with sign-ins, try again shortly", http.StatusServiceUnavailable)
+			return
+		}
 		u, ok := users.Authenticate(body.Username, body.Password)
+		checked()
 		// A name that is a local account's is that account's alone: it is not
 		// tried against Active Directory, where another could answer to it.
 		if local, exists := users.Get(body.Username); !ok && directory.Enabled() && !(exists && local.Source == "") {
@@ -137,6 +153,8 @@ func loginHandler(users *auth.UserStore, directory Directory, secret []byte, lim
 			return
 		}
 		limiter.Reset(ip)
+		def, _ := roles.Get(u.Role)
+		signIns.knows(u.Username, ip, len(u.Namespaces) == 0 && def.Permissions.Can(auth.AreaSystem, auth.LevelManage))
 		ttl := time.Duration(users.GetSessionTTL()) * time.Second
 		token, err := auth.SignToken(secret, u, ttl)
 		if err != nil {
