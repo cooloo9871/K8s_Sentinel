@@ -499,11 +499,16 @@ export interface ServerCertificate {
   notAfter: string
   // SHA-256.
   fingerprint: string
+  // The host of the server URL it was fetched from.
+  host: string
   problem?: string
-  // 'ca': the CA the server sent; 'server': its own certificate and no other;
-  // 'system': nothing, a CA that is trusted already issued it.
+  // 'ca': a CA, the one the server sent or its own certificate that is one;
+  // 'server': its own certificate and no other; 'system': nothing, a CA that
+  // is trusted already issued it.
   trusts?: 'ca' | 'server' | 'system'
   trustedSubject?: string
+  // SHA-256 of the certificate that is trusted.
+  trustedFingerprint?: string
   caCert: string
   tlsServerName: string
 }

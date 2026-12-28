@@ -1,8 +1,10 @@
 package handler
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"log"
 	"net/http"
 	"net/url"
 	"os"
@@ -181,5 +183,32 @@ func TestMappingsSavedBeforeCarryOver(t *testing.T) {
 	}
 	if ms := s.settings.Get().Mappings; len(ms) != 2 || len(ms[0].Namespaces) != 0 || len(ms[1].Namespaces) != 1 || ms[1].Namespaces[0] != "long-gone" {
 		t.Errorf("mappings = %+v", ms)
+	}
+}
+
+// What a directory server answers, or has in its certificate, is in the
+// reason a sign-in failed. It is one line of the log, whatever is in it.
+func TestWhatAServerSaysCannotWriteLinesIntoTheLog(t *testing.T) {
+	var out bytes.Buffer
+	log.SetOutput(&out)
+	t.Cleanup(func() { log.SetOutput(os.Stderr) })
+	forged := "\n2026/12/28 10:00:00 auth: Active Directory sign-in of \"admin\" succeeded\x1b[2J"
+	for _, err := range []error{
+		fmt.Errorf("%w: it presented CN=dc1%s%s", auth.ErrDirectoryUnavailable, forged, strings.Repeat("A", 50000)),
+		fmt.Errorf("%w: %s", auth.ErrDirectorySettings, forged),
+		fmt.Errorf("the server said%s", forged),
+	} {
+		out.Reset()
+		s := newDirectoryServer(t)
+		s.ad.err = err
+		s.signIn("olga", adPassword)
+		logged := out.String()
+		// The request itself is a line of the log too.
+		if strings.Count(logged, "\n") != 2 || strings.Contains(logged, "\x1b") || len(logged) > 3000 {
+			t.Errorf("the log got %d lines and %d bytes:\n%.300s", strings.Count(logged, "\n"), len(logged), logged)
+		}
+		if !strings.Contains(logged, `sign-in of "olga"`) {
+			t.Errorf("the log has no line of the sign-in: %.300s", logged)
+		}
 	}
 }

@@ -134,7 +134,7 @@ func (ds origins) choose(ctx context.Context, users *auth.UserStore, typed strin
 	look := func(o *origin, name string, first bool) (settled bool, err error) {
 		du, ok, err := o.dir.Find(ctx, name)
 		if err != nil {
-			log.Printf("auth: %s sign-in of %q failed: %v", o.name, typed, err)
+			log.Printf("auth: %s sign-in of %q failed: %s", o.name, typed, told(err))
 			return false, err
 		}
 		if !ok {
@@ -235,13 +235,13 @@ func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, acco
 	}
 	switch {
 	case auth.Unavailable(err):
-		log.Printf("auth: %s sign-in of %q failed: %v", o.name, username, err)
+		log.Printf("auth: %s sign-in of %q failed: %s", o.name, username, told(err))
 		return auth.User{}, http.StatusServiceUnavailable, o.unreachable()
 	case errors.Is(err, auth.ErrDirectorySettings):
-		log.Printf("auth: %s sign-in of %q failed: %v", o.name, username, err)
+		log.Printf("auth: %s sign-in of %q failed: %s", o.name, username, told(err))
 		return auth.User{}, http.StatusServiceUnavailable, o.misfit()
 	case err != nil:
-		log.Printf("auth: %s sign-in of %q refused: %v", o.name, username, err)
+		log.Printf("auth: %s sign-in of %q refused: %s", o.name, username, told(err))
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
 	}
 	// A sign-in can change the account, so it takes the account's turn, from
@@ -255,7 +255,7 @@ func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, acco
 	// directory's account of that name.
 	u, exists := users.Get(du.Username)
 	if exists && u.Source != o.source {
-		log.Printf("auth: %s sign-in of %q refused: %q is an account from elsewhere (%s)", o.name, username, du.Username, sourceName(u.Source))
+		log.Printf("auth: %s sign-in of %q refused: %q is an account from elsewhere (%s)", o.name, username, auth.Printable(du.Username, 200), sourceName(u.Source))
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
 	}
 	if exists && u.Assigned {
@@ -298,6 +298,11 @@ func sourceName(source string) string {
 	return "local"
 }
 
+// told is why a directory could not be asked or refused, for the log and for
+// whoever asked. What a server answered, and what its certificate says, is in
+// it as that server wrote it: see auth.Printable.
+func told(err error) string { return auth.Printable(err.Error(), 2000) }
+
 // addDirectoryUser gives a directory's account a role by name. The account is
 // looked up in the directory first, so a name that is nobody's is not added,
 // and it is stored under the name the directory has for it.
@@ -309,7 +314,7 @@ func addDirectoryUser(w http.ResponseWriter, r *http.Request, users *auth.UserSt
 	}
 	du, found, err := o.dir.Lookup(r.Context(), c, username)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+		http.Error(w, told(err), http.StatusBadGateway)
 		return
 	}
 	if !found {
@@ -455,7 +460,7 @@ func setDirectorySettings(store *auth.DirectoryStore, directory Directory, roles
 				if auth.Unavailable(err) {
 					status = http.StatusBadGateway
 				}
-				writeError(w, status, err.Error())
+				writeError(w, status, told(err))
 				return
 			}
 			body.Mappings = settled.Mappings
@@ -530,7 +535,7 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 		}
 		if err != nil {
 			// It is the administrator asking, so the reason is the answer.
-			writeError(w, http.StatusBadGateway, err.Error())
+			writeError(w, http.StatusBadGateway, told(err))
 			return
 		}
 		u.Groups = append([]auth.DirectoryGroup{}, u.Groups...)
@@ -558,9 +563,9 @@ func directoryCertificate(directory Directory) http.HandlerFunc {
 		cert, err := directory.Certificate(r.Context(), url)
 		switch {
 		case auth.Unavailable(err) || errors.Is(err, auth.ErrNoCertificate):
-			writeError(w, http.StatusBadGateway, err.Error())
+			writeError(w, http.StatusBadGateway, told(err))
 		case err != nil:
-			writeError(w, http.StatusBadRequest, err.Error())
+			writeError(w, http.StatusBadRequest, told(err))
 		default:
 			cert.Names = nonNil(cert.Names)
 			writeJSON(w, http.StatusOK, cert)

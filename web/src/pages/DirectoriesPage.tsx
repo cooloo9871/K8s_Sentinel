@@ -1,6 +1,6 @@
 import { useEffect } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
-import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DIRECTORIES, directoryApi, type DirectoryKind } from '../api/client'
 import { FORM_WIDTH } from '../components/SettingsLayout'
 import { DirectoryPage } from './DirectoryPage'
@@ -37,13 +37,13 @@ export function DirectoriesPage() {
           the focus is not the one the address says, and would be chosen again
           when the window gets the focus back. */}
       <Tabs value={chosen ?? ''} activationMode="manual" onValueChange={k => navigate(`${AT}/${k}`)}>
-        <TabsList variant="line" className={`mb-4 w-full justify-start rounded-none border-b bg-transparent p-0 ${FORM_WIDTH}`}>
+        <TabsList variant="line" aria-label="Directory" className={`mb-2 w-full justify-start rounded-none border-b bg-transparent p-0 ${FORM_WIDTH}`}>
           {KINDS.map(k => <TabsTrigger key={k} value={k}>{DIRECTORIES[k].name}</TabsTrigger>)}
         </TabsList>
+        {chosen && KINDS.map(k => (
+          <TabsContent key={k} value={k} forceMount hidden={k !== chosen}><DirectoryPage kind={k} /></TabsContent>
+        ))}
       </Tabs>
-      {chosen && KINDS.map(k => (
-        <div key={k} hidden={k !== chosen}><DirectoryPage kind={k} /></div>
-      ))}
     </>
   )
 }

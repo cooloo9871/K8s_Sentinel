@@ -47,6 +47,20 @@ describe('one page for both directories', () => {
     expect(screen.getByRole('heading', { name: 'Active Directory / LDAP' })).toBeTruthy()
   })
 
+  it('shows each in a panel its tab names', async () => {
+    open('/settings/directories/ldap')
+    await waitFor(() => expect(url().value).toBe('ldaps://ldap.example.test'))
+    expect(screen.getByRole('tablist').getAttribute('aria-label')).toBe('Directory')
+    const panel = screen.getByRole('tabpanel')
+    const tab = screen.getByRole('tab', { name: 'LDAP' })
+    expect(tab.getAttribute('aria-controls')).toBe(panel.id)
+    expect(panel.getAttribute('aria-labelledby')).toBe(tab.id)
+    // The other one's panel is there, and not shown.
+    const other = document.getElementById(screen.getByRole('tab', { name: 'Active Directory' }).getAttribute('aria-controls')!)
+    expect(other?.getAttribute('role')).toBe('tabpanel')
+    expect(other?.hidden).toBe(true)
+  })
+
   it.each([
     [false, false, 'ad'], [true, false, 'ad'], [false, true, 'ldap'], [true, true, 'ad'],
   ])('with no choice in the address opens the one that is switched on (AD %s, LDAP %s: %s)', async (ad, ldap, want) => {

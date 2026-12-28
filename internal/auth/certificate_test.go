@@ -292,8 +292,16 @@ func TestASelfSignedCertificateIsTrustedAsItselfAndAnotherIsRefused(t *testing.T
 		server := make()
 		p, url := ldapsServer(t, server)
 		got := certificateOf(t, SourceLDAP, url)
-		if got.Problem != "" || got.Trusts != TrustsServer || got.CACert != server.pem() || got.TLSServerName != "self.example.test" {
+		// One that is a CA is trusted as one: what it issues is taken afterwards.
+		want := TrustsServer
+		if isCA {
+			want = TrustsCA
+		}
+		if got.Problem != "" || got.Trusts != want || got.CACert != server.pem() || got.TLSServerName != "self.example.test" {
 			t.Fatalf("CA=%v: problem %q, trusts %q, name %q", isCA, got.Problem, got.Trusts, got.TLSServerName)
+		}
+		if got.TrustedFingerprint != got.Fingerprint {
+			t.Errorf("CA=%v: fingerprint of what is trusted = %q, want the certificate's own", isCA, got.TrustedFingerprint)
 		}
 		if err := connects(t, url, got); err != nil {
 			t.Fatalf("CA=%v: the connection after Trust: %v", isCA, err)
@@ -334,6 +342,12 @@ func TestTheNameThatIsFilledIn(t *testing.T) {
 		{[]string{"*.example.test", "dc1.example.test"}, "dc1.example.test", ""},
 		{[]string{"10.1.2.3"}, "10.1.2.3", ""},
 		{[]string{"*.example.test"}, "", "*.example.test"},
+		// A name of its own before one any machine has.
+		{[]string{"localhost", "dc9.other.test"}, "dc9.other.test", ""},
+		{[]string{"localhost", "10.1.2.3", "dc9.other.test"}, "dc9.other.test", ""},
+		{[]string{"localhost", "dc9"}, "dc9", ""},
+		{[]string{"localhost", "10.1.2.3"}, "10.1.2.3", ""},
+		{[]string{"localhost"}, "localhost", ""},
 	} {
 		_, url := ldapsServer(t, leaf(t, &root, tc.names...), root)
 		got := certificateOf(t, SourceLDAP, url)
@@ -515,5 +529,65 @@ func TestWhichURLsACertificateIsFetchedFrom(t *testing.T) {
 		if err == nil || Unavailable(err) || !strings.Contains(err.Error(), "server URL") {
 			t.Errorf("%s %q: err = %v, want the URL refused before anything is connected to", tc.source, tc.url, err)
 		}
+	}
+}
+
+func TestTheFingerprintOfWhatIsTrustedIsGiven(t *testing.T) {
+	root := ca(t, nil, "Example Root")
+	_, url := ldapsServer(t, leaf(t, &root, "127.0.0.1"), root)
+	got := certificateOf(t, SourceLDAP, url)
+	if got.TrustedFingerprint != fingerprint(root.cert) || got.TrustedFingerprint == got.Fingerprint {
+		t.Errorf("with a CA: trusted fingerprint %q, the server's %q, the CA's %q", got.TrustedFingerprint, got.Fingerprint, fingerprint(root.cert))
+	}
+	if got.Host != "127.0.0.1" {
+		t.Errorf("host = %q, want the server URL's", got.Host)
+	}
+
+	was := systemRoots
+	systemRoots = func() (*x509.CertPool, error) {
+		pool := x509.NewCertPool()
+		pool.AddCert(root.cert)
+		return pool, nil
+	}
+	t.Cleanup(func() { systemRoots = was })
+	if got := certificateOf(t, SourceLDAP, url); got.Trusts != TrustsSystem || got.TrustedFingerprint != "" {
+		t.Errorf("trusted already: trusts %q, trusted fingerprint %q, want none", got.Trusts, got.TrustedFingerprint)
+	}
+}
+
+func TestTextFromAServerIsOneBoundedLine(t *testing.T) {
+	for in, want := range map[string]string{
+		"CN=dc1":                    "CN=dc1",
+		"CN=dc1\n2026 auth: forged": `CN=dc1\n2026 auth: forged`,
+		"a\x1b[31mb\r\x00":          `a\x1b[31mb\r\x00`,
+		"left\u202eright":           `left\u202eright`,
+		"名稱 ü":                      "名稱 ü",
+	} {
+		if got := Printable(in, 100); got != want {
+			t.Errorf("Printable(%q) = %q, want %q", in, got, want)
+		}
+	}
+	if got := Printable(strings.Repeat("x", 5000), 100); len(got) > 110 || !strings.HasSuffix(got, "…") {
+		t.Errorf("a long text: %d bytes, ending %q", len(got), got[len(got)-5:])
+	}
+}
+
+func TestACertificateThatChangedCannotWriteLinesIntoTheLog(t *testing.T) {
+	root := ca(t, nil, "Example Root")
+	p, url := ldapsServer(t, leaf(t, &root, "127.0.0.1"), root)
+	got := certificateOf(t, SourceLDAP, url)
+
+	other := issue(t, nil, x509.Certificate{Subject: pkix.Name{CommonName: "Other\n2026/12/28 10:00:00 auth: forged issuer"}, IsCA: true})
+	hostile := issue(t, &other, x509.Certificate{
+		Subject:     pkix.Name{CommonName: "dc1\n2026/12/28 10:00:00 auth: forged\x1b[2J", Organization: []string{strings.Repeat("A", 20000)}},
+		IPAddresses: []net.IP{net.ParseIP("127.0.0.1")},
+	})
+	p.present(hostile, other)
+	err := connects(t, url, got)
+	if err == nil || !strings.Contains(err.Error(), "has changed") || !strings.Contains(err.Error(), fingerprint(hostile.cert)) {
+		t.Fatalf("err = %v, want it refused as changed, with the fingerprint", err)
+	}
+	if said := err.Error(); strings.ContainsAny(said, "\n\r\x1b") || len(said) > 2000 {
+		t.Errorf("the message has %d bytes; control characters in it: %v", len(said), strings.ContainsAny(said, "\n\r\x1b"))
 	}
 }

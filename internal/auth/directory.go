@@ -687,10 +687,10 @@ func bindRefusal(err error) string {
 	return text
 }
 
-// said is AD's answer without the NUL it ends with, which turns a log into a
-// binary file.
+// said is a server's answer as one line: without the NUL AD ends it with,
+// and with nothing in it that would start another line of a log.
 func said(err error) string {
-	return strings.TrimSpace(strings.ReplaceAll(err.Error(), "\x00", ""))
+	return Printable(strings.TrimSpace(strings.ReplaceAll(err.Error(), "\x00", "")), 1000)
 }
 
 // refusesAccount says whether a refused bind is the server's answer about the

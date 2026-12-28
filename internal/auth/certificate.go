@@ -2,6 +2,7 @@ package auth
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/sha256"
 	"crypto/tls"
@@ -11,6 +12,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,10 +22,11 @@ import (
 // What trusting a server's certificate puts in the settings.
 const (
 	// The CA furthest up the chain the server sent. Any certificate it
-	// issues the server later is taken.
+	// issues the server later is taken. A server's own certificate that is
+	// a CA, as a self-signed one often is, is one too.
 	TrustsCA = "ca"
-	// The server's own certificate, when it sent no CA of its own. Another
-	// certificate, also one from the same CA, is refused.
+	// The server's own certificate, when it sent no CA of its own and is
+	// none. Another certificate, also one from the same CA, is refused.
 	TrustsServer = "server"
 	// Nothing: a CA this system trusts already issued it.
 	TrustsSystem = "system"
@@ -42,10 +45,15 @@ type ServerCertificate struct {
 	// SHA-256 of the certificate, as openssl and Windows show it.
 	Fingerprint string `json:"fingerprint"`
 
+	// The host of the server URL it was fetched from.
+	Host string `json:"host"`
+
 	Problem string `json:"problem,omitempty"`
-	// One of the Trusts values, and the subject of what is trusted.
-	Trusts         string `json:"trusts,omitempty"`
-	TrustedSubject string `json:"trustedSubject,omitempty"`
+	// One of the Trusts values, and the subject and the fingerprint of the
+	// certificate that is trusted.
+	Trusts             string `json:"trusts,omitempty"`
+	TrustedSubject     string `json:"trustedSubject,omitempty"`
+	TrustedFingerprint string `json:"trustedFingerprint,omitempty"`
 	// What the settings' CA certificate and certificate name become.
 	CACert        string `json:"caCert"`
 	TLSServerName string `json:"tlsServerName"`
@@ -175,7 +183,7 @@ func appraise(chain []*x509.Certificate, host string, now time.Time) ServerCerti
 	out := ServerCertificate{
 		Subject: own.Subject.String(), Issuer: own.Issuer.String(),
 		NotBefore: own.NotBefore, NotAfter: own.NotAfter,
-		Fingerprint: fingerprint(own), Names: []string{},
+		Fingerprint: fingerprint(own), Names: []string{}, Host: host,
 	}
 	out.Names = append(out.Names, own.DNSNames...)
 	for _, ip := range own.IPAddresses {
@@ -195,15 +203,10 @@ func appraise(chain []*x509.Certificate, host string, now time.Time) ServerCerti
 	}
 
 	// The name a connection checks: the URL's own when the certificate has
-	// it, else the first one the certificate has that a server can go by.
+	// it, else one the certificate has that a server can go by.
 	name := ""
 	if own.VerifyHostname(host) != nil {
-		for _, n := range out.Names {
-			if !strings.Contains(n, "*") {
-				name = n
-				break
-			}
-		}
+		name = ownName(own)
 		if name == "" {
 			out.Problem = fmt.Sprintf("the certificate is for %s and the server URL has %s: put the server's DNS name in the server URL", strings.Join(out.Names, ", "), host)
 			return out
@@ -248,11 +251,59 @@ func appraise(chain []*x509.Certificate, host string, now time.Time) ServerCerti
 		return out
 	}
 	out.Trusts = TrustsCA
-	if top == own {
+	if top == own && !own.IsCA {
 		out.Trusts = TrustsServer
 	}
-	out.TrustedSubject, out.CACert, out.TLSServerName = top.Subject.String(), certPEM(top), name
+	out.TrustedSubject, out.TrustedFingerprint = top.Subject.String(), fingerprint(top)
+	out.CACert, out.TLSServerName = certPEM(top), name
 	return out
+}
+
+// ownName is the name of a certificate that says most about which server it
+// is: a DNS name with a domain, before an address, before a short name, and
+// localhost, which every machine is, last. A wildcard is no server's name.
+func ownName(c *x509.Certificate) string {
+	var short, local string
+	for _, n := range c.DNSNames {
+		switch {
+		case strings.Contains(n, "*"):
+		case n == "localhost" || strings.HasPrefix(n, "localhost."):
+			local = cmp.Or(local, n)
+		case strings.Contains(n, "."):
+			return n
+		default:
+			short = cmp.Or(short, n)
+		}
+	}
+	for _, ip := range c.IPAddresses {
+		if !ip.IsLoopback() {
+			return ip.String()
+		}
+	}
+	if len(c.IPAddresses) > 0 {
+		local = cmp.Or(local, c.IPAddresses[0].String())
+	}
+	return cmp.Or(short, local)
+}
+
+// Printable is text that came from a server, as one line of at most about
+// limit bytes: what is not a printable character is written as Go would
+// escape it. A certificate's subject and an LDAP answer are such text.
+func Printable(text string, limit int) string {
+	var b strings.Builder
+	for _, r := range text {
+		if b.Len() >= limit {
+			b.WriteString("…")
+			break
+		}
+		if strconv.IsPrint(r) {
+			b.WriteRune(r)
+			continue
+		}
+		quoted := strconv.QuoteRune(r)
+		b.WriteString(quoted[1 : len(quoted)-1])
+	}
+	return b.String()
 }
 
 // unknownAuthority is how Go says a certificate is not vouched for by what
@@ -270,7 +321,7 @@ func certificateChanged(err error, c DirectoryConfig) error {
 	var refused *tls.CertificateVerificationError
 	if errors.As(err, &refused) && len(refused.UnverifiedCertificates) > 0 {
 		own := refused.UnverifiedCertificates[0]
-		what = fmt.Sprintf(" It presented %s, issued by %s, SHA-256 %s.", own.Subject, own.Issuer, fingerprint(own))
+		what = fmt.Sprintf(" It presented %s, issued by %s, SHA-256 %s.", Printable(own.Subject.String(), 200), Printable(own.Issuer.String(), 200), fingerprint(own))
 	}
-	return fmt.Errorf("the server's certificate is not the one in the settings, nor issued by it: the certificate has changed, or this is another server.%s (%v)", what, err)
+	return fmt.Errorf("the server's certificate is not the one in the settings, nor issued by it: the certificate has changed, or this is another server.%s (%s)", what, Printable(err.Error(), 500))
 }

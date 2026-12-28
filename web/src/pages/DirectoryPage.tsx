@@ -35,7 +35,7 @@ const GROUPS_BY = [
 const trusted = (c: ServerCertificate) => ({
   ca: `${c.trustedSubject} (CA)`,
   server: 'This certificate',
-  system: 'Its CA is trusted already',
+  system: 'Nothing added: a CA of the system issued it',
 }[c.trusts ?? 'server'])
 
 // The settings as they are sent: a group with the whole cluster has no
@@ -67,6 +67,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
   // password goes with their server and certificate, and no other.
   const [saved, setSaved] = useState<DirectorySettings | null>(null)
   const [namespaces, setNamespaces] = useState<string[]>([])
+  const [namespacesFailed, setNamespacesFailed] = useState(false)
   // The certificate fetched from a server URL, or why none was.
   const [fetching, setFetching] = useState(false)
   const [certificate, setCertificate] = useState<{ url: string; cert?: ServerCertificate; error?: string } | null>(null)
@@ -81,10 +82,14 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
     setFailed(false)
     api.get().then(s => { setForm({ ...s, bindPassword: '' }); setSaved(s); setRowsVersion(v => v + 1) }).catch(() => setFailed(true))
   }
+  const loadNamespaces = () => {
+    setNamespacesFailed(false)
+    namespaceApi.list().then(setNamespaces).catch(() => setNamespacesFailed(true))
+  }
   useEffect(() => {
     setForm(null); setTestResult(null); setTestError(''); setTestName(''); setCertificate(null)
     load()
-    namespaceApi.list().then(setNamespaces).catch(() => {})
+    loadNamespaces()
     roleApi.list().then(rs => setRoles(rs.map(r => r.name))).catch(() => {})
   }, [kind])
 
@@ -215,7 +220,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
               {presented?.error && <p role="alert" className="text-sm text-destructive">{presented.error}</p>}
               {presented?.cert && (
                 <div role="group" aria-label="Certificate of the server" className="mt-1 rounded-md border p-3 text-sm">
-                  <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                  <dl className="grid max-h-72 grid-cols-[auto_1fr] gap-x-4 gap-y-1 overflow-y-auto">
                     <dt className="text-xs text-muted-foreground">Names</dt>
                     <dd className="break-all font-mono text-xs">{presented.cert.names.join(', ') || presented.cert.subject}</dd>
                     <dt className="text-xs text-muted-foreground">Issuer</dt>
@@ -226,8 +231,21 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
                     <dd className="break-all font-mono text-xs">{presented.cert.fingerprint}</dd>
                     {!presented.cert.problem && (
                       <>
+                        <dt className="text-xs text-muted-foreground">Certificate name</dt>
+                        <dd className="break-all font-mono text-xs">
+                          {presented.cert.tlsServerName || presented.cert.host}
+                          {presented.cert.tlsServerName && (
+                            <span className="ml-2 rounded-sm bg-amber-500/15 px-1.5 py-0.5 font-sans text-amber-700">Server URL has {presented.cert.host}</span>
+                          )}
+                        </dd>
                         <dt className="text-xs text-muted-foreground">Trusts</dt>
                         <dd className="break-all text-xs">{trusted(presented.cert)}</dd>
+                        {presented.cert.trusts === 'ca' && (
+                          <>
+                            <dt className="text-xs text-muted-foreground">CA SHA-256</dt>
+                            <dd className="break-all font-mono text-xs">{presented.cert.trustedFingerprint}</dd>
+                          </>
+                        )}
                       </>
                     )}
                   </dl>
@@ -312,6 +330,12 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
             <CardTitle className="text-sm font-medium">Group access</CardTitle>
           </CardHeader>
           <CardContent className="flex flex-col gap-3 pt-4">
+            {canManage && namespacesFailed && (
+              <div className="flex flex-col gap-3">
+                <p className="text-sm text-destructive">Failed to load namespaces.</p>
+                <Button size="sm" variant="outline" className="w-fit" onClick={loadNamespaces}>Retry</Button>
+              </div>
+            )}
             {form.mappings.length > 0 && (
               <div className="flex flex-col divide-y">
                 <div className={`${MAPPING_ROW} pb-2`}>

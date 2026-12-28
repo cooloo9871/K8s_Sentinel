@@ -19,8 +19,8 @@ export function AccessPicker({ limited, onLimited, chosen, onChosen, namespaces,
   return (
     <div className="flex flex-col gap-2" role={label ? 'group' : undefined} aria-label={label}>
       <div className="flex gap-2">
-        <Button size="sm" variant={!limited ? 'default' : 'outline'} onClick={() => onLimited(false)}>Whole cluster</Button>
-        <Button size="sm" variant={limited ? 'default' : 'outline'} onClick={() => onLimited(true)}>Selected namespaces</Button>
+        <Button size="sm" variant={!limited ? 'default' : 'outline'} aria-pressed={!limited} onClick={() => onLimited(false)}>Whole cluster</Button>
+        <Button size="sm" variant={limited ? 'default' : 'outline'} aria-pressed={limited} onClick={() => onLimited(true)}>Selected namespaces</Button>
       </div>
       {limited && (
         <>
