@@ -334,8 +334,10 @@ func (s *UserStore) EndDirectorySessions(source string) {
 		}
 		u.Session = newSession()
 		// What a version before the session identifier goes by: rolled back
-		// to, it too takes no session made before this.
-		u.PasswordChangedAt = time.Now().Unix()
+		// to, it too takes no session made before this. It compares whole
+		// seconds, and a session made earlier in this one is from before:
+		// see SignToken for the sessions made later in it.
+		u.PasswordChangedAt = time.Now().Unix() + 1
 		s.users[name] = u
 	}
 	s.flush()

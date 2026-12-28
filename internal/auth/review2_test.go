@@ -205,9 +205,27 @@ func TestEndingDirectorySessionsHoldsForAnOlderVersionToo(t *testing.T) {
 	if err := users.AddDirectoryUser(SourceDirectory, "alice", RoleViewer, nil); err != nil {
 		t.Fatal(err)
 	}
+	secret := []byte("0123456789abcdef0123456789abcdef")
+	issued := func() int64 {
+		u, _ := users.Get("amy")
+		token, err := SignToken(secret, u, time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		claims, err := ParseToken(secret, token)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return claims.IssuedAt.Unix()
+	}
+	// In the same second too: a time in whole seconds is all that version has.
+	before := issued()
 	users.EndDirectorySessions(SourceLDAP)
-	if u, _ := users.Get("amy"); u.PasswordChangedAt == 0 {
-		t.Error("amy's sessions are ended by the identifier alone")
+	after := issued()
+	if u, _ := users.Get("amy"); before >= u.PasswordChangedAt {
+		t.Errorf("a session from before (issued at %d) is good to a version that goes by passwordChangedAt (%d)", before, u.PasswordChangedAt)
+	} else if after < u.PasswordChangedAt {
+		t.Errorf("a session made after (issued at %d) is not good to it (%d)", after, u.PasswordChangedAt)
 	}
 	if u, _ := users.Get("alice"); u.PasswordChangedAt != 0 {
 		t.Error("an account of the other directory was signed out")

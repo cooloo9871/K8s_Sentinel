@@ -640,7 +640,7 @@ Optional as well, under **Settings → LDAP**, for a general LDAP directory (Ope
 
 Most directories need nothing else set: accounts are found by `uid` among entries of class `person`, and groups by the DNs they list in `member` or `uniqueMember`. That suits OpenLDAP with `groupOfNames` or `groupOfUniqueNames`, 389 Directory Server and FreeIPA (base DN `cn=accounts,dc=...`, or the whole suffix). For `posixGroup` groups choose **Members by name**. A group in **Group access** is kept as its DN: a name typed there is looked up when the settings are saved and must be exactly one group under the group base DN, so the directory has to answer for that save; set **Group base DN** to the branch the groups are in when a name is more than one group under the base DN. The certificate's name and the server URL work as for Active Directory, and so do the single server URL, the local account to keep, and the bind password, which is kept in `ldap.json`.
 
-When Active Directory and LDAP are both switched on and one of them cannot be reached, people who have signed in before are not affected unless theirs is the one that is down; a name Sentinel has not seen yet waits until both answer, unless it is typed as `EXAMPLE\name`, which only Active Directory can have.
+When Active Directory and LDAP are both switched on and one of them cannot be reached, people who have signed in before are not affected unless theirs is the one that is down; a name Sentinel has not seen yet waits until both answer, unless it is typed as `EXAMPLE\name`, which only Active Directory can have: that sign-in goes through after the 10 seconds LDAP is given to say whether it has somebody of that name too.
 
 Three things about the directory itself are worth knowing:
 
