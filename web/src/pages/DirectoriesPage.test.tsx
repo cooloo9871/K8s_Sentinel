@@ -64,6 +64,16 @@ describe('one page for both directories', () => {
     expect(at).toBe('/settings/directories/ldap')
   })
 
+  // After Back the tab with the focus is not the one the address names; the
+  // window getting its focus back must not choose it again.
+  it('is not switched by a tab getting the focus', async () => {
+    open('/settings/directories/ad')
+    await waitFor(() => expect(url().value).toBe('ldaps://dc.example.test'))
+    fireEvent.focus(screen.getByRole('tab', { name: 'LDAP' }))
+    expect(at).toBe('/settings/directories/ad')
+    expect(chosen()).toBe('Active Directory')
+  })
+
   it('keeps what was typed for one while the other is shown, and saves only the one shown', async () => {
     open('/settings/directories/ad')
     await waitFor(() => expect(url().value).toBe('ldaps://dc.example.test'))

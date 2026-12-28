@@ -2,6 +2,7 @@ import { useEffect } from 'react'
 import { useNavigate, useParams } from 'react-router-dom'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { DIRECTORIES, directoryApi, type DirectoryKind } from '../api/client'
+import { FORM_WIDTH } from '../components/SettingsLayout'
 import { DirectoryPage } from './DirectoryPage'
 
 const KINDS = Object.keys(DIRECTORIES) as DirectoryKind[]
@@ -32,8 +33,11 @@ export function DirectoriesPage() {
       <div className="mb-4">
         <h4 className="text-xl font-semibold">Active Directory / LDAP</h4>
       </div>
-      <Tabs value={chosen ?? ''} onValueChange={k => navigate(`${AT}/${k}`)}>
-        <TabsList variant="line" className="mb-4 w-full justify-start rounded-none border-b bg-transparent p-0">
+      {/* Chosen by a click or a key, not by focus: after Back the tab that has
+          the focus is not the one the address says, and would be chosen again
+          when the window gets the focus back. */}
+      <Tabs value={chosen ?? ''} activationMode="manual" onValueChange={k => navigate(`${AT}/${k}`)}>
+        <TabsList variant="line" className={`mb-4 w-full justify-start rounded-none border-b bg-transparent p-0 ${FORM_WIDTH}`}>
           {KINDS.map(k => <TabsTrigger key={k} value={k}>{DIRECTORIES[k].name}</TabsTrigger>)}
         </TabsList>
       </Tabs>
