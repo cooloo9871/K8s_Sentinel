@@ -8,17 +8,21 @@ import { Label } from '@/components/ui/label'
 import {
   Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
-import { CommaListInput } from '../components/CommaListInput'
+import { AccessPicker } from '../components/AccessPicker'
 import {
-  DIRECTORIES, directoryApi, roleApi,
-  type DirectoryKind, type DirectoryMapping, type DirectorySettings, type DirectoryTestResult,
+  DIRECTORIES, directoryApi, namespaceApi, roleApi,
+  type DirectoryKind, type DirectoryMapping, type DirectorySettings, type DirectoryTestResult, type ServerCertificate,
 } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
 import { FormActions, FORM_WIDTH } from '../components/SettingsLayout'
+import { formatTWTime } from '../utils/time'
 
 const said = (err: unknown, fallback: string) =>
   err instanceof Error && err.message ? err.message : fallback
+
+// A group, its role, and what moves or removes it.
+const MAPPING_ROW = 'grid grid-cols-[1fr_10rem_6rem] items-center gap-2'
 
 // How LDAP's groups say who is in them.
 const GROUPS_BY = [
@@ -26,6 +30,20 @@ const GROUPS_BY = [
   { value: 'memberUid', label: 'Members by name (posixGroup)' },
   { value: 'memberOf', label: 'memberOf on the account' },
 ]
+
+// What a certificate that was fetched would have trusted.
+const trusted = (c: ServerCertificate) => ({
+  ca: `${c.trustedSubject} (CA)`,
+  server: 'This certificate',
+  system: 'Its CA is trusted already',
+}[c.trusts ?? 'server'])
+
+// The settings as they are sent: a group with the whole cluster has no
+// namespaces, whatever was ticked before that was chosen.
+const outgoing = (form: DirectorySettings): DirectorySettings => ({
+  ...form,
+  mappings: form.mappings.map(m => ({ ...m, namespaces: m.wholeCluster ? [] : m.namespaces })),
+})
 
 // How a directory is reached, and which of its groups get which role: Active
 // Directory, or LDAP, which has more to say about itself. One account at a
@@ -41,9 +59,17 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
   const [failed, setFailed] = useState(false)
   const [roles, setRoles] = useState<string[]>(['admin', 'viewer'])
   const [saving, setSaving] = useState(false)
-  // A mapping row keeps its place, and its namespaces field keeps what was
-  // typed: reordering or removing a row gives the rows new keys.
+  // A mapping row keeps its place: reordering or removing a row gives the
+  // rows new keys.
   const [rowsVersion, setRowsVersion] = useState(0)
+  // The settings as they were read. Their namespaces stay listed when they
+  // are unticked, also those the cluster no longer has; and the saved bind
+  // password goes with their server and certificate, and no other.
+  const [saved, setSaved] = useState<DirectorySettings | null>(null)
+  const [namespaces, setNamespaces] = useState<string[]>([])
+  // The certificate fetched from a server URL, or why none was.
+  const [fetching, setFetching] = useState(false)
+  const [certificate, setCertificate] = useState<{ url: string; cert?: ServerCertificate; error?: string } | null>(null)
 
   const [testName, setTestName] = useState('')
   const [testing, setTesting] = useState(false)
@@ -53,11 +79,12 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
 
   const load = () => {
     setFailed(false)
-    api.get().then(s => { setForm({ ...s, bindPassword: '' }); setRowsVersion(v => v + 1) }).catch(() => setFailed(true))
+    api.get().then(s => { setForm({ ...s, bindPassword: '' }); setSaved(s); setRowsVersion(v => v + 1) }).catch(() => setFailed(true))
   }
   useEffect(() => {
-    setForm(null); setTestResult(null); setTestError(''); setTestName('')
+    setForm(null); setTestResult(null); setTestError(''); setTestName(''); setCertificate(null)
     load()
+    namespaceApi.list().then(setNamespaces).catch(() => {})
     roleApi.list().then(rs => setRoles(rs.map(r => r.name))).catch(() => {})
   }, [kind])
 
@@ -78,7 +105,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
     if (!form) return
     setSaving(true)
     try {
-      await api.save(form)
+      await api.save(outgoing(form))
       toast.success(`${name} settings saved. ${name} accounts sign in again.`)
       load()
     } catch (err) {
@@ -92,12 +119,25 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
     if (!form) return
     setTesting(true); setTestResult(null); setTestError('')
     try {
-      setTestResult(await api.test(form, testName.trim()))
+      setTestResult(await api.test(outgoing(form), testName.trim()))
       setTested(testName.trim())
     } catch (err) {
       setTestError(said(err, 'The test failed.'))
     } finally {
       setTesting(false)
+    }
+  }
+
+  const getCertificate = async () => {
+    if (!form) return
+    const url = form.url
+    setFetching(true); setCertificate(null)
+    try {
+      setCertificate({ url, cert: await api.certificate(url) })
+    } catch (err) {
+      setCertificate({ url, error: said(err, 'The certificate could not be fetched.') })
+    } finally {
+      setFetching(false)
     }
   }
 
@@ -112,6 +152,12 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
   if (!form) return <div className="text-sm text-muted-foreground">Loading…</div>
 
   const account = testResult?.account
+  // What was fetched is the certificate of that URL and of no other.
+  const presented = certificate?.url === form.url ? certificate : null
+  const passwordKept = !!form.bindPasswordSet && !!saved && saved.url === form.url
+    && saved.tlsServerName === form.tlsServerName && saved.caCert.trim() === form.caCert.trim()
+  const known = [...namespaces, ...(saved?.mappings ?? []).flatMap(m => m.namespaces)]
+  const unticked = form.mappings.some(m => !m.wholeCluster && m.namespaces.length === 0)
   return (
     <>
       <div className="mb-6">
@@ -158,11 +204,50 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
               </div>
             </div>
             <div className="flex flex-col gap-1">
-              <Label htmlFor={`${kind}-ca`} className="text-xs">CA certificate (PEM)</Label>
+              <div className="flex items-end justify-between">
+                <Label htmlFor={`${kind}-ca`} className="text-xs">CA certificate (PEM)</Label>
+                {canManage && (
+                  <Button size="sm" variant="outline" onClick={getCertificate} disabled={fetching || !form.url.trim()}>
+                    {fetching ? 'Getting…' : 'Get from server'}
+                  </Button>
+                )}
+              </div>
               <textarea id={`${kind}-ca`} rows={5} spellCheck={false} disabled={!canManage}
                 className="rounded-md border bg-transparent px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
                 placeholder="-----BEGIN CERTIFICATE-----"
                 value={form.caCert} onChange={e => set({ caCert: e.target.value })} />
+              {presented?.error && <p role="alert" className="text-sm text-destructive">{presented.error}</p>}
+              {presented?.cert && (
+                <div role="group" aria-label="Certificate of the server" className="mt-1 rounded-md border p-3 text-sm">
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
+                    <dt className="text-xs text-muted-foreground">Names</dt>
+                    <dd className="break-all font-mono text-xs">{presented.cert.names.join(', ') || presented.cert.subject}</dd>
+                    <dt className="text-xs text-muted-foreground">Issuer</dt>
+                    <dd className="break-all font-mono text-xs">{presented.cert.issuer}</dd>
+                    <dt className="text-xs text-muted-foreground">Expires</dt>
+                    <dd className="font-mono text-xs">{formatTWTime(presented.cert.notAfter)}</dd>
+                    <dt className="text-xs text-muted-foreground">SHA-256</dt>
+                    <dd className="break-all font-mono text-xs">{presented.cert.fingerprint}</dd>
+                    {!presented.cert.problem && (
+                      <>
+                        <dt className="text-xs text-muted-foreground">Trusts</dt>
+                        <dd className="break-all text-xs">{trusted(presented.cert)}</dd>
+                      </>
+                    )}
+                  </dl>
+                  {presented.cert.problem ? (
+                    <p role="alert" className="mt-2 text-destructive">{presented.cert.problem}</p>
+                  ) : (
+                    <div className="mt-3 flex gap-2">
+                      <Button size="sm" onClick={() => {
+                        set({ caCert: presented.cert!.caCert, tlsServerName: presented.cert!.tlsServerName })
+                        setCertificate(null)
+                      }}>Trust</Button>
+                      <Button size="sm" variant="outline" onClick={() => setCertificate(null)}>Cancel</Button>
+                    </div>
+                  )}
+                </div>
+              )}
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
@@ -173,7 +258,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
               <div className="flex flex-col gap-1">
                 <Label htmlFor={`${kind}-bind-password`} className="text-xs">Bind password</Label>
                 <Input id={`${kind}-bind-password`} className="h-8 text-sm" type="password" autoComplete="new-password"
-                  placeholder={form.bindPasswordSet ? 'Saved. Leave empty to keep it.' : ''}
+                  placeholder={passwordKept ? 'Saved. Leave empty to keep it.' : ''}
                   value={form.bindPassword ?? ''} disabled={!canManage} onChange={e => set({ bindPassword: e.target.value })} />
               </div>
             </div>
@@ -232,15 +317,15 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
           </CardHeader>
           <CardContent className="flex flex-col gap-3 pt-4">
             {form.mappings.length > 0 && (
-              <div className="grid grid-cols-[1.4fr_10rem_1.2fr_auto] items-center gap-x-2 gap-y-2">
-                <span className="text-xs text-muted-foreground">{badge} group (name or DN)</span>
-                <span className="text-xs text-muted-foreground">Role</span>
-                <span className="text-xs text-muted-foreground">Namespaces</span>
-                <span />
+              <div className="flex flex-col divide-y">
+                <div className={`${MAPPING_ROW} pb-2`}>
+                  <span className="text-xs text-muted-foreground">{badge} group (name or DN)</span>
+                  <span className="text-xs text-muted-foreground">Role</span>
+                </div>
                 {form.mappings.map((m, i) => (
                   // Rows have no identity but their place, and are edited in place.
                   // eslint-disable-next-line react/no-array-index-key
-                  <div key={`${rowsVersion}-${i}`} className="contents">
+                  <div key={`${rowsVersion}-${i}`} className={`${MAPPING_ROW} py-3 last:pb-0`}>
                     <Input aria-label={`Group ${i + 1}`} className="h-8 text-sm" value={m.group}
                       disabled={!canManage} onChange={e => editMapping(i, { group: e.target.value })} />
                     <Select value={m.role} onValueChange={role => editMapping(i, { role })} disabled={!canManage}>
@@ -252,12 +337,6 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
                       </SelectContent>
                     </Select>
                     {canManage ? (
-                      <CommaListInput className="h-8 font-mono text-xs" placeholder="Whole cluster"
-                        value={m.namespaces} onChange={namespaces => editMapping(i, { namespaces })} />
-                    ) : (
-                      <span className="font-mono text-xs">{m.namespaces.join(', ') || 'Whole cluster'}</span>
-                    )}
-                    {canManage ? (
                       <div className="flex">
                         <Button variant="ghost" size="icon" className="size-8" aria-label={`Move group ${i + 1} up`}
                           disabled={i === 0} onClick={() => move(i, -1)}><IconArrowUp size={14} /></Button>
@@ -267,6 +346,15 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
                           onClick={() => setMappings(ms => ms.filter((_, j) => j !== i), true)}><IconTrash size={14} /></Button>
                       </div>
                     ) : <span />}
+                    <div className="col-span-3">
+                      {canManage ? (
+                        <AccessPicker label={`Access of group ${i + 1}`} namespaces={known}
+                          limited={!m.wholeCluster} onLimited={limited => editMapping(i, { wholeCluster: !limited })}
+                          chosen={m.namespaces} onChosen={chosen => editMapping(i, { namespaces: chosen })} />
+                      ) : (
+                        <span className="font-mono text-xs">{m.wholeCluster ? 'Whole cluster' : m.namespaces.join(', ')}</span>
+                      )}
+                    </div>
                   </div>
                 ))}
               </div>
@@ -276,7 +364,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
             )}
             {canManage && (
               <Button size="sm" variant="outline" className="w-fit"
-                onClick={() => setMappings(ms => [...ms, { group: '', role: 'viewer', namespaces: [] }])}>
+                onClick={() => setMappings(ms => [...ms, { group: '', role: 'viewer', namespaces: [], wholeCluster: true }])}>
                 + Add Group
               </Button>
             )}
@@ -324,7 +412,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
 
         {canManage && (
           <FormActions>
-            <Button size="sm" onClick={save} disabled={saving}>{saving ? 'Saving…' : 'Save'}</Button>
+            <Button size="sm" onClick={save} disabled={saving || unticked}>{saving ? 'Saving…' : 'Save'}</Button>
           </FormActions>
         )}
       </div>

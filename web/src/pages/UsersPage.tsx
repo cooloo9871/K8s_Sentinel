@@ -11,13 +11,13 @@ import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
 import { userApi, roleApi, settingsApi, namespaceApi, type UserRecord, type DirectoryKind, DIRECTORIES, directoryBadge } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { AccessPicker } from '../components/AccessPicker'
 import { formatTWDate } from '../utils/time'
 
 const MIN_PASSWORD_LENGTH = 8
@@ -44,46 +44,14 @@ function RoleSelect({ value, onChange, roles }: { value: string; onChange: (v: s
   )
 }
 
-function AccessPicker({ limited, onLimited, chosen, onChosen, namespaces }: {
-  limited: boolean
-  onLimited: (v: boolean) => void
-  chosen: string[]
-  onChosen: (v: string[]) => void
-  namespaces: string[]
-}) {
-  // A namespace the account was given and that has since been deleted is
-  // still listed, so it can be seen and unticked.
-  const all = [...new Set([...namespaces, ...chosen])].sort()
-  return (
-    <div className="flex flex-col gap-2">
-      <div className="flex gap-2">
-        <Button size="sm" variant={!limited ? 'default' : 'outline'} onClick={() => onLimited(false)}>Whole cluster</Button>
-        <Button size="sm" variant={limited ? 'default' : 'outline'} onClick={() => onLimited(true)}>Selected namespaces</Button>
-      </div>
-      {limited && (
-        <>
-          <div className="max-h-48 overflow-y-auto rounded-md border p-2">
-            {all.length === 0 && <p className="text-xs text-muted-foreground">No namespaces available</p>}
-            {all.map(ns => (
-              <label key={ns} className="flex cursor-pointer items-center gap-2 py-1 text-sm">
-                <Checkbox
-                  checked={chosen.includes(ns)}
-                  onCheckedChange={on => onChosen(on ? [...chosen, ns] : chosen.filter(x => x !== ns))}
-                />
-                <span className="font-mono text-xs">{ns}</span>
-              </label>
-            ))}
-          </div>
-          <p className="text-[11px] text-muted-foreground">
-            Sees and manages only what is in these namespaces. Cluster-wide policies, admission
-            policies, registries, settings and other accounts are hidden. The Network Topology
-            stays whole.
-          </p>
-        </>
-      )}
-    </div>
-  )
-}
+// What an account limited to namespaces is told it gets.
+const LIMITED_NOTE = (
+  <p className="text-[11px] text-muted-foreground">
+    Sees and manages only what is in these namespaces. Cluster-wide policies, admission
+    policies, registries, settings and other accounts are hidden. The Network Topology
+    stays whole.
+  </p>
+)
 
 export function UsersPage() {
   const { user: me, can } = useAuth()
@@ -271,7 +239,7 @@ export function UsersPage() {
             <div className="flex flex-col gap-1">
               <Label className="text-xs">Access</Label>
               <AccessPicker limited={newLimited} onLimited={setNewLimited}
-                chosen={newNamespaces} onChosen={setNewNamespaces} namespaces={namespaces} />
+                chosen={newNamespaces} onChosen={setNewNamespaces} namespaces={namespaces}>{LIMITED_NOTE}</AccessPicker>
             </div>
             <div className="flex justify-end gap-2">
               <Button variant="outline" size="sm" onClick={closeForm} disabled={creating}>Cancel</Button>
@@ -400,7 +368,7 @@ export function UsersPage() {
             <RoleSelect value={accessRole} onChange={setAccessRole} roles={roles} />
           </div>
           <AccessPicker limited={accessLimited} onLimited={setAccessLimited}
-            chosen={accessNamespaces} onChosen={setAccessNamespaces} namespaces={namespaces} />
+            chosen={accessNamespaces} onChosen={setAccessNamespaces} namespaces={namespaces}>{LIMITED_NOTE}</AccessPicker>
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={handleSaveAccess}
