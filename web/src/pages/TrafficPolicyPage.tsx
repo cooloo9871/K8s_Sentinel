@@ -32,7 +32,9 @@ const KIND_LABEL: Record<NetworkPolicyKind, string> = { cilium: 'Cilium', kubern
 
 function portLabel(r: TrafficRow): string {
   if (r.protocol.startsWith('ICMP')) return r.protocol
-  return `${r.port === 'dynamic' ? '32768–65535' : r.port}/${r.protocol}`
+  // Only that it was above 32767 was kept, and a rule for it has no port.
+  if (r.port === 'dynamic') return 'Any port'
+  return `${r.port}/${r.protocol}`
 }
 
 function KindBadge({ kind }: { kind: string }) {
@@ -89,7 +91,7 @@ function Marks({ row, proposal, kind }: { row: TrafficRow; proposal: TrafficProp
         <Mark color="amber">Denied {row.deniedAt ? <RelativeTime iso={row.deniedAt} /> : 'earlier'}</Mark>
       )}
       {row.new && <Mark color="red">First seen <RelativeTime iso={row.firstSeen} /></Mark>}
-      {row.note && <Mark color="amber">{row.note}</Mark>}
+      {row.note && row.note !== 'Any port' && <Mark color="amber">{row.note}</Mark>}
       {row.alsoMatches && row.alsoMatches.length > 0 && <Mark color="amber">Also {row.alsoMatches.join(', ')}</Mark>}
       {ciliumOnly && (kind === 'cilium' || !row.note) && <Mark color="blue">Cilium only</Mark>}
       {row.rare && !row.new && !row.denied && !row.probe && (
@@ -227,25 +229,41 @@ export function TrafficPolicyPage() {
     setProposal(null)
     setError('')
     if (!namespace || !workload) return
-    let stale = false
+    // Leaving for another workload or period ends the request, here and in
+    // Sentinel, which works one proposal out at a time. The one just ended may
+    // not have let go yet: a refusal for that is asked again.
+    const leaving = new AbortController()
+    let again: ReturnType<typeof setTimeout> | undefined
     setLoading(true)
     const [wKind, wName] = workload.split('/')
-    trafficPolicyApi.propose(namespace, wKind, wName, range)
-      .then(p => {
-        if (stale) return
-        // Back from the form: the rows as they were ticked.
-        const kept = location.state as Kept | null
-        const policyKind: NetworkPolicyKind = kept?.key === key ? kept.kind : p.cilium ? 'cilium' : 'kubernetes'
-        setKind(policyKind)
-        setSelected(kept?.key === key ? new Set(kept.selected) : defaultSelection(p.rows, policyKind))
-        setProposal(p)
-      })
-      .catch(e => {
-        if (stale) return
-        setError((e as { response?: { data?: { error?: string } } })?.response?.data?.error || 'Failed to read the traffic.')
-      })
-      .finally(() => { if (!stale) setLoading(false) })
-    return () => { stale = true }
+    const ask = () => {
+      trafficPolicyApi.propose(namespace, wKind, wName, range, leaving.signal)
+        .then(p => {
+          // Back from the form: the rows as they were ticked.
+          const kept = location.state as Kept | null
+          const policyKind: NetworkPolicyKind = kept?.key === key ? kept.kind : p.cilium ? 'cilium' : 'kubernetes'
+          setKind(policyKind)
+          setSelected(kept?.key === key ? new Set(kept.selected) : defaultSelection(p.rows, policyKind))
+          setProposal(p)
+          setLoading(false)
+        })
+        .catch(e => {
+          if (leaving.signal.aborted) return
+          const response = (e as { response?: { status?: number; data?: { error?: string } } })?.response
+          if (response?.status === 429) {
+            again = setTimeout(ask, 2000)
+            return
+          }
+          setError(response?.data?.error || 'Failed to read the traffic.')
+          setLoading(false)
+        })
+    }
+    ask()
+    return () => {
+      leaving.abort()
+      clearTimeout(again)
+      setLoading(false)
+    }
   // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [key])
 

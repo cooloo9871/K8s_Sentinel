@@ -282,3 +282,82 @@ func TestTopoHistoryWritesNoEmptyOwner(t *testing.T) {
 		}
 	}
 }
+
+// The second review's R3: whether a connection is new is asked of one small
+// file and not of every hour there is. Each hour that is over is taken into
+// it, a pod as its workload; an hour written again is taken in again; and what
+// the retention has passed leaves it.
+func TestTopoHistoryKeepsWhenEachConnectionWasFirstSeen(t *testing.T) {
+	dir := t.TempDir()
+	h := newTopoHistory(dir)
+	now := time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC)
+	hour := func(back int) time.Time { return now.Truncate(time.Hour).Add(-time.Duration(back) * time.Hour) }
+	call := func(pod, owner, dstNs, port string) CiliumTopoEntry {
+		return CiliumTopoEntry{Key: pod + port, SrcNs: "shop", SrcPod: pod, SrcOwner: owner, SrcIP: "10.0.0.1",
+			DstNs: dstNs, DstPod: "db-0", DstOwner: "StatefulSet/db", Port: port, Protocol: "TCP", Verdict: "allowed", Count: 4}
+	}
+	write := func(back int, entries ...CiliumTopoEntry) {
+		t.Helper()
+		if err := h.write(hour(back), entries); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write(100, call("api-old-1", "Deployment/api", "shop", "5432"), call("job-1", "", "other", "9000"))
+	write(30, call("api-new-7", "Deployment/api", "shop", "5432"))
+	write(2, call("api-new-7", "Deployment/api", "shop", "5432"), call("api-new-7", "Deployment/api", "shop", "4444"))
+	write(0, call("api-new-7", "Deployment/api", "shop", "7777")) // the hour that is not over
+	h.index(context.Background(), now)
+
+	before := func(than time.Time) (map[string]bool, map[time.Time]bool) {
+		got := map[string]bool{}
+		covered, over := h.seenBefore(context.Background(), "shop", than, func(e *CiliumTopoEntry) { got[e.SrcOwner+" "+e.Port] = true })
+		if over {
+			t.Error("said to have left connections out")
+		}
+		return got, covered
+	}
+	got, covered := before(hour(24))
+	if len(got) != 2 || !got["Deployment/api 5432"] || !got[" 9000"] {
+		t.Errorf("seen before the last day: %v", got)
+	}
+	if len(covered) != 3 || !covered[hour(100)] || !covered[hour(2)] || covered[hour(0)] {
+		t.Errorf("hours taken in: %v", covered)
+	}
+	if got, _ = before(hour(1)); !got["Deployment/api 4444"] || got["Deployment/api 7777"] {
+		t.Errorf("seen before the last hour: %v", got)
+	}
+
+	// An hour written again, as one is when it was put there by hand.
+	time.Sleep(10 * time.Millisecond)
+	write(30, call("api-new-7", "Deployment/api", "shop", "5432"), call("api-new-7", "Deployment/api", "shop", "6379"))
+	h.index(context.Background(), now)
+	if got, _ = before(hour(24)); !got["Deployment/api 6379"] {
+		t.Errorf("after an hour was written again: %v", got)
+	}
+
+	// Five days on, the first hour is past the retention, and so is what was
+	// only in it.
+	later := now.Add(5 * 24 * time.Hour)
+	h.flush(later, nil)
+	h.index(context.Background(), later)
+	if got, covered = before(later); got[" 9000"] || !got["Deployment/api 5432"] || covered[hour(100)] {
+		t.Errorf("past the retention: %v, hours %v", got, covered)
+	}
+}
+
+// The second review's R2: a port above 32767 that a pod declares is a port
+// something listens on, and is kept as itself.
+func TestADeclaredHighPortIsKeptAsItself(t *testing.T) {
+	store := NewStore(nil, nil, nil, "")
+	store.declared = map[string]bool{"demo/grpc|50051/TCP": true}
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "client", "10.0.1.5", "grpc", "10.0.1.9", 41000, 50051, false, `"ACK":true`))
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "client", "10.0.1.5", "grpc", "10.0.1.9", 41000, 50052, false, `"ACK":true`))
+	store.updateCiliumTopo(hubbleTCP("FORWARDED", "client", "10.0.1.5", "other", "10.0.1.8", 41000, 50051, false, `"ACK":true`))
+	got := map[string]bool{}
+	for _, e := range store.ListCiliumTopoEntries() {
+		got[e.DstPod+":"+e.Port] = true
+	}
+	if len(got) != 3 || !got["grpc:50051"] || !got["grpc:dynamic"] || !got["other:dynamic"] {
+		t.Errorf("ports kept: %v", got)
+	}
+}

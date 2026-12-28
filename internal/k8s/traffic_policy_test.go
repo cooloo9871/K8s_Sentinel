@@ -314,7 +314,9 @@ func TestTrafficDefaultsTickRareAndLeaveDeniedAndNew(t *testing.T) {
 	seen = append(seen, at(egress(db, port("7001", "TCP")), 80)...) // denied once, through since
 
 	in := trafficInput(seen...)
-	in.Policies = []TrafficPolicy{{Name: "shop-egress", Egress: true, Created: trafficNow.Add(-200 * time.Hour), Changed: trafficNow.Add(-200 * time.Hour)}}
+	in.Verdict = func(string, TrafficPeerRef, string, string) TrafficVerdict {
+		return TrafficVerdict{Against: map[string]time.Time{"shop-egress": trafficNow.Add(-200 * time.Hour)}}
+	}
 	rows := rowsBy(ProposeFromTraffic(in))
 	check := func(key string, selected, rare, isNew, denied, blocked bool) {
 		t.Helper()
@@ -435,30 +437,58 @@ func TestTrafficFromANamespaceOutOfSightNamesNothing(t *testing.T) {
 	}
 }
 
-// A deny rule outranks every allow. A connection last seen before a policy
-// with deny rules was changed has not been seen getting past it.
-func TestTrafficPastAChangedPolicyIsInDoubt(t *testing.T) {
+// Whether a row stays allowed is asked of the policies there are now, for
+// everything the row stands for at its other end, and the first answer that is
+// not a plain yes is the row's.
+func TestTrafficRowIsWhatThePoliciesSayOfEachOfItsEnds(t *testing.T) {
 	db := toPod("shop", "orders-db-0", "StatefulSet/orders-db")
-	seen := append(at(egress(db, port("5432", "TCP")), 100, 90), at(egress(db, port("6379", "TCP")), 100, 2)...)
+	var seen []TrafficSeen
+	seen = append(seen, at(egress(db, port("5432", "TCP")), steady...)...)
+	seen = append(seen, at(egress(toPod("shop", "lone", ""), port("9100", "TCP")), steady...)...)
+	seen = append(seen, at(egress(toAddr("203.0.113.24", "world"), port("443", "TCP")), steady...)...)
+	seen = append(seen, at(egress(toAddr("10.89.0.48", "host,kube-apiserver"), port("6443", "TCP")), steady...)...)
+	seen = append(seen, at(egress(toAddr("10.244.3.9", ""), port("7000", "TCP")), steady...)...)
+	seen = append(seen, at(egress(toPod("kube-system", "coredns-1", "Deployment/coredns"), port("53", "UDP")), steady...)...)
 	in := trafficInput(seen...)
-	in.Policies = []TrafficPolicy{
-		{Name: "lockdown", Egress: true, EgressDeny: true, Changed: trafficNow.Add(-10 * time.Hour)},
-		{Name: "ingress-only", Ingress: true, IngressDeny: true, Changed: trafficNow},
+	asked := map[TrafficPeerRef]string{}
+	in.Verdict = func(direction string, peer TrafficPeerRef, port, protocol string) TrafficVerdict {
+		asked[peer] = direction + " " + port + " " + protocol
+		switch peer.Workload {
+		case "shop/StatefulSet/orders-db":
+			return TrafficVerdict{Untouched: "db-allow does not allow it"}
+		case "kube-system/Deployment/coredns":
+			return TrafficVerdict{}
+		}
+		return TrafficVerdict{Ticked: "lockdown denies it", Untouched: "lockdown denies it"}
 	}
 	rows := rowsBy(ProposeFromTraffic(in))
-	if got := rows["egress orders-db 5432"]; got.Doubt != "lockdown changed since" || got.DoubtUntouched != "lockdown changed since" {
-		t.Errorf("last seen before the change: %+v", got)
+	want := map[TrafficPeerRef]string{
+		{Workload: "shop/StatefulSet/orders-db"}:     "egress 5432 TCP",
+		{Pod: "shop/lone"}:                           "egress 9100 TCP",
+		{Entity: "world", IP: "203.0.113.24"}:        "egress 443 TCP",
+		{Entity: "host,kube-apiserver"}:              "egress 6443 TCP",
+		{Workload: "kube-system/Deployment/coredns"}: "egress 53 UDP+TCP",
 	}
-	if got := rows["egress orders-db 6379"]; got.Doubt != "" || got.DoubtUntouched != "" {
-		t.Errorf("seen since the change: %+v", got)
+	if len(asked) != len(want) {
+		t.Errorf("asked of %v, want %v", asked, want)
 	}
-
-	// A policy that only allows cannot stop what a new rule allows, but a
-	// direction the new policy leaves alone is as that policy now has it.
-	in.Policies = []TrafficPolicy{{Name: "allowlist", Egress: true, Changed: trafficNow.Add(-10 * time.Hour), Hidden: true}}
-	rows = rowsBy(ProposeFromTraffic(in))
-	if got := rows["egress orders-db 5432"]; got.Doubt != "" || got.DoubtUntouched != "a policy changed since" {
-		t.Errorf("an allow-only policy, out of sight: %+v", got)
+	for ref, how := range want {
+		if asked[ref] != how {
+			t.Errorf("%+v: asked %q, want %q", ref, asked[ref], how)
+		}
+	}
+	if r := rows["egress orders-db 5432"]; r.Doubt != "" || r.DoubtUntouched != "db-allow does not allow it" {
+		t.Errorf("allowed where a rule grants it and not where the direction is left alone: %+v", r)
+	}
+	if r := rows["egress coredns 53"]; r.Doubt != "" || r.DoubtUntouched != "" {
+		t.Errorf("shown to get through: %+v", r)
+	}
+	if r := rows["egress 203.0.113.24/32 443"]; r.Doubt != "lockdown denies it" {
+		t.Errorf("denied: %+v", r)
+	}
+	// An address pods are given with no pod known at it: nothing to ask of.
+	if r := rows["egress 10.244.3.9 7000"]; r.Doubt != "Peer not known" || r.DoubtUntouched != "Peer not known" {
+		t.Errorf("an end that cannot be placed: %+v", r)
 	}
 }
 
@@ -480,50 +510,6 @@ func TestTrafficHoursSayWhatWasNotRecorded(t *testing.T) {
 	}
 	if got.HoursTotal != n || got.HoursRecorded != n-3 {
 		t.Errorf("%d of %d hours recorded, want %d of %d", got.HoursRecorded, got.HoursTotal, n-3, n)
-	}
-}
-
-// The reviewer's M1: the connection got through, and then a policy was written
-// that takes it away, on the pods at the other end or on the workload's own.
-// It is not said to stay allowed.
-func TestTrafficPastAPolicyWrittenAtEitherEndIsInDoubt(t *testing.T) {
-	a := toPod("shop", "oneoff-a-0", "StatefulSet/oneoff-a")
-	b := toPod("shop", "oneoff-b-0", "StatefulSet/oneoff-b")
-	db := toPod("shop", "orders-db-0", "StatefulSet/orders-db")
-	seen := append(at(egress(a, port("9100", "TCP")), 30, 5), at(egress(b, port("9100", "TCP")), 30, 5)...)
-	seen = append(seen, at(egress(db, port("5432", "TCP")), 30, 1)...)
-	seen = append(seen, at(ingress(fromPod("shop", "frontend-1", "Deployment/frontend")), 30, 5)...)
-	in := trafficInput(seen...)
-	in.Selectors["shop/StatefulSet/oneoff-a"] = map[string]string{"app": "oneoff-a"}
-	in.Selectors["shop/StatefulSet/oneoff-b"] = map[string]string{"app": "oneoff-b"}
-	since := trafficNow.Add(-3 * time.Hour)
-	in.PeerPolicies = func(workload string) []TrafficPolicy {
-		switch workload {
-		case "shop/StatefulSet/oneoff-a":
-			return []TrafficPolicy{{Name: "oneoff-a-only-web", Ingress: true, Changed: since}}
-		case "shop/StatefulSet/orders-db":
-			// Written since the frontend was seen, and before the database was.
-			return []TrafficPolicy{{Name: "db-allow", Ingress: true, Changed: since}}
-		case "shop/Deployment/frontend":
-			return []TrafficPolicy{{Name: "frontend-egress", Egress: true, Changed: since, Hidden: true},
-				{Name: "frontend-ingress", Ingress: true, Changed: since}}
-		}
-		return nil
-	}
-	in.Policies = []TrafficPolicy{{Name: "api-no-oneoff-b", Egress: true, EgressDeny: true, Changed: since}}
-	rows := rowsBy(ProposeFromTraffic(in))
-	for key, want := range map[string]string{
-		"egress oneoff-a 9100":  "oneoff-a-only-web changed since",
-		"egress oneoff-b 9100":  "api-no-oneoff-b changed since",
-		"ingress frontend 8080": "a policy changed since",
-	} {
-		if got := rows[key]; got.Doubt != want || got.DoubtUntouched != want {
-			t.Errorf("%s: doubt %q / %q, want %q", key, got.Doubt, got.DoubtUntouched, want)
-		}
-	}
-	// Seen getting through after everything that could stop it was written.
-	if got := rows["egress orders-db 5432"]; got.Doubt != "" || got.DoubtUntouched != "" {
-		t.Errorf("seen since: %+v", got)
 	}
 }
 
@@ -599,7 +585,7 @@ func TestTrafficDenialsAreBlamedOnWhatIsKnown(t *testing.T) {
 	var seen []TrafficSeen
 	seen = append(seen, at(egress(dns, port("53", "UDP")), steady...)...)
 	seen = append(seen, at(egress(dns, port("53", "UDP"), verdict("dropped", "checkout-from-traffic")), 50)...)
-	seen = append(seen, at(egress(db, port("5432", "TCP"), verdict("dropped", "old-deny, hidden-deny")), 2)...)
+	seen = append(seen, at(egress(db, port("5432", "TCP"), verdict("dropped", "old-deny, bystander, made-since")), 2)...)
 	seen = append(seen, at(egress(db, port("5432", "TCP")), 3)...)
 	brief := egress(db, port("6379", "TCP"))
 	briefDrop := egress(db, port("6379", "TCP"), verdict("dropped", ""))
@@ -607,11 +593,15 @@ func TestTrafficDenialsAreBlamedOnWhatIsKnown(t *testing.T) {
 	seen = append(seen, at(brief, steady...)...)
 	seen = append(seen, TrafficSeen{Hour: briefDrop.LastSeen.Truncate(time.Hour), Entry: briefDrop})
 	in := trafficInput(seen...)
-	long := trafficNow.Add(-300 * time.Hour)
-	in.Policies = []TrafficPolicy{
-		{Name: "checkout-from-traffic", Egress: true, Created: trafficNow.Add(-10 * time.Hour), Changed: long},
-		{Name: "old-deny", Egress: true, Created: long, Changed: long},
-		{Name: "hidden-deny", Egress: true, Created: long, Changed: long, Hidden: true},
+	// What stands against each now: nothing against DNS, and of the two
+	// policies the database's denial was put down to, one.
+	in.Verdict = func(_ string, peer TrafficPeerRef, _, _ string) TrafficVerdict {
+		v := TrafficVerdict{Against: map[string]time.Time{}}
+		if peer.Workload == "shop/StatefulSet/orders-db" {
+			v.Against["old-deny"] = trafficNow.Add(-300 * time.Hour)
+			v.Against["made-since"] = trafficNow.Add(-time.Hour)
+		}
+		return v
 	}
 	rows := rowsBy(ProposeFromTraffic(in))
 	if r := rows["egress coredns 53"]; r.DeniedBy != "" || !r.Denied || r.Blocked || !r.Selected || r.DeniedAt == nil {

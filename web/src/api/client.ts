@@ -690,8 +690,8 @@ export type TrafficRange = '24h' | '3d' | '7d'
 export const trafficPolicyApi = {
   workloads: (namespace: string): Promise<{ kind: string; name: string }[]> =>
     api.get('/network-policy-proposal/workloads', { params: { namespace } }).then((r) => r.data),
-  propose: (namespace: string, kind: string, name: string, range: TrafficRange): Promise<TrafficProposal> =>
-    api.get('/network-policy-proposal', { params: { namespace, kind, name, range } }).then((r) => r.data),
+  propose: (namespace: string, kind: string, name: string, range: TrafficRange, signal?: AbortSignal): Promise<TrafficProposal> =>
+    api.get('/network-policy-proposal', { params: { namespace, kind, name, range }, signal }).then((r) => r.data),
 }
 
 export interface QuarantinedPod {

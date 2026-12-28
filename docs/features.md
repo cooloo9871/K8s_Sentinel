@@ -98,7 +98,8 @@ It only ever adds one policy, `<workload>-from-traffic`, and changes or deletes 
 | Outside the cluster, arriving through a node (NodePort, LoadBalancer) | entity `world` | `0.0.0.0/0`, shown on the row |
 | Outside the cluster, by address | that address | that address |
 | An address in the pod network that is no pod Sentinel knows | no rule: **Unknown identity** | the same |
-| A port of 32768 and above | recorded as `dynamic`, so the rule has no port: **Any port**, not ticked | the same |
+| A port of 32768 and above that the pod's containers declare, or a Service's `targetPort` (by number or by name) | that port | that port |
+| A port of 32768 and above that nothing declares | recorded as `dynamic`, so the rule has no port: **Any port**, not ticked | the same |
 | A pod in a namespace the account may not see | one row, **Other namespaces**, with neither name, label nor address: entity `cluster`, not ticked | any peer, not ticked |
 
 Labels come from the workload object, never from one pod, so `pod-template-hash` and its like are not written. A peer whose workload is gone, or has no label that lasts, gets a row and no rule. External destinations are addresses: there is no FQDN rule in this version. ICMP and the kubelet's probes get no rule.
@@ -106,20 +107,26 @@ Labels come from the workload object, never from one pod, so `pod-template-hash`
 **Marks on a row**
 
 - **Also `<workload>`** — the row's labels also match that workload, which was not seen: the rule lets it through too (`app=db` and an admin pod labelled `app=db, role=admin`). The row stays ticked
-- **Denied** (red) — a policy denied it the last time it was seen, with the policy's name when that policy is known and was there at the time. Not ticked
+- **Denied** (red) — a policy denied it the last time it was seen, with the name of each policy that stands against it now and was there at the time; no name where there is none. Not ticked
 - **Denied `<when>`** (amber) — it was denied once and has got through since. Ticked once it has got through for an hour after the denial
 - **First seen `<when>`** — first seen in the last 24 hours, when the history goes back more than two days. The whole history is asked, whatever the period chosen. Not ticked
 - **`n` of `m` hours** — rare. Ticked: a job that runs once a week is still needed
-- **Any port**, **Any peer**, **Gone**, **Unknown identity** — wider than what was seen, or nothing to write. Not ticked
+- **Any peer**, **Gone**, **Unknown identity** — wider than what was seen, or nothing to write. Not ticked. A row without a port says **Any port** in the Port column, here, in the preview and in the form, and is not ticked either
 
 **The preview** judges every connection seen against all the ticked rules of its direction, so a connection whose own row is not ticked and which a wider ticked rule reaches (`0.0.0.0/0`, an entity, a rule with no port) is not listed as blocked:
 
-- **Stays Allowed** — a ticked rule allows it, and no policy that could stop it has been written since it last got through
+- **Stays Allowed** — a ticked rule allows it, and Sentinel can show that the policies and labels there are now let it through at both ends
 - **Would Be Blocked** — in a direction the new policy governs, with no ticked rule that reaches it. A direction with one rule becomes default deny for everything else, also where no policy governed it before
 - **Blocked Today, Stays Blocked** — a policy denies it now
-- **Not Known** — everything else. A policy that can stop it changed after it was last seen to get through: one with deny rules on the selected pods, or one governing the other end's side of it on the workload it goes to or comes from, of either kind, cluster-wide ones included. Or a ticked rule may reach it and Sentinel cannot tell
+- **Not Known** — everything else, with the reason on the row: **`<policy>` denies it**, **`<policy>` does not allow it**, **may deny it** or **may not allow it** where Sentinel cannot work the policy out, **Peer not running**, **Peer not known**. Or a ticked rule may reach it and Sentinel cannot tell
 
-A policy counts as on a workload however it selects it: by labels, `matchExpressions`, `k8s:` or `any:` keys, the namespace, or the namespace's labels. A selector Sentinel cannot evaluate (a key from another label source, a service account) counts as on it and is listed with **May apply**.
+**How Stays Allowed is decided.** Not from when a policy was changed: a policy written long ago starts to stop a connection the day a label is put on a pod or a namespace, and nothing dependable records when that was. Sentinel reads the cluster as it is and works out the answer itself, for each connection, at the selected pods and at the other end:
+
+- every NetworkPolicy, CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy, with `specs`, deny rules and `enableDefaultDeny`
+- the labels of the pods that run now and of the workload's template (so `kubectl label pod` counts, and so does a pod nothing owns), the labels of their namespaces, and their service accounts
+- selectors by labels, `matchExpressions`, `k8s:` and `any:` keys, the namespace, the namespace's labels and the service account; peers by labels, entity, address block and port
+
+A rule it does not work out counts as *maybe*, never as allowed: HTTP, DNS and other layer-7 rules, `toFQDNs`, `toServices`, `toGroups`, named ports, a label from another source than Kubernetes, node selectors, ICMP rules. A policy that selects the workload with such a selector is listed in step 1 with **May apply**. A peer with no pod running now cannot be judged and is **Peer not running**.
 
 The preview works out the new policy alone. Policies already on the workload still allow what they allow, so **Would Be Blocked** can name a connection that stays open; it does not miss one. It speaks only for the hours that were recorded: the hours with no record, and the hours recorded in part (those that reached the 50,000-entry limit, and those written by v0.98.0, which did not record whose a pod was, so the traffic of pods replaced since is missing) are counted above the lists.
 
@@ -127,10 +134,11 @@ In the form, the numbers of the preview stay above it until a rule is changed; a
 
 **Limits**
 
-- One proposal is worked out at a time. A second request meanwhile is answered 429 at once, and one that takes longer than 90 seconds 503. A week of full hours takes about 45 seconds on the half core Sentinel is given, in under 80 MiB
+- One proposal is worked out at a time. Changing the workload or the period ends the request under way, and the page asks again by itself while Sentinel is busy with another; the API answers a second request 429 at once
+- One that takes longer than 90 seconds ends with **This period took too long to read. Choose a shorter period.** (503). On the half core and 256 MiB Sentinel is given, a week of full hours (50,000 entries each) with a tenth of them touching the workload takes about 40 seconds for 7 days and 5 for 24 hours, under 135 MiB. With every entry of every hour touching the workload, 24 hours take about 20 seconds and 3 days about a minute; 7 days do not finish and end with that line
+- Whether a connection is new is asked of a small file Sentinel keeps beside the history, `first-seen.json.gz`: every connection between two workloads on a port, with the first and last hour it was in. It holds 50,000 connections; a history that was there before the file is taken in over the first minutes, the newest hours first, and until then a row can say **First seen** that is not new (it is then not ticked)
 - A workload with more than 5,000 peer-and-port rows in the period is refused (422)
-- A policy on the other end that was deleted since the connection was last seen leaves no trace, and labels put on running pods by hand are not seen: selectors are matched against the workload's template
-- A destination port of 32768 and above (gRPC's 50051) is recorded as `dynamic` and can only be allowed as Any port
+- A policy takes a few seconds to be enforced after it is written, and a declared port is noticed within 30 seconds of the pod starting: a connection in those seconds is judged by what Sentinel reads, not by what the node enforced
 
 **What it cannot see.** A connection that did not happen in the period is not in the proposal and will be blocked. On a cluster without Cilium the flows come from the [flow agents](install.md#clusters-without-cilium), tested on OVN-Kubernetes. On Calico with IP-in-IP and kube-proxy (measured on kind) the agents do not record a connection that goes through a Service to a pod on another node, so a proposal there misses those connections: read the Rules step against what the workload is known to need before applying.
 

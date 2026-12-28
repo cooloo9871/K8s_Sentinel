@@ -25,20 +25,6 @@ type TrafficSeen struct {
 	Entry CiliumTopoEntry
 }
 
-// TrafficPolicy is a policy that selects the pods at one end of a connection,
-// as far as the preview needs it. One whose selector cannot be worked out is
-// taken to select them.
-type TrafficPolicy struct {
-	Name string
-	// The directions it governs, and those it has deny rules for.
-	Ingress, Egress         bool
-	IngressDeny, EgressDeny bool
-	// When it was made, and when it was last written.
-	Created, Changed time.Time
-	// Not the account's to see: it counts, and is not named.
-	Hidden bool
-}
-
 // TrafficInput is everything a proposal is made from.
 type TrafficInput struct {
 	Namespace, Kind, Name string
@@ -77,10 +63,10 @@ type TrafficInput struct {
 	// may not.
 	Visible func(namespace string) bool
 	Limited bool
-	// The policies on the pods the new policy selects, and those on the pods
-	// of a workload at the other end.
-	Policies     []TrafficPolicy
-	PeerPolicies func(workload string) []TrafficPolicy
+	// Whether a connection of the selected pods with what is at the other
+	// end gets through the policies there are now. Nil: nothing stands
+	// against any.
+	Verdict func(direction string, peer TrafficPeerRef, port, protocol string) TrafficVerdict
 }
 
 // owns reports whether a pod at one end of a kept connection is one the new
@@ -164,12 +150,10 @@ type TrafficRow struct {
 	// The other workloads its rule also lets through: their pods have the
 	// labels the rule selects by.
 	AlsoMatches []string `json:"alsoMatches,omitempty"`
-	// Why it cannot be said to stay allowed though a rule allows it: a policy
-	// that can stop it was written after it was last seen getting through.
-	// That is a policy with deny rules on the pods the new policy selects, or
-	// any policy on the pods at the other end. DoubtUntouched is the same for
-	// a direction the new policy leaves alone, where any policy on either end
-	// counts.
+	// Why it cannot be shown to stay allowed though a rule allows it: what a
+	// policy there is now does to it, on the selected pods or at the other
+	// end. DoubtUntouched is the same for a direction the new policy leaves
+	// alone, where the policies on the selected pods have to allow it too.
 	Doubt          string `json:"doubt,omitempty"`
 	DoubtUntouched string `json:"doubtUntouched,omitempty"`
 	// The rules that allow it in each kind of policy. None: that kind cannot
@@ -223,8 +207,10 @@ func (e trafficEnd) id() string { return topoEndID(e.ns, e.pod, e.ip) }
 // the ports.
 type trafficClass struct {
 	key string
-	// The workload at the other end, "namespace/Kind/name", where it is one.
+	// The workload at the other end, "namespace/Kind/name", where it is one,
+	// and what the policies are asked about.
 	workload       string
+	ref            TrafficPeerRef
 	also           []string
 	peer           TrafficPeer
 	cilium, native []TrafficRule
@@ -270,6 +256,10 @@ func (in TrafficInput) classify(e trafficEnd, direction, port string) trafficCla
 	if e.pod != "" {
 		return in.classifyPod(e)
 	}
+	entity := e.entity
+	if entity == "" && e.world {
+		entity = "world"
+	}
 	unknown := trafficClass{key: "addr|" + e.ip, peer: TrafficPeer{Kind: "Address", Name: e.ip}, note: "Unknown identity"}
 	host := hostCIDR(e.ip)
 	if host == "" {
@@ -277,6 +267,7 @@ func (in TrafficInput) classify(e trafficEnd, direction, port string) trafficCla
 	}
 	address := trafficClass{
 		key:    "cidr|" + host,
+		ref:    TrafficPeerRef{Entity: entity, IP: e.ip},
 		peer:   TrafficPeer{Kind: "CIDR", Name: host},
 		cilium: []TrafficRule{{PeerKind: "cidr", CIDR: host}},
 		native: []TrafficRule{{PeerKind: "cidr", CIDR: host}},
@@ -300,7 +291,10 @@ func (in TrafficInput) classify(e trafficEnd, direction, port string) trafficCla
 	// Cilium goes by the identity it gave the end, and a rule for an address
 	// does not reach an end that has one of the cluster's.
 	named := func(name string) trafficClass {
-		c := trafficClass{key: "entity|" + name, peer: TrafficPeer{Kind: "Entity", Name: name}}
+		c := trafficClass{key: "entity|" + name, peer: TrafficPeer{Kind: "Entity", Name: name}, ref: TrafficPeerRef{Entity: entity}}
+		if c.ref.Entity == "" {
+			c.ref.Entity = name
+		}
 		if !trafficEntities[name] {
 			c.note = "Unknown identity"
 			return c
@@ -349,6 +343,7 @@ func (in TrafficInput) classify(e trafficEnd, direction, port string) trafficCla
 	case isNode:
 		return trafficClass{
 			key:    "node|" + node,
+			ref:    TrafficPeerRef{IP: e.ip},
 			peer:   TrafficPeer{Kind: "Node", Name: node},
 			cilium: []TrafficRule{{PeerKind: "entity", Entity: "host"}, {PeerKind: "entity", Entity: "remote-node"}},
 		}
@@ -364,9 +359,10 @@ func (in TrafficInput) classifyPod(e trafficEnd) trafficClass {
 		}
 	}
 	kind, name, ok := strings.Cut(owner, "/")
-	workload := ""
+	workload, ref := "", TrafficPeerRef{Pod: e.ns + "/" + e.pod}
 	if ok {
 		workload = e.ns + "/" + owner
+		ref = TrafficPeerRef{Workload: workload}
 	}
 	// A namespace the account may not see: that there is traffic, and
 	// nothing of whose. The one rule that names nothing is every peer.
@@ -374,6 +370,7 @@ func (in TrafficInput) classifyPod(e trafficEnd) trafficClass {
 		return trafficClass{
 			key:      "other",
 			workload: workload,
+			ref:      ref,
 			peer:     TrafficPeer{Kind: "Other", Name: "Other namespaces"},
 			cilium:   []TrafficRule{{PeerKind: "entity", Entity: "cluster"}},
 			native:   []TrafficRule{{PeerKind: "any"}},
@@ -381,9 +378,9 @@ func (in TrafficInput) classifyPod(e trafficEnd) trafficClass {
 		}
 	}
 	if !ok {
-		return trafficClass{key: "pod|" + e.ns + "/" + e.pod, peer: TrafficPeer{Kind: "Pod", Namespace: e.ns, Name: e.pod}, note: "Owner unknown"}
+		return trafficClass{key: "pod|" + e.ns + "/" + e.pod, ref: ref, peer: TrafficPeer{Kind: "Pod", Namespace: e.ns, Name: e.pod}, note: "Owner unknown"}
 	}
-	c := trafficClass{key: "workload|" + workload, workload: workload, peer: TrafficPeer{Kind: kind, Namespace: e.ns, Name: name}}
+	c := trafficClass{key: "workload|" + workload, workload: workload, ref: ref, peer: TrafficPeer{Kind: kind, Namespace: e.ns, Name: name}}
 	selector, exists := in.Selectors[workload]
 	switch {
 	case !exists:
@@ -432,9 +429,9 @@ type trafficBuilding struct {
 	lastAllowed, lastDropped   time.Time
 	deniedBy                   string
 	probeOnly, anyPort, noRule bool
-	// When each workload at the other end was last seen let through, and
-	// whether the row was seen before the period.
-	peers  map[string]time.Time
+	// What was at the other end, and whether the row was seen before the
+	// period.
+	peers  map[TrafficPeerRef]bool
 	before bool
 }
 
@@ -504,7 +501,7 @@ func (p *trafficProposer) add(hour time.Time, e *CiliumTopoEntry) {
 				p.over = true
 				return
 			}
-			b = &trafficBuilding{class: class, hours: map[time.Time]bool{}, ends: map[string]bool{}, peers: map[string]time.Time{}, probeOnly: true}
+			b = &trafficBuilding{class: class, hours: map[time.Time]bool{}, ends: map[string]bool{}, peers: map[TrafficPeerRef]bool{}, probeOnly: true}
 			b.row = TrafficRow{ID: id, Direction: direction, Peer: class.peer, Port: e.Port, Protocol: proto,
 				Spread: make([]int, p.buckets), FirstSeen: hour, Note: class.note, AlsoMatches: class.also}
 			switch {
@@ -524,6 +521,7 @@ func (p *trafficProposer) add(hour time.Time, e *CiliumTopoEntry) {
 			p.rows[id] = b
 		}
 		b.hours[hour] = true
+		b.peers[class.ref] = true
 		if end := other.id(); !b.ends[end] && p.ends < trafficMaxEnds {
 			b.ends[end] = true
 			p.ends++
@@ -545,9 +543,6 @@ func (p *trafficProposer) add(hour time.Time, e *CiliumTopoEntry) {
 		} else {
 			if e.LastSeen.After(b.lastAllowed) {
 				b.lastAllowed = e.LastSeen
-			}
-			if class.workload != "" && e.LastSeen.After(b.peers[class.workload]) {
-				b.peers[class.workload] = e.LastSeen
 			}
 		}
 		b.probeOnly = b.probeOnly && e.HealthProbe
@@ -585,77 +580,46 @@ func (p *trafficProposer) unsettled() int {
 	return n
 }
 
-// doubt says why a row that was let through cannot be said to stay so: a
-// policy that could stop it was written after it last got through.
-func (p *trafficProposer) doubt(b *trafficBuilding) (ticked, untouched string) {
-	if b.lastAllowed.IsZero() {
-		return "", ""
+// verdict asks of every end the row stands for whether the policies there are
+// now let the connection through, and keeps the first that is not shown to.
+func (p *trafficProposer) verdict(b *trafficBuilding) TrafficVerdict {
+	out := TrafficVerdict{Against: map[string]time.Time{}}
+	if p.in.Verdict == nil {
+		return out
 	}
-	name := func(pol TrafficPolicy) string {
-		if pol.Hidden {
-			return "a policy changed since"
-		}
-		return pol.Name + " changed since"
+	refs := make([]TrafficPeerRef, 0, len(b.peers))
+	for ref := range b.peers {
+		refs = append(refs, ref)
 	}
-	for _, pol := range p.in.Policies {
-		governs, denies := pol.Ingress, pol.IngressDeny
-		if b.row.Direction == "egress" {
-			governs, denies = pol.Egress, pol.EgressDeny
+	sort.Slice(refs, func(i, j int) bool {
+		return refs[i].Workload+"|"+refs[i].Pod+"|"+refs[i].Entity+"|"+refs[i].IP < refs[j].Workload+"|"+refs[j].Pod+"|"+refs[j].Entity+"|"+refs[j].IP
+	})
+	for _, ref := range refs {
+		v := TrafficVerdict{Ticked: "Peer not known", Untouched: "Peer not known"}
+		if ref != (TrafficPeerRef{}) {
+			v = p.in.Verdict(b.row.Direction, ref, b.row.Port, b.row.Protocol)
 		}
-		if !governs || !pol.Changed.After(b.lastAllowed) {
-			continue
+		if out.Ticked == "" {
+			out.Ticked = v.Ticked
 		}
-		// One that only allows cannot stop what the new policy allows.
-		untouched = name(pol)
-		if denies {
-			ticked = name(pol)
+		if out.Untouched == "" {
+			out.Untouched = v.Untouched
 		}
-	}
-	if p.in.PeerPolicies == nil {
-		return ticked, untouched
-	}
-	// At the other end the new policy allows nothing: whatever was written
-	// there since may have taken the connection away.
-	for workload, last := range b.peers {
-		for _, pol := range p.in.PeerPolicies(workload) {
-			governs := pol.Egress
-			if b.row.Direction == "egress" {
-				governs = pol.Ingress
-			}
-			if governs && pol.Changed.After(last) {
-				ticked, untouched = name(pol), name(pol)
-			}
+		for name, made := range v.Against {
+			out.Against[name] = made
 		}
 	}
-	return ticked, untouched
+	return out
 }
 
-// deniedBy keeps, of the policies a denial was put down to, those known to
-// have been there when it happened. The names are worked out a minute after
-// the denial from the policies there are then, so one may be of a policy made
-// since.
-func (p *trafficProposer) deniedBy(b *trafficBuilding) string {
-	known := func(name string) bool {
-		ok := func(pol TrafficPolicy) bool {
-			return pol.Name == name && !pol.Hidden && !pol.Created.After(b.lastDropped)
-		}
-		for _, pol := range p.in.Policies {
-			if ok(pol) {
-				return true
-			}
-		}
-		if p.in.PeerPolicies != nil && b.class.workload != "" {
-			for _, pol := range p.in.PeerPolicies(b.class.workload) {
-				if ok(pol) {
-					return true
-				}
-			}
-		}
-		return false
-	}
+// deniedBy keeps, of the policies a denial was put down to, those that stand
+// against the connection now and were there when it happened. The names are
+// worked out a minute after the denial and are of every policy on the pod, so
+// one may have had no part in it, or be of a policy made since.
+func deniedBy(names string, at time.Time, against map[string]time.Time) string {
 	var kept []string
-	for _, name := range strings.Split(b.deniedBy, ", ") {
-		if name != "" && known(name) {
+	for _, name := range strings.Split(names, ", ") {
+		if made, ok := against[name]; ok && !made.After(at) {
 			kept = append(kept, name)
 		}
 	}
@@ -705,14 +669,15 @@ func (p *trafficProposer) finish(hours []TopoHour) TrafficProposal {
 			out.Connections += r.Connections
 			peers[b.class.key] = true
 		}
+		v := p.verdict(b)
 		if r.Denied {
 			at := b.lastDropped
-			r.DeniedAt, r.DeniedBy = &at, p.deniedBy(b)
+			r.DeniedAt, r.DeniedBy = &at, deniedBy(b.deniedBy, at, v.Against)
 		}
 		r.Blocked = b.lastDropped.After(b.lastAllowed)
 		r.New = longEnough && p.recent(b)
 		r.Rare = recorded >= 24 && r.HoursSeen*20 < recorded
-		r.Doubt, r.DoubtUntouched = p.doubt(b)
+		r.Doubt, r.DoubtUntouched = v.Ticked, v.Untouched
 		// Denied once and let through for an hour since is let through; denied
 		// within the hour may be denied again.
 		steady := !r.Denied || b.lastAllowed.Sub(b.lastDropped) >= time.Hour

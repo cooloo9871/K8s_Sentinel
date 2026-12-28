@@ -120,6 +120,13 @@ type Store struct {
 	exposureExpiry time.Time
 
 	// Which workload each pod belongs to: see CachedPodWorkloads.
+	// The ports above 32767 that a pod's containers or a Service declare, as
+	// "namespace/pod|port/PROTOCOL": see declaredPort.
+	declaredMu      sync.Mutex
+	declared        map[string]bool
+	declaredExpiry  time.Time
+	declaredLoading bool
+
 	workloadMu     sync.Mutex
 	workloadData   map[string]Workload
 	workloadExpiry time.Time
@@ -303,10 +310,93 @@ func topoPort(p uint32) string {
 	return port
 }
 
+// dstPort is the port a connection to a pod is kept under. One above 32767
+// is kept as itself where the pod's containers or a Service that selects it
+// declare it, gRPC's 50051 for one: that is a port something listens on, and a
+// rule can name it.
+func (s *Store) dstPort(namespace, pod string, p uint32, protocol string) string {
+	port := topoPort(p)
+	if port == "dynamic" && pod != "" && s.declaredPort(namespace, pod, p, protocol) {
+		return strconv.FormatUint(uint64(p), 10)
+	}
+	return port
+}
+
+func declaredKey(namespace, pod string, port int32, protocol corev1.Protocol) string {
+	if protocol == "" {
+		protocol = corev1.ProtocolTCP
+	}
+	return namespace + "/" + pod + "|" + strconv.Itoa(int(port)) + "/" + string(protocol)
+}
+
+// declaredPort reports whether a pod declares a port. What is declared is
+// read again every thirty seconds, off the path the flows arrive on. Only the
+// first read is waited for, or every restart would record a while of declared
+// ports as any other high port.
+func (s *Store) declaredPort(namespace, pod string, port uint32, protocol string) bool {
+	s.declaredMu.Lock()
+	defer s.declaredMu.Unlock()
+	if s.typed != nil && !s.declaredLoading && time.Now().After(s.declaredExpiry) {
+		s.declaredLoading = true
+		if s.declaredExpiry.IsZero() {
+			s.declaredMu.Unlock()
+			s.loadDeclaredPorts()
+			s.declaredMu.Lock()
+		} else {
+			go s.loadDeclaredPorts()
+		}
+	}
+	return s.declared[declaredKey(namespace, pod, int32(port), corev1.Protocol(protocol))]
+}
+
+func (s *Store) loadDeclaredPorts() {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	found, ok := map[string]bool{}, false
+	if pods, err := s.typed.CoreV1().Pods("").List(ctx, fromCache); err == nil {
+		ok = true
+		for _, p := range pods.Items {
+			for _, c := range append(append([]corev1.Container{}, p.Spec.InitContainers...), p.Spec.Containers...) {
+				for _, port := range c.Ports {
+					if port.ContainerPort >= 32768 {
+						found[declaredKey(p.Namespace, p.Name, port.ContainerPort, port.Protocol)] = true
+					}
+				}
+			}
+		}
+	}
+	// A Service's targetPort, by number or by name, as its EndpointSlices
+	// have worked it out for each pod behind it.
+	if slices, err := s.typed.DiscoveryV1().EndpointSlices("").List(ctx, fromCache); err == nil {
+		for _, slice := range slices.Items {
+			for _, port := range slice.Ports {
+				if port.Port == nil || *port.Port < 32768 {
+					continue
+				}
+				protocol := corev1.ProtocolTCP
+				if port.Protocol != nil {
+					protocol = *port.Protocol
+				}
+				for _, ep := range slice.Endpoints {
+					if ep.TargetRef != nil && ep.TargetRef.Kind == "Pod" {
+						found[declaredKey(slice.Namespace, ep.TargetRef.Name, *port.Port, protocol)] = true
+					}
+				}
+			}
+		}
+	}
+	s.declaredMu.Lock()
+	defer s.declaredMu.Unlock()
+	if ok {
+		s.declared = found
+	}
+	s.declaredExpiry, s.declaredLoading = time.Now().Add(30*time.Second), false
+}
+
 // markAnswered notes, on the denial of the connection this flow answers, that
 // the same connection has since got through. f runs from the answering end.
 func (s *Store) markAnswered(f CiliumFlow) {
-	key := topoEndID(f.DstNs, f.DstPod, f.DstIP) + "|" + topoEndID(f.SrcNs, f.SrcPod, f.SrcIP) + "|" + topoPort(f.SrcPort) + "|TCP|dropped"
+	key := topoEndID(f.DstNs, f.DstPod, f.DstIP) + "|" + topoEndID(f.SrcNs, f.SrcPod, f.SrcIP) + "|" + s.dstPort(f.SrcNs, f.SrcPod, f.SrcPort, "TCP") + "|TCP|dropped"
 	s.ciliumTopoMu.Lock()
 	defer s.ciliumTopoMu.Unlock()
 	if entry, ok := s.ciliumTopo[key]; ok {
@@ -423,7 +513,7 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	}
 	srcID := topoEndID(f.SrcNs, f.SrcPod, f.SrcIP)
 	dstID := topoEndID(f.DstNs, f.DstPod, f.DstIP)
-	port := topoPort(f.DstPort)
+	port := s.dstPort(f.DstNs, f.DstPod, f.DstPort, f.Protocol)
 	// The verdict is part of the identity. Leaving it out let a later allowed
 	// flow overwrite a denial in place, turning a blocked edge green on the
 	// graph while the policy was still denying — and it made the handler's

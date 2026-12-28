@@ -306,7 +306,7 @@ function RuleSection({ direction, section, onChange, clusterNamespaces, native }
                   </Button>
                 </div>
                 {r.ports.length === 0 ? (
-                  <p className="text-[11px] text-muted-foreground">No port restriction.</p>
+                  <p className="text-[11px] text-muted-foreground">Any port.</p>
                 ) : r.ports.map((p, pi) => (
                   <div key={pi} className="flex items-center gap-2">
                     <Input value={p.port} className="h-8 flex-1 font-mono text-sm"

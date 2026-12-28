@@ -13,8 +13,6 @@ import (
 	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
-	"k8s.io/apimachinery/pkg/labels"
-	"k8s.io/apimachinery/pkg/runtime"
 )
 
 var (
@@ -28,7 +26,7 @@ var (
 	// dropped, and a policy proposed from them would block what they missed.
 	ErrFlowsNotFromHubble = errors.New("a network policy from traffic needs Cilium with Hubble: this cluster's flows come from the flow agents, which do not record every connection")
 	// ErrProposalTooSlow gives up on a period that cannot be read in time.
-	ErrProposalTooSlow = errors.New("reading the history of this period took too long: choose a shorter period")
+	ErrProposalTooSlow = errors.New("This period took too long to read. Choose a shorter period.")
 	// ErrTooManyPeers refuses a workload with more rows than anyone reads.
 	ErrTooManyPeers = errors.New("this workload has more than 5,000 peers and ports in the period, too many to propose rules for: choose a shorter period")
 )
@@ -93,132 +91,23 @@ type TrafficProposalResult struct {
 type trafficPolicies struct {
 	all        []clusterPolicy
 	namespaces map[string]map[string]string // a namespace's labels
-	visible    func(string) bool
+	// The specs on a pod, by what the pod is, so each is worked out once.
+	onEnd map[string][]policySpec
 }
 
 type clusterPolicy struct {
 	item        unstructured.Unstructured
 	kind, scope string
 	namespace   string // none for a cluster-wide one
-	TrafficPolicy
-}
-
-// The labels Cilium gives every pod besides its own.
-const (
-	ciliumNamespaceLabel  = "io.kubernetes.pod.namespace"
-	ciliumNamespaceLabels = "io.cilium.k8s.namespace.labels."
-)
-
-// selects reports whether a policy's selector selects pods with these labels
-// in this namespace, and whether it may: it goes by something not known here,
-// and nothing known rules the pods out.
-//
-// Cilium writes a label's key with where the label comes from, "k8s:app" or
-// "any:app", and selects by the namespace and by the namespace's own labels as
-// if they were the pod's.
-func (t *trafficPolicies) selects(kind string, spec map[string]interface{}, namespace string, podLabels map[string]string) (yes, maybe bool) {
-	field := "endpointSelector"
-	if kind == KindKubernetes {
-		field = "podSelector"
-	}
-	raw, has, _ := unstructured.NestedMap(spec, field)
-	if !has && kind != KindKubernetes {
-		return false, false // a host policy: it selects nodes
-	}
-	var sel metav1.LabelSelector
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
-		return false, true
-	}
-	set := labels.Set{}
-	for k, v := range podLabels {
-		set[k] = v
-	}
-	unknown := false
-	// key gives a selector's key as the pod has it, or says it is one the pod
-	// is not known to have or lack.
-	key := func(k string) (string, bool) {
-		if kind == KindKubernetes {
-			return k, true
-		}
-		k = strings.TrimPrefix(strings.TrimPrefix(k, "k8s:"), "any:")
-		if strings.Contains(k, ":") || strings.HasPrefix(k, "io.cilium.k8s.policy.") {
-			return k, false
-		}
-		return k, true
-	}
-	if kind != KindKubernetes {
-		set[ciliumNamespaceLabel] = namespace
-		for k, v := range t.namespaces[namespace] {
-			set[ciliumNamespaceLabels+k] = v
-		}
-	}
-	known := metav1.LabelSelector{MatchLabels: map[string]string{}}
-	for k, v := range sel.MatchLabels {
-		if name, ok := key(k); ok {
-			known.MatchLabels[name] = v
-		} else {
-			unknown = true
-		}
-	}
-	for _, e := range sel.MatchExpressions {
-		if name, ok := key(e.Key); ok {
-			e.Key = name
-			known.MatchExpressions = append(known.MatchExpressions, e)
-		} else {
-			unknown = true
-		}
-	}
-	matcher, err := metav1.LabelSelectorAsSelector(&known)
-	if err != nil {
-		return false, true
-	}
-	if !matcher.Matches(set) {
-		return false, false
-	}
-	return !unknown, unknown
-}
-
-// on finds the policies that select pods with these labels in the namespace:
-// those that do, then whether each only may.
-func (t *trafficPolicies) on(namespace string, podLabels map[string]string) ([]clusterPolicy, []bool) {
-	var found []clusterPolicy
-	var maybes []bool
-	for _, p := range t.all {
-		if p.namespace != "" && p.namespace != namespace {
-			continue
-		}
-		applies, may := false, false
-		q := p
-		for _, spec := range collectSpecs(p.item.Object) {
-			yes, maybe := t.selects(p.kind, spec, namespace, podLabels)
-			if !yes && !maybe {
-				continue
-			}
-			applies, may = applies || yes, may || maybe
-			if p.kind == KindKubernetes {
-				_, _, in, eg := nativeRules([]map[string]interface{}{spec})
-				q.Ingress, q.Egress = q.Ingress || in, q.Egress || eg
-				continue
-			}
-			rules := func(name string) bool {
-				v, ok, _ := unstructured.NestedSlice(spec, name)
-				return ok && len(v) > 0
-			}
-			q.IngressDeny = q.IngressDeny || rules("ingressDeny")
-			q.EgressDeny = q.EgressDeny || rules("egressDeny")
-			q.Ingress = q.Ingress || rules("ingress") || rules("ingressDeny")
-			q.Egress = q.Egress || rules("egress") || rules("egressDeny")
-		}
-		if applies || may {
-			found, maybes = append(found, q), append(maybes, !applies)
-		}
-	}
-	return found, maybes
+	Name        string
+	Created     time.Time
+	// Not the account's to see: it counts, and is not named.
+	Hidden bool
 }
 
 // trafficPolicies reads every network policy and every namespace's labels.
 func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) *trafficPolicies {
-	t := &trafficPolicies{namespaces: map[string]map[string]string{}, visible: visible}
+	t := &trafficPolicies{namespaces: map[string]map[string]string{}}
 	if nss, err := s.typed.CoreV1().Namespaces().List(ctx, fromCache); err == nil {
 		for _, ns := range nss.Items {
 			t.namespaces[ns.Name] = ns.Labels
@@ -234,12 +123,6 @@ func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) 
 				p.namespace = item.GetNamespace()
 			}
 			p.Name, p.Created = item.GetName(), item.GetCreationTimestamp().Time
-			p.Changed = p.Created
-			for _, f := range item.GetManagedFields() {
-				if f.Time != nil && f.Time.After(p.Changed) {
-					p.Changed = f.Time.Time
-				}
-			}
 			p.Hidden = visible != nil && !visible(p.namespace)
 			t.all = append(t.all, p)
 		}
@@ -254,6 +137,20 @@ func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) 
 		take(list.Items, KindCilium, "cluster")
 	}
 	return t
+}
+
+// distinctEnds leaves one of each kind of pod: a hundred replicas are one
+// question.
+func distinctEnds(ends []policyEnd) []policyEnd {
+	seen := map[string]bool{}
+	out := ends[:0:0]
+	for _, e := range ends {
+		if key := e.key(); !seen[key] {
+			seen[key] = true
+			out = append(out, e)
+		}
+	}
+	return out
 }
 
 func subset(want, of map[string]string) bool {
@@ -298,6 +195,15 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		kind, name string
 		podLabels  map[string]string
 	}
+	// What a policy sees of a pod, and of the pods a workload's template
+	// makes, by "namespace/Kind/name".
+	asPod := func(ns string, l map[string]string, account string) policyEnd {
+		if account == "" {
+			account = "default"
+		}
+		return policyEnd{pod: true, namespace: ns, labels: l, account: account}
+	}
+	ends := map[string][]policyEnd{}
 	podLabels := map[string]map[string]string{} // by "namespace/Kind/name"
 	inNamespace := map[string][]workload{}
 	var template *corev1.PodTemplateSpec
@@ -307,6 +213,7 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 			in.Selectors[ns+"/"+k+"/"+n] = sel.MatchLabels
 		}
 		podLabels[ns+"/"+k+"/"+n] = tpl.Labels
+		ends[ns+"/"+k+"/"+n] = []policyEnd{asPod(ns, tpl.Labels, tpl.Spec.ServiceAccountName)}
 		inNamespace[ns] = append(inNamespace[ns], workload{k, n, tpl.Labels})
 		if k == kind && ns == namespace && n == name && sel != nil {
 			found, template = true, tpl
@@ -364,10 +271,27 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		return res, err
 	}
 	var own []string
+	// The pods the new policy selects as they are now, which is not always as
+	// their template makes them: a label can be put on a running pod.
+	chosen := []policyEnd{asPod(namespace, template.Labels, template.Spec.ServiceAccountName)}
+	bare := map[string]policyEnd{}
 	for _, p := range pods.Items {
 		id := p.Namespace + "/" + p.Name
 		w, ok := in.LiveOwners[id]
 		selected := p.Namespace == namespace && subset(res.Selector, p.Labels)
+		if p.Spec.HostNetwork || p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed {
+			selected = false
+		} else {
+			end := asPod(p.Namespace, p.Labels, p.Spec.ServiceAccountName)
+			if selected {
+				chosen = append(chosen, end)
+			}
+			if ok {
+				ends[p.Namespace+"/"+w.Kind+"/"+w.Name] = append(ends[p.Namespace+"/"+w.Kind+"/"+w.Name], end)
+			} else {
+				bare[id] = end
+			}
+		}
 		if !ok {
 			if selected {
 				in.Pods[id] = true
@@ -465,32 +389,34 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		}
 	}
 
-	// The policies on the pods the new one selects, the workload's and any
-	// other's, and on demand those on a workload at the other end.
+	// The policies on the pods the new one selects, and whether what there is
+	// now lets a connection through at both of its ends.
 	policies := s.trafficPolicies(ctx, visible)
-	listed := map[string]bool{}
-	selected := []map[string]string{template.Labels}
 	for owner := range in.Also {
-		selected = append(selected, podLabels[namespace+"/"+owner])
+		chosen = append(chosen, ends[namespace+"/"+owner]...)
 	}
-	for _, l := range selected {
-		found, maybes := policies.on(namespace, l)
-		for i, p := range found {
-			id := p.kind + "/" + p.namespace + "/" + p.Name
-			if listed[id] {
-				continue
+	chosen = distinctEnds(chosen)
+	listed := map[*clusterPolicy]int{}
+	for _, end := range chosen {
+		for _, spec := range policies.on(end) {
+			i, seen := listed[spec.policy]
+			if !seen {
+				i = len(res.Policies)
+				if spec.policy.Hidden {
+					i = -1
+				} else {
+					rec := toCNPRecord(spec.policy.item, spec.policy.kind, spec.policy.scope)
+					res.Policies = append(res.Policies, TrafficPolicyOn{
+						Kind: rec.Kind, Name: rec.Name, Scope: rec.Scope, Selector: rec.Selector,
+						IngressRules: rec.IngressRules, EgressRules: rec.EgressRules,
+						DefaultDeny: rec.DefaultDeny, CreatedBy: rec.CreatedBy, Maybe: true,
+					})
+				}
+				listed[spec.policy] = i
 			}
-			listed[id] = true
-			in.Policies = append(in.Policies, p.TrafficPolicy)
-			if p.Hidden {
-				continue
+			if i >= 0 && spec.sel == yes {
+				res.Policies[i].Maybe = false
 			}
-			rec := toCNPRecord(p.item, p.kind, p.scope)
-			res.Policies = append(res.Policies, TrafficPolicyOn{
-				Kind: rec.Kind, Name: rec.Name, Scope: rec.Scope, Selector: rec.Selector,
-				IngressRules: rec.IngressRules, EgressRules: rec.EgressRules,
-				DefaultDeny: rec.DefaultDeny, CreatedBy: rec.CreatedBy, Maybe: maybes[i],
-			})
 		}
 	}
 	sort.Slice(res.Policies, func(i, j int) bool {
@@ -500,21 +426,26 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		}
 		return a.Kind < b.Kind
 	})
-	peerPolicies := map[string][]TrafficPolicy{}
-	in.PeerPolicies = func(key string) []TrafficPolicy {
-		if got, ok := peerPolicies[key]; ok {
-			return got
-		}
-		var got []TrafficPolicy
-		if l, known := podLabels[key]; known {
-			ns, _, _ := strings.Cut(key, "/")
-			found, _ := policies.on(ns, l)
-			for _, p := range found {
-				got = append(got, p.TrafficPolicy)
+	for key := range ends {
+		ends[key] = distinctEnds(ends[key])
+	}
+	in.Verdict = func(direction string, peer TrafficPeerRef, port, protocol string) TrafficVerdict {
+		var others []policyEnd
+		switch {
+		case peer.Workload != "":
+			others = ends[peer.Workload]
+		case peer.Pod != "":
+			if end, ok := bare[peer.Pod]; ok {
+				others = []policyEnd{end}
 			}
+		default:
+			end := policyEnd{ip: peer.IP}
+			if peer.Entity != "" {
+				end.entities = strings.Split(peer.Entity, ",")
+			}
+			others = []policyEnd{end}
 		}
-		peerPolicies[key] = got
-		return got
+		return policies.verdict(chosen, others, direction, port, protocol)
 	}
 
 	// The period, gathered into rows as it is read.
@@ -536,14 +467,19 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 	case p.over:
 		return res, ErrTooManyPeers
 	}
-	// What was kept before the period is read only to tell a connection that
-	// is new from one the period is too short to show as old, backwards and
-	// for as long as any row is still in question. Out of time, those rows
-	// stay marked as new.
-	if !in.HistoryFrom.IsZero() && now.Sub(in.HistoryFrom) > 48*time.Hour {
-		for hour = hour.Add(-time.Hour); !hour.Before(in.HistoryFrom) && ctx.Err() == nil && p.unsettled() > 0; hour = hour.Add(-time.Hour) {
-			s.EachTopologyHour(ctx, hour, hour, namespace, func(_ time.Time, e *CiliumTopoEntry) { p.earlier(e) })
+	// Whether a connection of the last day is new is asked of everything
+	// kept before the period, and that is in one small file. An hour the file
+	// has not taken in yet is read itself, for a short while; past that, and
+	// where the file is not whole, a row not found stays marked as new.
+	if !in.HistoryFrom.IsZero() && now.Sub(in.HistoryFrom) > 48*time.Hour && p.unsettled() > 0 {
+		covered, _ := s.TopologySeenBefore(ctx, namespace, hour, p.earlier)
+		rest, cancel := context.WithTimeout(ctx, 10*time.Second)
+		for hour = hour.Add(-time.Hour); !hour.Before(in.HistoryFrom) && rest.Err() == nil && p.unsettled() > 0; hour = hour.Add(-time.Hour) {
+			if !covered[hour] {
+				s.EachTopologyHour(rest, hour, hour, namespace, func(_ time.Time, e *CiliumTopoEntry) { p.earlier(e) })
+			}
 		}
+		cancel()
 	}
 	res.TrafficProposal = p.finish(hours)
 	if res.Hours == nil {
