@@ -1,7 +1,11 @@
 package k8s
 
 import (
+	"strconv"
 	"testing"
+	"time"
+
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
@@ -171,5 +175,163 @@ func TestTrafficVerdictAtBothEnds(t *testing.T) {
 	}
 	if got := verdictPolicies().verdict(api, nil, "egress", "5432", "TCP"); got.Ticked != "Peer not running" {
 		t.Errorf("no pod at the other end: %+v", got)
+	}
+}
+
+// The reviewer's M1 of the third round. Cilium rejects a policy it cannot
+// load, and says so in its status: such a policy allows nothing. Where it was
+// valid before, the version before stays in force and cannot be read.
+func TestTrafficVerdictGoesByWhatCiliumLoaded(t *testing.T) {
+	now := time.Date(2026, 12, 29, 12, 0, 0, 0, time.UTC)
+	policy := func(generation int64, valid string, written, checked time.Duration) *unstructured.Unstructured {
+		o := &unstructured.Unstructured{Object: obj{"spec": obj{}}}
+		o.SetGeneration(generation)
+		if valid != "" {
+			o.Object["status"] = obj{"conditions": list{obj{"type": "Valid", "status": valid, "lastTransitionTime": now.Add(-checked).Format(time.RFC3339)}}}
+		}
+		at := metav1.NewTime(now.Add(-written))
+		o.SetManagedFields([]metav1.ManagedFieldsEntry{{Manager: "kubectl", Time: &at, FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{}}`)}}})
+		return o
+	}
+	for _, tc := range []struct {
+		name   string
+		item   *unstructured.Unstructured
+		loaded int
+		unread string
+	}{
+		{"valid", policy(1, "True", time.Second, 0), loadedYes, ""},
+		{"rejected when made", policy(1, "False", time.Hour, time.Hour), loadedNot, ""},
+		{"just made, not checked", policy(1, "", time.Second, 0), loadedMaybe, ""},
+		{"changed and rejected", policy(2, "False", time.Hour, time.Hour), loadedUnknown, "is not valid"},
+		{"changed, never checked", policy(3, "", time.Hour, 0), loadedUnknown, "is not checked yet"},
+		{"changed a moment ago, the mark is the old one", policy(2, "True", 5*time.Second, time.Hour), loadedUnknown, "is not checked yet"},
+		{"changed a moment ago and marked since", policy(2, "True", 5*time.Second, 2*time.Second), loadedYes, ""},
+		{"changed long ago", policy(2, "True", time.Hour, 2*time.Hour), loadedYes, ""},
+	} {
+		if loaded, unread := policyLoaded(tc.item, now); loaded != tc.loaded || unread != tc.unread {
+			t.Errorf("%s: %d %q, want %d %q", tc.name, loaded, unread, tc.loaded, tc.unread)
+		}
+	}
+
+	api, web := []policyEnd{podEnd("shop", "app", "api")}, []policyEnd{podEnd("shop", "app", "web")}
+	onlyBatch := cnp("shop", "t", obj{"endpointSelector": matchLabels("app", "api"), "ingress": list{obj{"fromEndpoints": list{matchLabels("app", "batch")}}}})
+	fromWeb := func(loaded int, unread string) clusterPolicy {
+		p := cnp("shop", "t2", obj{"endpointSelector": matchLabels("app", "api"), "ingress": list{obj{"fromEndpoints": list{matchLabels("app", "web")}}}})
+		p.loaded, p.unread = loaded, unread
+		return p
+	}
+	deny := func(loaded int, unread string) clusterPolicy {
+		p := cnp("shop", "t3", obj{"endpointSelector": matchLabels("app", "api"), "enableDefaultDeny": obj{"ingress": false},
+			"ingressDeny": list{obj{"fromEndpoints": list{matchLabels("app", "web")}}}})
+		p.loaded, p.unread = loaded, unread
+		return p
+	}
+	for _, tc := range []struct {
+		name              string
+		policies          *trafficPolicies
+		ticked, untouched string
+	}{
+		{"allowed by a valid policy", verdictPolicies(onlyBatch, fromWeb(loadedYes, "")), "", ""},
+		{"allowed only by one that was rejected", verdictPolicies(onlyBatch, fromWeb(loadedNot, "")), "", "t does not allow it"},
+		{"allowed only by one not checked", verdictPolicies(onlyBatch, fromWeb(loadedMaybe, "")), "", "t may not allow it"},
+		{"allowed only by one whose change was rejected", verdictPolicies(onlyBatch, fromWeb(loadedUnknown, "is not valid")), "t2 is not valid", "t2 is not valid"},
+		{"a rejected policy alone does nothing", verdictPolicies(fromWeb(loadedNot, "")), "", ""},
+		{"denied by one that was rejected", verdictPolicies(deny(loadedNot, "")), "", ""},
+		{"denied by one not checked", verdictPolicies(deny(loadedMaybe, "")), "t3 may deny it", "t3 may deny it"},
+		{"one whose change was rejected, whatever it says now", verdictPolicies(deny(loadedUnknown, "is not checked yet")), "t3 is not checked yet", "t3 is not checked yet"},
+	} {
+		if got := tc.policies.verdict(api, web, "ingress", "8080", "TCP"); got.Ticked != tc.ticked || got.Untouched != tc.untouched {
+			t.Errorf("%s: %q / %q, want %q / %q", tc.name, got.Ticked, got.Untouched, tc.ticked, tc.untouched)
+		}
+	}
+	// The version in force may select pods this one does not: every pod of
+	// the namespace, and of no other.
+	other := verdictPolicies(fromWeb(loadedUnknown, "is not valid"))
+	if got := other.verdict([]policyEnd{podEnd("shop", "app", "db")}, []policyEnd{podEnd("ops", "app", "cache")}, "egress", "6379", "TCP"); got.Ticked != "t2 is not valid" {
+		t.Errorf("another pod of the namespace: %+v", got)
+	}
+	if got := other.verdict([]policyEnd{podEnd("ops", "app", "batch")}, []policyEnd{podEnd("ops", "app", "cache")}, "egress", "6379", "TCP"); got.Ticked != "" {
+		t.Errorf("a pod of another namespace: %+v", got)
+	}
+}
+
+// The reviewer's M2: what a row costs has a bound, the request's end is
+// obeyed, and pods are told apart only by labels a policy asks about.
+func TestTrafficVerdictIsBounded(t *testing.T) {
+	many := func(app string, n int) []policyEnd {
+		out := make([]policyEnd, n)
+		for i := range out {
+			out[i] = podEnd("shop", "app", app, "shard", strconv.Itoa(i))
+		}
+		return out
+	}
+	p := verdictPolicies()
+	if got := p.verdict(many("api", 51), many("web", 50), "ingress", "8080", "TCP"); got.Ticked != "Too many pods to check" || got.Untouched != "Too many pods to check" {
+		t.Errorf("past the bound: %+v", got)
+	}
+	if got := p.verdict(many("api", 50), many("web", 50), "ingress", "8080", "TCP"); got.Ticked != "" {
+		t.Errorf("at the bound: %+v", got)
+	}
+	p.stop = func() bool { return true }
+	if got := p.verdict(many("api", 1), many("web", 1), "ingress", "8080", "TCP"); got.Ticked != "Too many pods to check" {
+		t.Errorf("a request that is over: %+v", got)
+	}
+
+	keys := map[string]bool{}
+	selectorKeys(obj{"endpointSelector": matchLabels("k8s:app", "api"), "ingress": list{obj{"fromEndpoints": list{
+		obj{"matchExpressions": list{obj{"key": "any:tier", "operator": "Exists"}}}}}}}, keys)
+	p = &trafficPolicies{keys: keys}
+	got := p.asked(map[string]string{"app": "api", "tier": "front", "statefulset.kubernetes.io/pod-name": "api-7", "apps.kubernetes.io/pod-index": "7"})
+	if len(got) != 2 || got["app"] != "api" || got["tier"] != "front" {
+		t.Errorf("labels a policy asks about: %v (of keys %v)", got, keys)
+	}
+}
+
+// The reviewer's S1 and N1: an address rule reaches a node or the API server
+// only through an address it has, and a policy of the nodes' own firewall is
+// not read, so what ends at a node is not known under one.
+func TestTrafficVerdictAtANode(t *testing.T) {
+	api := []policyEnd{podEnd("shop", "app", "api")}
+	among := []string{"10.89.0.5", "10.89.0.6", "10.244.0.0/24"}
+	node := []policyEnd{{entities: []string{"remote-node"}, among: among}}
+	apiServer := []policyEnd{{entities: []string{"host", "kube-apiserver"}, among: among}}
+	outside := []policyEnd{{ip: "1.1.1.1", entities: []string{"world"}}}
+	denyCIDR := func(cidr string) *trafficPolicies {
+		return verdictPolicies(cnp("", "no-cloud-metadata", obj{"endpointSelector": obj{}, "enableDefaultDeny": obj{"egress": false},
+			"egressDeny": list{obj{"toCIDR": list{cidr}}}}))
+	}
+	for _, tc := range []struct {
+		name   string
+		p      *trafficPolicies
+		others []policyEnd
+		want   string
+	}{
+		{"an address no node has", denyCIDR("169.254.169.254/32"), node, ""},
+		{"an address no node has, the API server", denyCIDR("169.254.169.254/32"), apiServer, ""},
+		{"a block a node is in", denyCIDR("10.89.0.0/24"), node, "no-cloud-metadata may deny it"},
+		{"a block inside the pods' own", denyCIDR("10.244.0.128/25"), node, "no-cloud-metadata may deny it"},
+		{"addresses not known", denyCIDR("169.254.169.254/32"), []policyEnd{{entities: []string{"remote-node"}}}, "no-cloud-metadata may deny it"},
+	} {
+		if got := tc.p.verdict(api, tc.others, "egress", "6443", "TCP"); got.Ticked != tc.want || got.Untouched != tc.want {
+			t.Errorf("%s: %q / %q, want %q", tc.name, got.Ticked, got.Untouched, tc.want)
+		}
+	}
+
+	hosts := verdictPolicies()
+	hosts.hosts = []*clusterPolicy{{Name: "node-firewall"}}
+	for name, tc := range map[string]struct {
+		others []policyEnd
+		want   string
+	}{
+		"a node":                      {node, "node-firewall may deny it"},
+		"the API server":              {apiServer, "node-firewall may deny it"},
+		"a node by its address":       {[]policyEnd{{ip: "10.89.0.5"}}, "node-firewall may deny it"},
+		"outside, in through a node":  {[]policyEnd{{entities: []string{"world"}}}, "node-firewall may deny it"},
+		"outside, by its own address": {outside, ""},
+		"a pod":                       {[]policyEnd{podEnd("shop", "app", "db")}, ""},
+	} {
+		if got := hosts.verdict(api, tc.others, "egress", "443", "TCP"); got.Ticked != tc.want || got.Untouched != tc.want {
+			t.Errorf("%s: %q / %q, want %q", name, got.Ticked, got.Untouched, tc.want)
+		}
 	}
 }

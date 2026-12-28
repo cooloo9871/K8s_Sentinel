@@ -1,7 +1,9 @@
 package k8s
 
 import (
+	"bytes"
 	"net"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -59,11 +61,16 @@ type policyEnd struct {
 	// "world", "host", "remote-node", "kube-apiserver".
 	ip       string
 	entities []string
+	// Where it has no address of its own, a node or the API server: every
+	// address it can have.
+	among []string
+	// Its number among the ends of one proposal, once given: see known.
+	id int
 }
 
 func (e policyEnd) key() string {
 	if !e.pod {
-		return "-|" + e.ip + "|" + strings.Join(e.entities, ",")
+		return "-|" + e.ip + "|" + strings.Join(e.entities, ",") + "|" + strings.Join(e.among, ",")
 	}
 	return e.namespace + "|" + e.account + "|" + labelText(e.labels)
 }
@@ -85,15 +92,53 @@ func (t *trafficPolicies) selectorMatches(cilium bool, raw map[string]interface{
 	if !end.pod {
 		return no
 	}
-	var sel metav1.LabelSelector
-	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
+	sel := t.selector(cilium, raw)
+	if sel.matcher == nil {
 		return maybe
 	}
-	set := labels.Set{}
-	for k, v := range end.labels {
-		set[k] = v
+	if !sel.matcher.Matches(endLabels{t, &end, cilium}) {
+		return no
 	}
-	unknown, namespaced, byNamespaceLabel := false, false, false
+	if within != "" && !sel.namespaced && end.namespace != within {
+		// Held to the policy's namespace; whether one that goes by a
+		// namespace's labels is too has changed between versions of Cilium.
+		if sel.byNamespaceLabel {
+			return maybe
+		}
+		return no
+	}
+	if sel.unknown {
+		return maybe
+	}
+	return yes
+}
+
+// readSelector is a selector made ready to ask pods about: the part of it
+// this can read, and what was noticed of the rest.
+type readSelector struct {
+	matcher                               labels.Selector // nil: not one this can read
+	unknown, namespaced, byNamespaceLabel bool
+}
+
+// selector reads a selector once. The same one is asked about every pod, for
+// every row, and is known by where it is in its policy.
+func (t *trafficPolicies) selector(cilium bool, raw map[string]interface{}) *readSelector {
+	at := selectorAt{cilium: cilium}
+	if raw != nil {
+		at.selector = reflect.ValueOf(raw).Pointer()
+	}
+	if got, ok := t.selectors[at]; ok {
+		return got
+	}
+	out := &readSelector{}
+	if t.selectors == nil {
+		t.selectors = map[selectorAt]*readSelector{}
+	}
+	t.selectors[at] = out
+	var sel metav1.LabelSelector
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructured(raw, &sel); err != nil {
+		return out
+	}
 	key := func(k string) (string, bool) {
 		if !cilium {
 			return k, true
@@ -101,30 +146,21 @@ func (t *trafficPolicies) selectorMatches(cilium bool, raw map[string]interface{
 		k = strings.TrimPrefix(strings.TrimPrefix(k, "k8s:"), "any:")
 		switch {
 		case k == ciliumNamespaceLabel:
-			namespaced = true
+			out.namespaced = true
 		case strings.HasPrefix(k, ciliumNamespaceLabels):
-			byNamespaceLabel = true
+			out.byNamespaceLabel = true
 		case k == ciliumAccountLabel:
 		case strings.Contains(k, ":"), strings.HasPrefix(k, "io.cilium.k8s.policy."):
 			return k, false
 		}
 		return k, true
 	}
-	if cilium {
-		set[ciliumNamespaceLabel] = end.namespace
-		for k, v := range t.namespaces[end.namespace] {
-			set[ciliumNamespaceLabels+k] = v
-		}
-		if end.account != "" {
-			set[ciliumAccountLabel] = end.account
-		}
-	}
 	known := metav1.LabelSelector{MatchLabels: map[string]string{}}
 	for k, v := range sel.MatchLabels {
 		if name, ok := key(k); ok {
 			known.MatchLabels[name] = v
 		} else {
-			unknown = true
+			out.unknown = true
 		}
 	}
 	for _, e := range sel.MatchExpressions {
@@ -132,28 +168,73 @@ func (t *trafficPolicies) selectorMatches(cilium bool, raw map[string]interface{
 			e.Key = name
 			known.MatchExpressions = append(known.MatchExpressions, e)
 		} else {
-			unknown = true
+			out.unknown = true
 		}
 	}
-	matcher, err := metav1.LabelSelectorAsSelector(&known)
-	if err != nil {
-		return maybe
+	if matcher, err := metav1.LabelSelectorAsSelector(&known); err == nil {
+		out.matcher = matcher
 	}
-	if !matcher.Matches(set) {
-		return no
-	}
-	if within != "" && !namespaced && end.namespace != within {
-		// Held to the policy's namespace; whether one that goes by a
-		// namespace's labels is too has changed between versions of Cilium.
-		if byNamespaceLabel {
-			return maybe
+	return out
+}
+
+type selectorAt struct {
+	selector uintptr
+	cilium   bool
+}
+
+// endLabels is a pod's labels as a selector asks for them: its own and, in a
+// Cilium policy, the namespace, the namespace's labels and the service
+// account as if they were the pod's.
+type endLabels struct {
+	t      *trafficPolicies
+	end    *policyEnd
+	cilium bool
+}
+
+func (l endLabels) Lookup(label string) (string, bool) {
+	if l.cilium {
+		switch {
+		case label == ciliumNamespaceLabel:
+			return l.end.namespace, true
+		case label == ciliumAccountLabel:
+			return l.end.account, l.end.account != ""
+		case strings.HasPrefix(label, ciliumNamespaceLabels):
+			v, ok := l.t.namespaces[l.end.namespace][strings.TrimPrefix(label, ciliumNamespaceLabels)]
+			return v, ok
 		}
-		return no
 	}
-	if unknown {
-		return maybe
+	v, ok := l.end.labels[label]
+	return v, ok
+}
+
+func (l endLabels) Has(label string) bool { _, ok := l.Lookup(label); return ok }
+
+func (l endLabels) Get(label string) string { v, _ := l.Lookup(label); return v }
+
+// endID numbers each kind of end, for keeping what was worked out of it.
+func (t *trafficPolicies) endID(end policyEnd) int {
+	if end.id > 0 {
+		return end.id
 	}
-	return yes
+	key := end.key()
+	id, ok := t.endIDs[key]
+	if !ok {
+		if t.endIDs == nil {
+			t.endIDs = map[string]int{}
+		}
+		id = len(t.endIDs) + 1
+		t.endIDs[key] = id
+	}
+	return id
+}
+
+// known gives each end its number once, so that it is not worked out from
+// the labels every time the end is asked about.
+func (t *trafficPolicies) known(ends []policyEnd) []policyEnd {
+	for i := range ends {
+		ends[i].id = t.endID(ends[i])
+	}
+	return ends
 }
 
 // selects reports whether a policy's own selector selects a pod.
@@ -165,7 +246,8 @@ func (t *trafficPolicies) selects(p *clusterPolicy, spec map[string]interface{},
 	if p.kind == KindKubernetes {
 		field = "podSelector"
 	}
-	raw, has, _ := unstructured.NestedMap(spec, field)
+	// The selector itself, not a copy: what it said is kept by where it is.
+	raw, has := spec[field].(map[string]interface{})
 	if !has && p.kind != KindKubernetes {
 		return no // a host policy: it selects nodes
 	}
@@ -175,27 +257,56 @@ func (t *trafficPolicies) selects(p *clusterPolicy, spec map[string]interface{},
 // policySpec is one spec of a policy that selects a pod, or may.
 type policySpec struct {
 	policy *clusterPolicy
-	spec   map[string]interface{}
-	sel    tri
+	*readSpec
+	sel tri
+	// Why what is written is not known to be what is in force, where it is
+	// not: "is not valid", "is not checked yet".
+	unread string
+}
+
+// readSpec is a spec with its rules of each direction read out once: egress,
+// ingress.
+type readSpec struct {
+	spec  map[string]interface{}
+	rules [2]specRules
+}
+
+type specRules struct {
+	allow, deny []map[string]interface{}
+	defaultDeny bool
 }
 
 // on finds the specs that select a pod, and those that may.
 func (t *trafficPolicies) on(end policyEnd) []policySpec {
-	key := end.key()
+	key := t.endID(end)
 	if got, ok := t.onEnd[key]; ok {
 		return got
 	}
 	var found []policySpec
 	for i := range t.all {
 		p := &t.all[i]
-		for _, spec := range collectSpecs(p.item.Object) {
-			if sel := t.selects(p, spec, end); sel != no {
-				found = append(found, policySpec{p, spec, sel})
+		switch p.loaded {
+		case loadedNot:
+			continue
+		case loadedUnknown:
+			// Some version of it is in force, and it is not this one: it
+			// may select any pod it can reach.
+			if end.pod && (p.namespace == "" || p.namespace == end.namespace) {
+				found = append(found, policySpec{policy: p, sel: maybe, unread: p.unread})
+			}
+			continue
+		}
+		for _, spec := range p.eachSpec() {
+			if sel := t.selects(p, spec.spec, end); sel != no {
+				if p.loaded == loadedMaybe {
+					sel = maybe
+				}
+				found = append(found, policySpec{policy: p, readSpec: spec, sel: sel})
 			}
 		}
 	}
 	if t.onEnd == nil {
-		t.onEnd = map[string][]policySpec{}
+		t.onEnd = map[int][]policySpec{}
 	}
 	t.onEnd[key] = found
 	return found
@@ -213,14 +324,14 @@ func ruleList(spec map[string]interface{}, name string) []map[string]interface{}
 
 // direction gives what one spec says of one direction: the rules that allow,
 // the rules that deny, and whether everything else in that direction is denied.
-func (s policySpec) direction(ingress bool) (allow, deny []map[string]interface{}, defaultDeny bool) {
+func specDirection(kind string, spec map[string]interface{}, ingress bool) (allow, deny []map[string]interface{}, defaultDeny bool) {
 	name := "egress"
 	if ingress {
 		name = "ingress"
 	}
-	allow = ruleList(s.spec, name)
-	if s.policy.kind == KindKubernetes {
-		types, found, _ := unstructured.NestedStringSlice(s.spec, "policyTypes")
+	allow = ruleList(spec, name)
+	if kind == KindKubernetes {
+		types, found, _ := unstructured.NestedStringSlice(spec, "policyTypes")
 		if !found || len(types) == 0 {
 			return allow, nil, ingress || len(allow) > 0
 		}
@@ -229,8 +340,8 @@ func (s policySpec) direction(ingress bool) (allow, deny []map[string]interface{
 		}
 		return allow, nil, defaultDeny
 	}
-	deny = ruleList(s.spec, name+"Deny")
-	if set, found, _ := unstructured.NestedBool(s.spec, "enableDefaultDeny", name); found {
+	deny = ruleList(spec, name+"Deny")
+	if set, found, _ := unstructured.NestedBool(spec, "enableDefaultDeny", name); found {
 		return allow, deny, set
 	}
 	return allow, deny, len(allow)+len(deny) > 0
@@ -253,8 +364,22 @@ func cidrReaches(cidr string, except []string, other policyEnd) tri {
 	}
 	ip := net.ParseIP(other.ip)
 	if ip == nil {
-		// All of outside behind a node's address: which address is not known.
-		return maybe
+		// A node or the API server is reached by an address rule only if one
+		// of its addresses is in the block. All of outside behind a node's
+		// address: which address is not known.
+		if len(other.among) == 0 {
+			return maybe
+		}
+		for _, a := range other.among {
+			if _, known, err := net.ParseCIDR(a); err == nil {
+				if known.Contains(block.IP) || block.Contains(known.IP) {
+					return maybe
+				}
+			} else if at := net.ParseIP(a); at == nil || block.Contains(at) {
+				return maybe
+			}
+		}
+		return no
 	}
 	if !block.Contains(ip) {
 		return no
@@ -573,10 +698,18 @@ func (t *trafficPolicies) judge(side, other policyEnd, ingress bool, port, proto
 	if !side.pod {
 		return standing{allowed: yes}
 	}
-	var denies, mayDeny, governs, mayGovern []*clusterPolicy
+	var denies, mayDeny, governs, mayGovern, unread []*clusterPolicy
 	allowed := no
 	for _, s := range t.on(side) {
-		allow, deny, defaultDeny := s.direction(ingress)
+		if s.unread != "" {
+			unread = append(unread, s.policy)
+			continue
+		}
+		rules := s.rules[0]
+		if ingress {
+			rules = s.rules[1]
+		}
+		allow, deny, defaultDeny := rules.allow, rules.deny, rules.defaultDeny
 		reach := func(rule map[string]interface{}) tri {
 			if s.policy.kind == KindKubernetes {
 				return both(s.sel, t.nativeRule(rule, ingress, s.policy.namespace, other, port, proto))
@@ -609,6 +742,8 @@ func (t *trafficPolicies) judge(side, other policyEnd, ingress bool, port, proto
 	switch {
 	case len(denies) > 0:
 		return standing{no, denies, "denies it", also}
+	case len(unread) > 0:
+		return standing{maybe, unread, unread[0].unread, also}
 	case len(mayDeny) > 0:
 		return standing{maybe, mayDeny, "may deny it", also}
 	case granted, len(governs)+len(mayGovern) == 0, allowed == yes:
@@ -619,6 +754,115 @@ func (t *trafficPolicies) judge(side, other policyEnd, ingress bool, port, proto
 		return standing{allowed: maybe, against: governs, how: "may not allow it"}
 	}
 	return standing{allowed: no, against: governs, how: "does not allow it"}
+}
+
+// How far what a policy says is what Cilium enforces. Cilium checks a policy
+// when it is written and says so in the Valid condition of its status. One it
+// rejects is not loaded, and where it was valid before, the version before
+// stays in force (seen on Cilium 1.19.1), which nothing here can read.
+const (
+	loadedYes     = iota // as written
+	loadedMaybe          // as written, or not at all
+	loadedNot            // not at all
+	loadedUnknown        // some version that is not this one, or this one
+)
+
+// policyLoaded reads that off a Cilium policy. settle is how long after a
+// change Cilium is given to check it: until then the condition may still be
+// that of the version before.
+func policyLoaded(item *unstructured.Unstructured, now time.Time) (int, string) {
+	const settle = time.Minute
+	valid, since := "", time.Time{}
+	conditions, _, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+	for _, c := range conditions {
+		m, _ := c.(map[string]interface{})
+		if m["type"] == "Valid" {
+			valid, _ = m["status"].(string)
+			if at, ok := m["lastTransitionTime"].(string); ok {
+				since, _ = time.Parse(time.RFC3339, at)
+			}
+		}
+	}
+	first := item.GetGeneration() <= 1
+	switch {
+	case first && valid == "True":
+		return loadedYes, ""
+	case first && valid == "False":
+		return loadedNot, ""
+	case first:
+		return loadedMaybe, ""
+	case valid == "False":
+		return loadedUnknown, "is not valid"
+	case valid != "True":
+		return loadedUnknown, "is not checked yet"
+	}
+	var written time.Time
+	for _, f := range item.GetManagedFields() {
+		if f.Time != nil && f.Subresource == "" && f.FieldsV1 != nil && bytes.Contains(f.FieldsV1.Raw, []byte(`"f:spec`)) && f.Time.Time.After(written) {
+			written = f.Time.Time
+		}
+	}
+	if now.Sub(written) < settle && !since.After(written) {
+		return loadedUnknown, "is not checked yet"
+	}
+	return loadedYes, ""
+}
+
+// verdictPairs is how many pairs of a selected pod and a pod at the other end
+// one row is judged for.
+const verdictPairs = 2500
+
+func hasEntity(e policyEnd, name string) bool {
+	for _, have := range e.entities {
+		if have == name {
+			return true
+		}
+	}
+	return false
+}
+
+// selectorKeys notes every label a selector anywhere in a policy asks about.
+func selectorKeys(v interface{}, keys map[string]bool) {
+	switch x := v.(type) {
+	case []interface{}:
+		for _, item := range x {
+			selectorKeys(item, keys)
+		}
+	case map[string]interface{}:
+		for k, item := range x {
+			switch k {
+			case "matchLabels":
+				labels, _ := item.(map[string]interface{})
+				for name := range labels {
+					keys[strings.TrimPrefix(strings.TrimPrefix(name, "k8s:"), "any:")] = true
+				}
+			case "matchExpressions":
+				exprs, _ := item.([]interface{})
+				for _, e := range exprs {
+					m, _ := e.(map[string]interface{})
+					if name, ok := m["key"].(string); ok {
+						keys[strings.TrimPrefix(strings.TrimPrefix(name, "k8s:"), "any:")] = true
+					}
+				}
+			default:
+				selectorKeys(item, keys)
+			}
+		}
+	}
+}
+
+// asked leaves of a pod's labels those some policy asks about. A label no
+// selector names (a StatefulSet's pod name, a template hash) cannot make one
+// pod's answer differ from another's, so pods that differ only in those are
+// judged once.
+func (t *trafficPolicies) asked(labels map[string]string) map[string]string {
+	out := make(map[string]string, len(labels))
+	for k, v := range labels {
+		if t.keys[k] {
+			out[k] = v
+		}
+	}
+	return out
 }
 
 // TrafficPeerRef says what is at the other end of a connection, for asking
@@ -646,6 +890,12 @@ func (t *trafficPolicies) verdict(selected, others []policyEnd, direction, port,
 	if len(selected) == 0 || len(others) == 0 {
 		return TrafficVerdict{Ticked: "Peer not running", Untouched: "Peer not running"}
 	}
+	// Pods that no policy tells apart are one question, so this many pairs is
+	// hundreds of pods a policy selects one by one at each end. Judging them
+	// all is not worth what it costs: the row is not shown to get through.
+	if len(selected)*len(others) > verdictPairs || (t.stop != nil && t.stop()) {
+		return TrafficVerdict{Ticked: "Too many pods to check", Untouched: "Too many pods to check"}
+	}
 	out := TrafficVerdict{Against: map[string]time.Time{}}
 	worst := [2]tri{yes, yes}
 	note := func(i int, s standing, text *string) {
@@ -664,8 +914,28 @@ func (t *trafficPolicies) verdict(selected, others []policyEnd, direction, port,
 		*text = name + " " + s.how
 	}
 	ingress := direction == "ingress"
+	// A policy of the nodes' own firewall is not read: what it does to a
+	// connection that ends at a node, or comes in through one, is not known.
+	if len(t.hosts) > 0 {
+		for _, other := range others {
+			if !other.pod && (other.ip == "" || len(other.entities) == 0 || !hasEntity(other, "world")) {
+				unread := standing{allowed: maybe, against: append([]*clusterPolicy{}, t.hosts...), how: "may deny it"}
+				note(0, unread, &out.Ticked)
+				note(1, unread, &out.Untouched)
+				for _, p := range t.hosts {
+					if !p.Hidden {
+						out.Against[p.Name] = p.Created
+					}
+				}
+				break
+			}
+		}
+	}
 	for _, proto := range strings.Split(protocol, "+") {
 		for _, own := range selected {
+			if t.stop != nil && t.stop() {
+				return TrafficVerdict{Ticked: "Too many pods to check", Untouched: "Too many pods to check"}
+			}
 			for _, other := range others {
 				far := t.judge(other, own, !ingress, port, proto, false)
 				for i, near := range []standing{t.judge(own, other, ingress, port, proto, true), t.judge(own, other, ingress, port, proto, false)} {

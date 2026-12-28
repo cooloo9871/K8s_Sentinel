@@ -106,7 +106,9 @@ export function preview(rows: TrafficRow[], selected: Set<string>, kind: Network
     if (row.probe) continue
     const untouched = rules[row.direction].length === 0
     const self = identity(row, kind)
-    const cover = Math.max(0, ...rules[row.direction].map(r => Math.min(coversPeer(r, self), coversPort(r, row)))) as Cover
+    // A ticked row is let through by its own rules, also where it takes
+    // several to say what its peer is (a node: host and remote-node).
+    const cover = ticked(row) ? 2 : Math.max(0, ...rules[row.direction].map(r => Math.min(coversPeer(r, self), coversPort(r, row)))) as Cover
     let outcome: Outcome
     if (row.blocked) outcome = cover > 0 ? 'unknown' : 'denied'
     else if (untouched) outcome = row.doubtUntouched ? 'unknown' : 'allowed'

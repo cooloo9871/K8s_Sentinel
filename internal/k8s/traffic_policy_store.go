@@ -92,7 +92,16 @@ type trafficPolicies struct {
 	all        []clusterPolicy
 	namespaces map[string]map[string]string // a namespace's labels
 	// The specs on a pod, by what the pod is, so each is worked out once.
-	onEnd map[string][]policySpec
+	onEnd  map[int][]policySpec
+	endIDs map[string]int
+	// Each selector, read once.
+	selectors map[selectorAt]*readSelector
+	// The labels a selector of some policy asks about.
+	keys map[string]bool
+	// Policies of the nodes' own firewall, which are not read.
+	hosts []*clusterPolicy
+	// Whether the request is over.
+	stop func() bool
 }
 
 type clusterPolicy struct {
@@ -103,11 +112,31 @@ type clusterPolicy struct {
 	Created     time.Time
 	// Not the account's to see: it counts, and is not named.
 	Hidden bool
+	// Whether Cilium enforces it as written, and why that is not known.
+	loaded int
+	unread string
+	// Its spec, or its several: read out of the object once, so that a rule
+	// is the same rule whichever pod it is asked about.
+	specs []*readSpec
+	read  bool
+}
+
+func (p *clusterPolicy) eachSpec() []*readSpec {
+	if !p.read {
+		p.read = true
+		for _, spec := range collectSpecs(p.item.Object) {
+			r := &readSpec{spec: spec}
+			r.rules[0].allow, r.rules[0].deny, r.rules[0].defaultDeny = specDirection(p.kind, spec, false)
+			r.rules[1].allow, r.rules[1].deny, r.rules[1].defaultDeny = specDirection(p.kind, spec, true)
+			p.specs = append(p.specs, r)
+		}
+	}
+	return p.specs
 }
 
 // trafficPolicies reads every network policy and every namespace's labels.
 func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) *trafficPolicies {
-	t := &trafficPolicies{namespaces: map[string]map[string]string{}}
+	t := &trafficPolicies{namespaces: map[string]map[string]string{}, keys: map[string]bool{}, stop: func() bool { return ctx.Err() != nil }}
 	if nss, err := s.typed.CoreV1().Namespaces().List(ctx, fromCache); err == nil {
 		for _, ns := range nss.Items {
 			t.namespaces[ns.Name] = ns.Labels
@@ -124,6 +153,9 @@ func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) 
 			}
 			p.Name, p.Created = item.GetName(), item.GetCreationTimestamp().Time
 			p.Hidden = visible != nil && !visible(p.namespace)
+			if kind == KindCilium {
+				p.loaded, p.unread = policyLoaded(&item, time.Now())
+			}
 			t.all = append(t.all, p)
 		}
 	}
@@ -135,6 +167,19 @@ func (s *Store) trafficPolicies(ctx context.Context, visible func(string) bool) 
 	}
 	if list, err := s.client.Resource(ccnpGVR).List(ctx, metav1.ListOptions{}); err == nil {
 		take(list.Items, KindCilium, "cluster")
+	}
+	for i := range t.all {
+		p := &t.all[i]
+		host := false
+		for _, spec := range p.eachSpec() {
+			selectorKeys(spec.spec, t.keys)
+			if _, has := spec.spec["nodeSelector"]; has && p.kind == KindCilium {
+				host = true
+			}
+		}
+		if host {
+			t.hosts = append(t.hosts, p)
+		}
 	}
 	return t
 }
@@ -197,11 +242,12 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 	}
 	// What a policy sees of a pod, and of the pods a workload's template
 	// makes, by "namespace/Kind/name".
+	policies := s.trafficPolicies(ctx, visible)
 	asPod := func(ns string, l map[string]string, account string) policyEnd {
 		if account == "" {
 			account = "default"
 		}
-		return policyEnd{pod: true, namespace: ns, labels: l, account: account}
+		return policyEnd{pod: true, namespace: ns, labels: policies.asked(l), account: account}
 	}
 	ends := map[string][]policyEnd{}
 	podLabels := map[string]map[string]string{} // by "namespace/Kind/name"
@@ -391,11 +437,10 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 
 	// The policies on the pods the new one selects, and whether what there is
 	// now lets a connection through at both of its ends.
-	policies := s.trafficPolicies(ctx, visible)
 	for owner := range in.Also {
 		chosen = append(chosen, ends[namespace+"/"+owner]...)
 	}
-	chosen = distinctEnds(chosen)
+	chosen = policies.known(distinctEnds(chosen))
 	listed := map[*clusterPolicy]int{}
 	for _, end := range chosen {
 		for _, spec := range policies.on(end) {
@@ -427,8 +472,21 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		return a.Kind < b.Kind
 	})
 	for key := range ends {
-		ends[key] = distinctEnds(ends[key])
+		ends[key] = policies.known(distinctEnds(ends[key]))
 	}
+	// Every address a node or the API server can have, for an address rule
+	// asked about one of them that was seen without its address.
+	var nodeAddresses []string
+	for ip := range nodes.IPToName {
+		nodeAddresses = append(nodeAddresses, ip)
+	}
+	for hostPort := range in.APIServers {
+		if host, _, err := net.SplitHostPort(hostPort); err == nil {
+			nodeAddresses = append(nodeAddresses, host)
+		}
+	}
+	nodeAddresses = append(nodeAddresses, nodes.PodCIDRs...)
+	sort.Strings(nodeAddresses)
 	in.Verdict = func(direction string, peer TrafficPeerRef, port, protocol string) TrafficVerdict {
 		var others []policyEnd
 		switch {
@@ -442,6 +500,9 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 			end := policyEnd{ip: peer.IP}
 			if peer.Entity != "" {
 				end.entities = strings.Split(peer.Entity, ",")
+			}
+			if end.ip == "" && len(end.entities) > 0 && !hasEntity(end, "world") {
+				end.among = nodeAddresses
 			}
 			others = []policyEnd{end}
 		}
@@ -482,6 +543,9 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 		cancel()
 	}
 	res.TrafficProposal = p.finish(hours)
+	if ctx.Err() != nil {
+		return res, ErrProposalTooSlow
+	}
 	if res.Hours == nil {
 		res.Hours = []TrafficHour{}
 	}

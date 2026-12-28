@@ -118,7 +118,7 @@ Labels come from the workload object, never from one pod, so `pod-template-hash`
 - **Stays Allowed** — a ticked rule allows it, and Sentinel can show that the policies and labels there are now let it through at both ends
 - **Would Be Blocked** — in a direction the new policy governs, with no ticked rule that reaches it. A direction with one rule becomes default deny for everything else, also where no policy governed it before
 - **Blocked Today, Stays Blocked** — a policy denies it now
-- **Not Known** — everything else, with the reason on the row: **`<policy>` denies it**, **`<policy>` does not allow it**, **may deny it** or **may not allow it** where Sentinel cannot work the policy out, **Peer not running**, **Peer not known**. Or a ticked rule may reach it and Sentinel cannot tell
+- **Not Known** — everything else, with the reason on the row: **`<policy>` denies it**, **`<policy>` does not allow it**, **may deny it** or **may not allow it** where Sentinel cannot work the policy out, **is not valid**, **is not checked yet**, **Peer not running**, **Peer not known**, **Too many pods to check**. Or a ticked rule may reach it and Sentinel cannot tell
 
 **How Stays Allowed is decided.** Not from when a policy was changed: a policy written long ago starts to stop a connection the day a label is put on a pod or a namespace, and nothing dependable records when that was. Sentinel reads the cluster as it is and works out the answer itself, for each connection, at the selected pods and at the other end:
 
@@ -128,13 +128,31 @@ Labels come from the workload object, never from one pod, so `pod-template-hash`
 
 A rule it does not work out counts as *maybe*, never as allowed: HTTP, DNS and other layer-7 rules, `toFQDNs`, `toServices`, `toGroups`, named ports, a label from another source than Kubernetes, node selectors, ICMP rules. A policy that selects the workload with such a selector is listed in step 1 with **May apply**. A peer with no pod running now cannot be judged and is **Peer not running**.
 
+A Cilium policy counts only as far as Cilium has taken it, which Cilium says in the policy's `Valid` condition:
+
+| The policy | Counts as |
+|---|---|
+| Valid | what it says |
+| Rejected, and never changed since it was made | nothing: Cilium did not load it, so its allow rules allow nothing and its deny rules deny nothing |
+| Rejected after a change | Cilium keeps the version before in force, and that cannot be read: every connection of every pod in its namespace (every pod, for a cluster-wide one) is Not Known, **`<policy>` is not valid** |
+| Changed in the last minute and not marked since, or changed and never marked | the same, **`<policy>` is not checked yet** |
+| Just made and not marked yet | what it says, as *maybe* |
+
+On a Cilium that does not report the condition, connections that a Cilium policy touches are therefore Not Known.
+
+A policy of the nodes' own firewall (a cluster-wide policy with `nodeSelector`) is not read. Where there is one, a connection that ends at a node or the API server, or comes in through a node, is Not Known: **`<policy>` may deny it**.
+
+An address rule reaches a node or the API server only through an address it has: a deny of `169.254.169.254/32` leaves those rows alone.
+
+Pods are told apart only by labels some policy asks about, so the replicas of a StatefulSet are judged once. A row that still has more than 2,500 pairs of a selected pod and a pod at the other end is **Too many pods to check**.
+
 The preview works out the new policy alone. Policies already on the workload still allow what they allow, so **Would Be Blocked** can name a connection that stays open; it does not miss one. It speaks only for the hours that were recorded: the hours with no record, and the hours recorded in part (those that reached the 50,000-entry limit, and those written by v0.98.0, which did not record whose a pod was, so the traffic of pods replaced since is missing) are counted above the lists.
 
 In the form, the numbers of the preview stay above it until a rule is changed; after that the banner says **Edited since preview**.
 
 **Limits**
 
-- One proposal is worked out at a time. Changing the workload or the period ends the request under way, and the page asks again by itself while Sentinel is busy with another; the API answers a second request 429 at once
+- One proposal is worked out at a time. Changing the workload or the period ends the request under way, and the page asks again by itself while Sentinel is busy with another, for 100 seconds, then shows **Another proposal is being worked out. Try again in a moment.**; the API answers a second request 429 at once
 - One that takes longer than 90 seconds ends with **This period took too long to read. Choose a shorter period.** (503). On the half core and 256 MiB Sentinel is given, a week of full hours (50,000 entries each) with a tenth of them touching the workload takes about 40 seconds for 7 days and 5 for 24 hours, under 135 MiB. With every entry of every hour touching the workload, 24 hours take about 20 seconds and 3 days about a minute; 7 days do not finish and end with that line
 - Whether a connection is new is asked of a small file Sentinel keeps beside the history, `first-seen.json.gz`: every connection between two workloads on a port, with the first and last hour it was in. It holds 50,000 connections; a history that was there before the file is taken in over the first minutes, the newest hours first, and until then a row can say **First seen** that is not new (it is then not ticked)
 - A workload with more than 5,000 peer-and-port rows in the period is refused (422)

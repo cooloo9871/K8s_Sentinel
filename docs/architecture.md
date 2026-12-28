@@ -438,7 +438,7 @@ row still not found stays marked as new, which leaves it unticked.
 **Bounds.** One proposal at a time (`proposing`, a channel of one): a second
 request is answered 429 without waiting. The page ends its request when the
 workload or the period changes (`AbortController`; Sentinel stops reading when
-the client goes) and asks again every two seconds while it gets 429. The
+the client goes) and asks again every two seconds while it gets 429, for 100 seconds. The
 request has 90 seconds, then 503 with `ErrProposalTooSlow`. The route is not
 under `bounded`, so other accounts' lists do not wait for it.
 Measured under the shipped 500m and 256Mi on 166 hours at the 50,000 limit.
@@ -486,6 +486,39 @@ policy: `denies it`, `may deny it`, `does not allow it`, `may not allow it`,
 `Peer not running`, `Peer not known`. The same answer says which policies a
 past denial can be put down to: those that stand against the connection now
 and were made before it.
+
+*What Cilium loaded.* `policyLoaded` reads the `Valid` condition Cilium puts
+in a policy's status. Seen on Cilium 1.19.1: a policy it rejects is not
+loaded, and when the rejected write was a change to a valid policy, the
+version before stays in force. So: rejected at generation 1, the policy is
+left out altogether; rejected at a later generation, something unreadable is
+in force, and the policy stands as a maybe against every pod it could select
+(its namespace, or the cluster), `is not valid`; a condition that is absent,
+or `True` from before a change made in the last minute, is `is not checked
+yet` in the same way, and at generation 1 the policy is read as written with
+every answer capped at maybe.
+
+*Nodes.* A cluster-wide policy with `nodeSelector` is a policy of the host
+firewall and is not read; where one exists, an end that is a node, the API
+server, or outside arriving through a node gets `may deny it`. An address
+rule is asked of a node or API-server end by the addresses those can have
+(node addresses, the API server's endpoints, the pod ranges): outside all of
+them it does not reach.
+
+*Cost.* A pod's labels are cut down to the keys some selector in some policy
+names (`selectorKeys`, `asked`), so pods that differ only in labels no policy
+asks about (`statefulset.kubernetes.io/pod-name`, `pod-template-hash`) are
+one end. A policy's specs and their rules are read once, each selector is
+parsed once (`selector`, known by where it is in its policy) and asked of a
+pod without copying the pod's labels (`endLabels`). A row with more than
+`verdictPairs` (2,500) pairs is not judged and says `Too many pods to check`;
+the loops stop when the request's context ends, and the request then answers
+503 as when the reading runs out of time. Measured under the shipped 500m
+and 256Mi, 310 policies, a real StatefulSet whose pods the new policy also
+selects (its pods Pending: the test cluster has two nodes): 600 replicas among
+2,631 pods, 2.3 s; with one more policy that asks for
+`statefulset.kubernetes.io/pod-name`, so that all 600 are told apart, 5.7 s
+and 73 MiB; 1,500 replicas among 3,531 pods, 9.2 s and 95 MiB.
 
 The page works the preview out from the rows (`web/src/utils/trafficPolicy.ts`),
 judging each against every ticked rule of its direction, and hands the ticked

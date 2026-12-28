@@ -40,9 +40,14 @@ func trafficPolicyObject(apiVersion, kind, ns, name string, spec map[string]inte
 	if ns != "" {
 		meta["namespace"] = ns
 	}
-	return &unstructured.Unstructured{Object: map[string]interface{}{
+	o := &unstructured.Unstructured{Object: map[string]interface{}{
 		"apiVersion": apiVersion, "kind": kind, "metadata": meta, "spec": spec,
 	}}
+	if apiVersion == "cilium.io/v2" {
+		// As Cilium marks a policy it has taken.
+		o.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Valid", "status": "True"}}}
+	}
+	return o
 }
 
 // trafficStore is a cluster with a checkout workload in shop that talks to a
@@ -513,5 +518,49 @@ func TestProposalsAreOneAtATime(t *testing.T) {
 	}
 	if w, _ := proposal(t, store, nil, checkoutQuery); w.Code != http.StatusOK {
 		t.Errorf("after the first is done: %d %s", w.Code, w.Body.String())
+	}
+}
+
+// The reviewer's M1 of the third round, on a cluster: checkout may only send
+// to the ledger, and the policy that would let it reach the database is one
+// Cilium rejected. The database row is not said to stay allowed, and the
+// rejected policy is not listed as on the workload.
+func TestProposalDoesNotCountAPolicyCiliumRejected(t *testing.T) {
+	selector := map[string]interface{}{"matchLabels": map[string]interface{}{"app": "checkout"}}
+	to := func(l ...string) []interface{} {
+		return []interface{}{map[string]interface{}{"toEndpoints": []interface{}{map[string]interface{}{"matchLabels": map[string]interface{}{l[0]: l[1]}}}}}
+	}
+	allow := trafficPolicyObject("cilium.io/v2", "CiliumNetworkPolicy", "shop", "to-database", map[string]interface{}{"endpointSelector": selector, "egress": to("app", "orders-db")})
+	rest := trafficPolicyObject("cilium.io/v2", "CiliumNetworkPolicy", "shop", "to-the-rest", map[string]interface{}{"endpointSelector": selector, "egress": []interface{}{
+		map[string]interface{}{"toEntities": []interface{}{"cluster"}, "toPorts": []interface{}{map[string]interface{}{"ports": []interface{}{
+			map[string]interface{}{"port": "53", "protocol": "ANY"}, map[string]interface{}{"port": "8443", "protocol": "TCP"}}}}},
+	}})
+	database := func(valid string) k8s.TrafficRow {
+		t.Helper()
+		allow.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Valid", "status": valid}}}
+		w, res := proposal(t, trafficStoreWith(t, []runtime.Object{ciliumDaemonSet}, []runtime.Object{allow, rest}), nil, checkoutQuery)
+		if w.Code != http.StatusOK {
+			t.Fatalf("%d %s", w.Code, w.Body.String())
+		}
+		listed := false
+		for _, p := range res.Policies {
+			listed = listed || p.Name == "to-database"
+		}
+		if listed != (valid == "True") {
+			t.Errorf("Valid=%s: listed as on the workload: %v", valid, listed)
+		}
+		for _, r := range res.Rows {
+			if r.Peer.Name == "orders-db" {
+				return r
+			}
+		}
+		t.Fatalf("no database row in %+v", res.Rows)
+		return k8s.TrafficRow{}
+	}
+	if r := database("True"); r.Doubt != "" || r.DoubtUntouched != "" {
+		t.Errorf("valid: %q / %q", r.Doubt, r.DoubtUntouched)
+	}
+	if r := database("False"); r.Doubt != "" || r.DoubtUntouched != "to-the-rest does not allow it" {
+		t.Errorf("rejected: %q / %q", r.Doubt, r.DoubtUntouched)
 	}
 }

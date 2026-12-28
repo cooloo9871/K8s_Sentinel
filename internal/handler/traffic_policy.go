@@ -78,7 +78,7 @@ func proposeNetworkPolicy(store *k8s.Store) http.HandlerFunc {
 		case proposing <- struct{}{}:
 			defer func() { <-proposing }()
 		default:
-			writeError(w, http.StatusTooManyRequests, "another proposal is being worked out: try again in a moment")
+			writeError(w, http.StatusTooManyRequests, "Another proposal is being worked out. Try again in a moment.")
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), proposalTimeout)

@@ -234,6 +234,7 @@ export function TrafficPolicyPage() {
     // not have let go yet: a refusal for that is asked again.
     const leaving = new AbortController()
     let again: ReturnType<typeof setTimeout> | undefined
+    const asked = Date.now()
     setLoading(true)
     const [wKind, wName] = workload.split('/')
     const ask = () => {
@@ -250,7 +251,8 @@ export function TrafficPolicyPage() {
         .catch(e => {
           if (leaving.signal.aborted) return
           const response = (e as { response?: { status?: number; data?: { error?: string } } })?.response
-          if (response?.status === 429) {
+          // For as long as the proposal ahead of this one can take, no longer.
+          if (response?.status === 429 && Date.now() - asked < 100_000) {
             again = setTimeout(ask, 2000)
             return
           }

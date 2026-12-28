@@ -42,6 +42,18 @@ describe('preview', () => {
     expect(got.count).toEqual({ allowed: 1, blocked: 3, denied: 0, unknown: 0 })
   })
 
+  it('lets through a ticked row that takes several rules to say what its peer is', () => {
+    const ports = [{ port: '8080', protocol: 'TCP' }]
+    const node = row({
+      direction: 'ingress', peer: { kind: 'Node', name: 'worker' },
+      cilium: [{ peerKind: 'entity', entity: 'host', ports }, { peerKind: 'entity', entity: 'remote-node', ports }],
+    })
+    expect(preview([node], ids(node), 'cilium').rows.map(r => r.outcome)).toEqual(['allowed'])
+    expect(preview([node], ids(), 'cilium').rows.map(r => r.outcome)).toEqual(['allowed'])
+    const other = row({ direction: 'ingress', ...both({ app: 'a' }) })
+    expect(preview([node, other], ids(other), 'cilium').rows.map(r => r.outcome)).toEqual(['blocked', 'allowed'])
+  })
+
   it('leaves a direction with no ticked row as it is', () => {
     const out = row(both({ app: 'a' }))
     const inbound = row({ ...both({ app: 'b' }), direction: 'ingress' })
