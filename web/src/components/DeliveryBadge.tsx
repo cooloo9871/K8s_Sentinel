@@ -1,5 +1,5 @@
 import { Badge } from '@/components/ui/badge'
-import { formatTWTime } from '../utils/time'
+import { formatCount, formatTWTime } from '../utils/time'
 
 // Whether what was sent on to a destination got there, since Sentinel started.
 export interface DeliveryStatus {
@@ -21,7 +21,7 @@ export function DeliveryBadge({ delivery }: { delivery?: DeliveryStatus }) {
       className={failing ? 'text-[10px]' : 'text-[10px] border-amber-500/40 text-amber-700'}
       title={title}
     >
-      {delivery.failed.toLocaleString()} not delivered
+      {formatCount(delivery.failed)} not delivered
     </Badge>
   )
 }

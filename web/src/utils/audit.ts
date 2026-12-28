@@ -1,4 +1,5 @@
 import type { AuditEntry, AuditUsage } from '../api/client'
+import { parseTWTime } from './time'
 
 // A failed action is worth spotting: an attempt that was rejected still says
 // what someone tried to do. Shown as words rather than the HTTP code.
@@ -36,19 +37,13 @@ export interface AuditFilter {
   verbs: string[]
   results: string[]
   namespaces: string[]
-  /** As the date and time fields give them: "2026-12-01T09:30", Taipei time. */
+  /** As typed: "2026/12/01 09:30" or "2026/12/01", Taipei time. */
   from: string
   to: string
 }
 
 export const noFilter: AuditFilter = {
   search: '', users: [], kinds: [], verbs: [], results: [], namespaces: [], from: '', to: '',
-}
-
-// The page shows every time in Taipei time, so that is what a time typed into
-// the range means, wherever the browser is.
-function taipei(local: string): number {
-  return local ? new Date(`${local}:00+08:00`).getTime() : NaN
 }
 
 /**
@@ -64,11 +59,13 @@ export function auditParams(f: AuditFilter): URLSearchParams {
   f.namespaces.forEach(v => p.append('namespace', v))
   // Both ticked is the same as neither.
   if (f.results.length === 1) p.set('result', f.results[0] === 'success' ? 'ok' : 'failed')
-  const from = taipei(f.from)
-  const to = taipei(f.to)
+  // The page shows every time in Taipei time, so that is what a time typed into
+  // the range means, wherever the browser is.
+  const from = parseTWTime(f.from)
+  const to = parseTWTime(f.to)
   if (!isNaN(from)) p.set('from', new Date(from).toISOString())
-  // To the end of the minute that was typed.
-  if (!isNaN(to)) p.set('to', new Date(to + 60_000).toISOString())
+  // To the end of the minute that was typed, or of the day when no time was.
+  if (!isNaN(to)) p.set('to', new Date(to + (f.to.includes(':') ? 60_000 : 86_400_000)).toISOString())
   return p
 }
 

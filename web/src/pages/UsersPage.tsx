@@ -18,6 +18,7 @@ import {
 import { userApi, roleApi, settingsApi, namespaceApi, type UserRecord } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
+import { formatTWDate } from '../utils/time'
 
 const MIN_PASSWORD_LENGTH = 8
 
@@ -326,7 +327,7 @@ export function UsersPage() {
                       </div>
                     )}
                   </TableCell>
-                  <TableCell className="text-muted-foreground">{new Date(u.createdAt).toLocaleDateString()}</TableCell>
+                  <TableCell className="text-muted-foreground">{formatTWDate(u.createdAt)}</TableCell>
                   <TableCell className="text-right">
                     <RowActions>
                       {(canManage || u.username === me?.username) && u.source !== 'ad' && (

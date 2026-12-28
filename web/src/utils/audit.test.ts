@@ -36,9 +36,15 @@ describe('auditParams', () => {
     expect(f({ results: ['success', 'failed'] })).toBe('')
   })
   it('reads the time range as Taipei time, to the end of the last minute', () => {
-    const p = auditParams({ ...noFilter, from: '2026-12-01T09:30', to: '2026-12-01T09:30' })
+    const p = auditParams({ ...noFilter, from: '2026/12/01 09:30', to: '2026/12/01 09:30' })
     expect(p.get('from')).toBe('2026-12-01T01:30:00.000Z')
     expect(p.get('to')).toBe('2026-12-01T01:31:00.000Z')
+  })
+  it('reads a day without a time as the whole day, and leaves out what is not a time yet', () => {
+    const p = auditParams({ ...noFilter, from: '2026/12/01', to: '2026/12/01' })
+    expect(p.get('from')).toBe('2026-11-30T16:00:00.000Z')
+    expect(p.get('to')).toBe('2026-12-01T16:00:00.000Z')
+    expect(auditParams({ ...noFilter, from: '2026/12', to: '2026/12/0' }).toString()).toBe('')
   })
 })
 
