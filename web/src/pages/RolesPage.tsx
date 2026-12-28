@@ -82,10 +82,13 @@ function RoleForm({ initial, readOnly, onSave, onCancel }: {
             <Input className="h-8 w-72 text-sm" value={name} maxLength={40} onChange={e => setName(e.target.value)} />
           </div>
         )}
-        <div className="flex flex-col divide-y rounded-lg border">
+        {/* The pages of an area wrap inside their own column, so the choices of
+            every row stay in one column on the right. A card too narrow for
+            both puts the choices under the names, in every row at once. */}
+        <div className="@container flex flex-col divide-y rounded-lg border">
           {AREAS.map(area => (
-            <div key={area} className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 px-3 py-2.5">
-              <div className="min-w-0">
+            <div key={area} className="flex flex-col gap-x-4 gap-y-2 px-3 py-2.5 @lg:flex-row @lg:items-center @lg:justify-between">
+              <div className="min-w-0 @lg:flex-1">
                 <p className="text-sm font-medium">{AREA_INFO[area].label}</p>
                 <p className="text-xs text-muted-foreground">{AREA_INFO[area].pages}</p>
               </div>
