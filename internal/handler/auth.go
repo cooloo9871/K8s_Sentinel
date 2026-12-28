@@ -149,7 +149,10 @@ func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directories orig
 			// success: without a password none of them is asked anything.
 			if body.Password != "" {
 				// Read before any directory's settings are: see directorySignIn.
-				epoch := users.DirectoryEpoch()
+				epochs := map[string]uint64{}
+				for _, d := range directories {
+					epochs[d.source] = users.DirectoryEpoch(d.source)
+				}
 				// Everything the directories are asked for this sign-in has
 				// this long, and ends when the browser has gone.
 				ctx, cancel := context.WithTimeout(r.Context(), auth.DirectoryTimeout)
@@ -160,11 +163,14 @@ func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directories orig
 				case o == nil:
 				case status == http.StatusOK:
 					action, source = "Sign in ("+o.name+")", o.source
-					u, status, refusal = directorySignIn(ctx, users, o, account, epoch, body.Username, body.Password, detail)
+					u, status, refusal = directorySignIn(ctx, users, o, account, epochs[o.source], body.Username, body.Password, detail)
 				default:
 					// Whose name it is could not be settled, so the attempt
 					// is not recorded as an account of that directory's.
 					refusal = o.unreachable()
+					if why != "" {
+						refusal = why
+					}
 				}
 				cancel()
 			}

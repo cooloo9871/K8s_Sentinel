@@ -45,6 +45,11 @@ describe('signInError', () => {
     expect(signInError(answered(503))).toContain('HTTP 503')
   })
 
+  it('says when the directory is not what its settings say, which is no outage', () => {
+    expect(signInError({ response: { status: 503 }, message: 'LDAP sign-in is set up wrongly: its group base DN was not found in the directory' }))
+      .toBe('LDAP sign-in is set up wrongly: its group base DN was not found. Ask an administrator.')
+  })
+
   it('says when the directory settings were saved during the sign-in', () => {
     expect(signInError({ response: { status: 503 }, message: "The directory's settings were changed during the sign-in. Try again." }))
       .toBe('The sign-in settings were changed just now. Sign in again.')

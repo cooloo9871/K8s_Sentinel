@@ -33,6 +33,15 @@ type fakeDirectory struct {
 	// several requests at once, so this and what they were asked are guarded.
 	hang atomic.Bool
 	mu   sync.Mutex
+	// What it makes of settings that are saved or tested, when not the same.
+	settle func(auth.DirectoryConfig) (auth.DirectoryConfig, error)
+}
+
+func (f *fakeDirectory) Settle(_ context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error) {
+	if f.settle != nil {
+		return f.settle(c)
+	}
+	return c, nil
 }
 
 const adPassword = "ad-password"

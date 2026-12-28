@@ -81,9 +81,9 @@ type UserStore struct {
 	// In-memory token blocklist: JTI → expiry time.
 	// Entries are pruned lazily on RevokeToken calls.
 	revokedTokens map[string]time.Time
-	// How many times a directory's settings have been saved: see
+	// How many times each directory's settings have been saved: see
 	// DirectoryEpoch.
-	epoch uint64
+	epochs map[string]uint64
 }
 
 func NewUserStore(path string) *UserStore {
@@ -258,26 +258,26 @@ func (s *UserStore) Create(username, password string, role Role, namespaces []st
 	return nil
 }
 
-// DirectoryEpoch changes whenever a directory's settings are saved. A sign-in
-// reads it before it reads the settings and gives it back with what it
+// DirectoryEpoch changes whenever that directory's settings are saved. A
+// sign-in reads it before it reads the settings and gives it back with what it
 // decided: decided under settings that have been replaced since, it is not
 // written.
-func (s *UserStore) DirectoryEpoch() uint64 {
+func (s *UserStore) DirectoryEpoch(source string) uint64 {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	return s.epoch
+	return s.epochs[source]
 }
 
 // PutDirectoryUser records a directory's account that signed in by one of its
 // groups: made on the first sign-in, and given what the groups say on every
 // one. An account that was given its role by name keeps it. A local account
 // of that name, or another directory's, is left alone, and false is returned;
-// and so it is when a directory's settings were saved since epoch was read.
+// and so it is when the directory's settings were saved since epoch was read.
 func (s *UserStore) PutDirectoryUser(source string, epoch uint64, username string, role Role, namespaces []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, exists := s.users[username]
-	if epoch != s.epoch || exists && u.Source != source {
+	if epoch != s.epochs[source] || exists && u.Source != source {
 		return false
 	}
 	if exists && u.Assigned {
@@ -320,7 +320,10 @@ func (s *UserStore) AddDirectoryUser(source, username string, role Role, namespa
 func (s *UserStore) EndDirectorySessions(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.epoch++
+	if s.epochs == nil {
+		s.epochs = map[string]uint64{}
+	}
+	s.epochs[source]++
 	for name, u := range s.users {
 		if u.Source != source {
 			continue
@@ -330,6 +333,9 @@ func (s *UserStore) EndDirectorySessions(source string) {
 			continue
 		}
 		u.Session = newSession()
+		// What a version before the session identifier goes by: rolled back
+		// to, it too takes no session made before this.
+		u.PasswordChangedAt = time.Now().Unix()
 		s.users[name] = u
 	}
 	s.flush()

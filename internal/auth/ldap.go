@@ -24,7 +24,9 @@ const groupsOfMembers = "(|(objectClass=groupOfNames)(objectClass=groupOfUniqueN
 // entry with several names, or with a name Sentinel cannot use.
 func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, bool, error) {
 	name := strings.TrimSpace(username)
-	if name == "" {
+	// EXAMPLE\name is how an Active Directory account is typed, and never an
+	// account here: see origins.choose.
+	if name == "" || strings.Contains(name, `\`) {
 		return DirectoryUser{}, false, nil
 	}
 	byName := func(name string) string {
@@ -47,7 +49,7 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	names := e.GetAttributeValues(c.UserAttribute)
 	// Nor is a name with a slash in it: the account could be let in and then
 	// neither changed nor removed, its name being part of an address.
-	if len(names) != 1 || names[0] == "" || strings.Contains(names[0], "/") {
+	if len(names) != 1 || names[0] == "" || strings.ContainsAny(names[0], `/\`) {
 		return DirectoryUser{}, false, nil
 	}
 	lowName, ok, err := lowered(conn, c.BaseDN, byName, names[0], e.DN)
@@ -61,7 +63,7 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 		Username: lowName,
 		DN:       e.DN,
 		// How 389 Directory Server and FreeIPA mark an account switched off.
-		Disabled: strings.EqualFold(e.GetAttributeValue("nsAccountLock"), "true"),
+		Disabled: sameText(e.GetAttributeValue("nsAccountLock"), "true"),
 		Groups:   []DirectoryGroup{},
 	}
 	switch c.Groups {
@@ -79,10 +81,13 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	if errors.Is(err, errTooManyGroups) || ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) || ldap.IsErrorWithCode(err, ldap.LDAPResultAdminLimitExceeded) {
 		return DirectoryUser{}, false, fmt.Errorf("%w: %s", ErrDirectoryGroups, said(err))
 	}
+	if errors.Is(err, ErrDirectorySettings) {
+		return DirectoryUser{}, false, err
+	}
 	if err != nil {
 		return DirectoryUser{}, false, fmt.Errorf("%w: reading the account's groups: %s", ErrLDAPUnavailable, said(err))
 	}
-	if m, ok := c.resolve(u.Groups); ok {
+	if m, ok := c.resolve(u.Groups, false); ok {
 		u.Mapped, u.Role, u.Namespaces = true, m.Role, m.Namespaces
 	}
 	return u, true, nil
@@ -103,6 +108,9 @@ func anyOf(attribute string, values []string) string {
 func groupsNaming(conn ldapConn, c DirectoryConfig, filter string) ([]DirectoryGroup, error) {
 	res, err := conn.SearchWithPaging(ldap.NewSearchRequest(c.groupBase(), ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 10, false,
 		filter, []string{"1.1"}, nil), 500)
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) {
+		return nil, noGroupBase(c)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -113,6 +121,47 @@ func groupsNaming(conn ldapConn, c DirectoryConfig, filter string) ([]DirectoryG
 		groups = append(groups, g)
 	}
 	return groups, nil
+}
+
+func noGroupBase(c DirectoryConfig) error {
+	return fmt.Errorf("%w: the group base DN %s was not found in the directory", ErrDirectorySettings, c.groupBase())
+}
+
+// groupsNamed is the DNs of the groups of one name where groups are read
+// from, of the kind the settings find groups by; with no name it only asks
+// whether groups can be read there at all. An entry is of the name its DN
+// starts with, not of every cn it gives itself. More than a few is as good
+// as two.
+func groupsNamed(conn ldapConn, c DirectoryConfig, name string) ([]string, error) {
+	kind, limit, named := groupsOfMembers, 20, ""
+	if c.Groups == GroupsByMemberUID {
+		kind = "(objectClass=posixGroup)"
+	}
+	if name == "" {
+		limit = 1
+	} else {
+		named = "(cn=" + ldap.EscapeFilter(name) + ")"
+	}
+	res, err := conn.Search(ldap.NewSearchRequest(c.groupBase(), ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, limit, 10, false,
+		"(&"+kind+named+")", []string{"1.1"}, nil))
+	switch {
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject):
+		return nil, noGroupBase(c)
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded):
+		if name == "" {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("%w: the mapping %q: there are more than %d groups of that name under %s; give the DN of the one that is meant", ErrDirectorySettings, name, limit, c.groupBase())
+	case err != nil:
+		return nil, fmt.Errorf("%w: reading the groups: %s", ErrLDAPUnavailable, said(err))
+	}
+	var dns []string
+	for _, e := range res.Entries {
+		if g := (DirectoryGroup{DN: e.DN}); name != "" && sameText(g.cn(), name) {
+			dns = append(dns, e.DN)
+		}
+	}
+	return dns, nil
 }
 
 // groupsHolding is every group that has the entry as a member, and every
@@ -135,7 +184,7 @@ func groupsHolding(conn ldapConn, c DirectoryConfig, dn string) ([]DirectoryGrou
 			}
 			level = level[n:]
 			for _, g := range found {
-				key := strings.ToLower(g.DN)
+				key := lowerASCII(g.DN)
 				if seen[key] {
 					continue
 				}
@@ -167,7 +216,7 @@ func groupsListed(conn ldapConn, c DirectoryConfig, listed []string) ([]Director
 	for len(listed) > 0 {
 		dn := listed[0]
 		listed = listed[1:]
-		key := strings.ToLower(dn)
+		key := lowerASCII(dn)
 		if seen[key] {
 			continue
 		}
@@ -175,7 +224,7 @@ func groupsListed(conn ldapConn, c DirectoryConfig, listed []string) ([]Director
 			return nil, errTooManyGroups
 		}
 		seen[key] = true
-		if parsed, err := ldap.ParseDN(dn); err != nil || !base.AncestorOfFold(parsed) {
+		if parsed, err := ldap.ParseDN(dn); err != nil || !dnUnder(base, parsed) {
 			continue
 		}
 		res, err := conn.Search(ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false,

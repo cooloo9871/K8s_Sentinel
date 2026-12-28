@@ -149,7 +149,7 @@ func (c *fakeConn) SearchWithPaging(req *ldap.SearchRequest, _ uint32) (*ldap.Se
 		return string([]byte{byte(b)})
 	})
 	for _, p := range c.ad.people {
-		if strings.EqualFold(p.sam, typed) || strings.EqualFold(p.upn, typed) {
+		if serverFold(p.sam) == serverFold(typed) || serverFold(p.upn) == serverFold(typed) {
 			uac := "66048"
 			if p.disabled {
 				uac = "66050"
@@ -590,7 +590,7 @@ func TestEndingDirectorySessionsKeepsAssignments(t *testing.T) {
 		t.Fatal(err)
 	}
 	before, _ := users.Get("nora")
-	epoch := users.DirectoryEpoch()
+	epoch := users.DirectoryEpoch(SourceDirectory)
 	users.EndDirectorySessions(SourceDirectory)
 	if _, ok := users.Get("alice"); ok {
 		t.Error("the account that came in by a group is still there")
@@ -609,7 +609,7 @@ func TestEndingDirectorySessionsKeepsAssignments(t *testing.T) {
 	if _, ok := users.Get("alice"); ok {
 		t.Error("alice is an account again")
 	}
-	if !users.PutDirectoryUser(SourceDirectory, users.DirectoryEpoch(), "alice", RoleAdmin, nil) {
+	if !users.PutDirectoryUser(SourceDirectory, users.DirectoryEpoch(SourceDirectory), "alice", RoleAdmin, nil) {
 		t.Error("a sign-in from after it was not written")
 	}
 }

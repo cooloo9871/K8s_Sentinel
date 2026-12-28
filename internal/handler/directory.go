@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"net/http"
@@ -26,6 +27,9 @@ type Directory interface {
 	// Lookup tries the given settings, and with a username reports what that
 	// account would get.
 	Lookup(ctx context.Context, c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error)
+	// Settle makes of settings the ones that are saved, or refuses them: see
+	// auth.Directory.Settle.
+	Settle(ctx context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error)
 }
 
 // origin is one directory accounts can come from.
@@ -54,6 +58,12 @@ func (o *origin) noAccess() string {
 
 func (o *origin) unreachable() string { return o.name + " could not be reached" }
 
+// misfit is what a sign-in is told when the directory answered and its
+// settings do not fit it: nobody's password is wrong, and nothing is down.
+func (o *origin) misfit() string {
+	return o.name + " sign-in is set up wrongly: its group base DN was not found in the directory"
+}
+
 // What a sign-in is told that was decided under settings saved over since.
 const settingsChanged = "The directory's settings were changed during the sign-in. Try again."
 
@@ -68,10 +78,19 @@ const nameInTwoDirectories = "the name is an account in more than one directory;
 //     alice@example.com) once the account's own directory has said whose it
 //     is.
 //   - A name it has no account for is let through only when every directory
-//     that is switched on has answered and exactly one of them has it. One
+//     that could have it has answered and exactly one of them has it. One
 //     that cannot be reached could have it, so the sign-in is refused; two
 //     that have it are two people, and neither is let in until an
 //     administrator gives one of them a role by name.
+//   - EXAMPLE\name is Active Directory's way of writing a name and no LDAP
+//     account's (auth.findLDAP has none with a backslash), so LDAP is not
+//     asked for it, and need not be reachable. It is still asked, when it
+//     answers, whether the name Active Directory gave is somebody's there
+//     too. A name with an @ is not so: an LDAP account can be named by an
+//     address.
+//
+// A directory whose settings do not fit it comes back with status 503 and
+// what is wrong in why.
 //
 // No password is sent anywhere before that is settled. The account comes
 // back as the directory had it when it was asked, so it is not asked again.
@@ -129,13 +148,19 @@ func (ds origins) choose(ctx context.Context, users *auth.UserStore, typed strin
 		u, has := users.Get(du.Username)
 		return has && u.Source == o.source, nil
 	}
+	adOnly := strings.Contains(typed, `\`)
 	for _, o := range on {
+		if adOnly && o.source != auth.SourceDirectory {
+			continue
+		}
 		settled, err := look(o, typed, true)
 		switch {
 		case auth.Unavailable(err):
 			if down == nil {
 				down = o
 			}
+		case errors.Is(err, auth.ErrDirectorySettings):
+			return o, nil, http.StatusServiceUnavailable, o.misfit()
 		case err != nil:
 			// It is there and cannot be let in: why is in the log.
 			return nil, nil, http.StatusUnauthorized, ""
@@ -157,8 +182,12 @@ func (ds origins) choose(ctx context.Context, users *auth.UserStore, typed strin
 			}
 			settled, err := look(o, first.name, false)
 			switch {
+			case auth.Unavailable(err) && adOnly:
+				// What was typed is not its to answer for.
 			case auth.Unavailable(err):
 				return o, nil, http.StatusServiceUnavailable, ""
+			case errors.Is(err, auth.ErrDirectorySettings):
+				return o, nil, http.StatusServiceUnavailable, o.misfit()
 			case err != nil:
 				return nil, nil, http.StatusUnauthorized, ""
 			case settled:
@@ -183,7 +212,7 @@ func (ds origins) choose(ctx context.Context, users *auth.UserStore, typed strin
 // why the directory refused goes to the log only.
 //
 // account is the account when choose has asked the directory already. epoch
-// is auth.UserStore.DirectoryEpoch as it was before any settings were read:
+// is the directory's auth.UserStore.DirectoryEpoch as it was before any settings were read:
 // what is decided here under settings that have been saved over since is not
 // written, and makes no session.
 func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, account *auth.DirectoryUser, epoch uint64, username, password string, detail *auditRec) (auth.User, int, string) {
@@ -205,6 +234,9 @@ func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, acco
 	case auth.Unavailable(err):
 		log.Printf("auth: %s sign-in of %q failed: %v", o.name, username, err)
 		return auth.User{}, http.StatusServiceUnavailable, o.unreachable()
+	case errors.Is(err, auth.ErrDirectorySettings):
+		log.Printf("auth: %s sign-in of %q failed: %v", o.name, username, err)
+		return auth.User{}, http.StatusServiceUnavailable, o.misfit()
 	case err != nil:
 		log.Printf("auth: %s sign-in of %q refused: %v", o.name, username, err)
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
@@ -224,7 +256,7 @@ func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, acco
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
 	}
 	if exists && u.Assigned {
-		if users.DirectoryEpoch() != epoch {
+		if users.DirectoryEpoch(o.source) != epoch {
 			return auth.User{}, http.StatusServiceUnavailable, settingsChanged
 		}
 		return u, http.StatusOK, ""
@@ -352,12 +384,37 @@ func cleanDirectoryConfig(c auth.DirectoryConfig, roles *auth.RoleStore) (auth.D
 	return c, nil
 }
 
-func setDirectorySettings(store *auth.DirectoryStore, roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
+func setDirectorySettings(store *auth.DirectoryStore, directory Directory, roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body auth.DirectoryConfig
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
+		}
+		// What is saved is what the directory makes of what was typed, and it
+		// is asked before anything is held: see auth.Directory.Settle.
+		if body.Enabled {
+			c, err := cleanDirectoryConfig(body, roles)
+			if err == nil && c.BindDN != "" {
+				c, err = store.WithSavedPassword(c)
+			}
+			if err == nil {
+				err = store.Validate(store.Complete(c))
+			}
+			if err != nil {
+				writeError(w, http.StatusBadRequest, err.Error())
+				return
+			}
+			settled, err := directory.Settle(r.Context(), store.Complete(c))
+			if err != nil {
+				status := http.StatusBadRequest
+				if auth.Unavailable(err) {
+					status = http.StatusBadGateway
+				}
+				writeError(w, status, err.Error())
+				return
+			}
+			body.Mappings = settled.Mappings
 		}
 		// From the check that each mapping's role exists to the save, no role
 		// is deleted.
@@ -417,8 +474,13 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 		}
 		auditOf(r).reachesOut()
 		// Whoever asked and went away takes the test with them: see
-		// auth.Directory.Lookup.
-		u, found, err := directory.Lookup(r.Context(), c, body.Username)
+		// auth.Directory.Lookup. What is tried is what a save would keep.
+		c, err = directory.Settle(r.Context(), c)
+		var u auth.DirectoryUser
+		var found bool
+		if err == nil {
+			u, found, err = directory.Lookup(r.Context(), c, body.Username)
+		}
 		if err != nil {
 			// It is the administrator asking, so the reason is the answer.
 			writeError(w, http.StatusBadGateway, err.Error())

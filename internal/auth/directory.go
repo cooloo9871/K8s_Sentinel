@@ -118,6 +118,13 @@ func (c DirectoryConfig) Validate() error {
 			return errors.New("the server URL must look like ldaps://dc.example.com (only ldaps is accepted)")
 		}
 	}
+	// A name with both in it is a DN that was mistyped: no account name has
+	// them, and a group whose cn does is mapped by its DN.
+	for _, m := range c.Mappings {
+		if _, err := ldap.ParseDN(strings.TrimSpace(m.Group)); err != nil && strings.Contains(m.Group, "=") && strings.Contains(m.Group, ",") {
+			return fmt.Errorf("the mapping %q is neither a group's name nor a DN, so no group could match it", strings.TrimSpace(m.Group))
+		}
+	}
 	return c.validate()
 }
 
@@ -155,9 +162,16 @@ func (c DirectoryConfig) validate() error {
 	if c.CACert != "" && !x509.NewCertPool().AppendCertsFromPEM([]byte(c.CACert)) {
 		return errors.New("the CA certificate is not a PEM certificate")
 	}
+	base, baseErr := ldap.ParseDN(c.groupBase())
 	for _, m := range c.Mappings {
-		if strings.TrimSpace(m.Group) == "" {
+		group := strings.TrimSpace(m.Group)
+		if group == "" {
 			return errors.New("every mapping needs a group")
+		}
+		// A group is read from under the base, so a DN that is not there is
+		// no group's.
+		if dn, err := ldap.ParseDN(group); err == nil && c.groupBase() != "" && baseErr == nil && !dnUnder(base, dn) {
+			return fmt.Errorf("the mapping %q reads as a DN that is not under %s, so no group could match it", group, c.groupBase())
 		}
 	}
 	if !c.Enabled {
@@ -174,23 +188,72 @@ func (c DirectoryConfig) validate() error {
 	return nil
 }
 
+// lowerASCII lowers A to Z and nothing else. Two names a directory keeps
+// apart can be one to Unicode's rules (K and the Kelvin sign, s and the long
+// s), so whether two entries are the same is never decided by those.
+func lowerASCII(s string) string {
+	b := []byte(s)
+	for i, c := range b {
+		if 'A' <= c && c <= 'Z' {
+			b[i] = c + 'a' - 'A'
+		}
+	}
+	return string(b)
+}
+
+func sameText(a, b string) bool { return lowerASCII(a) == lowerASCII(b) }
+
+// sameRDN compares one step of a DN; the parts of a step with several have
+// no order.
+func sameRDN(a, b *ldap.RelativeDN) bool {
+	if len(a.Attributes) != len(b.Attributes) {
+		return false
+	}
+	for _, x := range a.Attributes {
+		found := false
+		for _, y := range b.Attributes {
+			found = found || sameText(x.Type, y.Type) && sameText(x.Value, y.Value)
+		}
+		if !found {
+			return false
+		}
+	}
+	return true
+}
+
+// dnUnder says whether dn is base or below it.
+func dnUnder(base, dn *ldap.DN) bool {
+	skip := len(dn.RDNs) - len(base.RDNs)
+	if skip < 0 {
+		return false
+	}
+	for i, rdn := range base.RDNs {
+		if !sameRDN(rdn, dn.RDNs[skip+i]) {
+			return false
+		}
+	}
+	return true
+}
+
 // resolve returns the first mapping whose group is among the given ones. A
-// mapping written as a DN is that one group and is compared with DNs alone;
-// one written as a name is compared with names alone, and is every group of
-// that name there is where groups are read from.
-func (c DirectoryConfig) resolve(groups []DirectoryGroup) (DirectoryMapping, bool) {
+// mapping written as a DN is that one group and is compared with DNs alone.
+// One written as a name is compared with names alone, and is every group of
+// that name under the base: that is Active Directory's, where a name is
+// asked for, and byName says so. An LDAP directory's groups are known by
+// their DN and nothing else.
+func (c DirectoryConfig) resolve(groups []DirectoryGroup, byName bool) (DirectoryMapping, bool) {
 	for _, m := range c.Mappings {
 		want := strings.TrimSpace(m.Group)
 		wantDN, err := ldap.ParseDN(want)
 		byDN := err == nil
 		for _, g := range groups {
 			if byDN {
-				if dn, err := ldap.ParseDN(g.DN); err == nil && wantDN.EqualFold(dn) {
+				if dn, err := ldap.ParseDN(g.DN); err == nil && sameDNs(wantDN, dn) {
 					return m, true
 				}
 				continue
 			}
-			if strings.EqualFold(want, g.Name) || strings.EqualFold(want, g.cn()) {
+			if byName && (sameText(want, g.Name) || sameText(want, g.cn())) {
 				return m, true
 			}
 		}
@@ -198,22 +261,29 @@ func (c DirectoryConfig) resolve(groups []DirectoryGroup) (DirectoryMapping, boo
 	return DirectoryMapping{}, false
 }
 
-// sameDN compares two DNs as DNs: spacing and case are not part of one.
+// sameDNs compares two DNs as DNs: spacing and the case of A to Z are not
+// part of one.
+func sameDNs(a, b *ldap.DN) bool {
+	return len(a.RDNs) == len(b.RDNs) && dnUnder(a, b)
+}
+
 func sameDN(a, b string) bool {
 	x, errA := ldap.ParseDN(a)
 	y, errB := ldap.ParseDN(b)
-	return errA == nil && errB == nil && x.EqualFold(y)
+	return errA == nil && errB == nil && sameDNs(x, y)
 }
 
-// sameServer says whether two URLs are one server reached one way: the same
-// host, port and kind of TLS.
-func sameServer(a, b string) bool {
-	x, errA := url.Parse(a)
-	y, errB := url.Parse(b)
+// sameServer says whether two sets of settings reach one server one way, and
+// would take the same server for it: the same host, port and kind of TLS,
+// and the same certificate asked of it.
+func sameServer(a, b DirectoryConfig) bool {
+	x, errA := url.Parse(a.URL)
+	y, errB := url.Parse(b.URL)
 	if errA != nil || errB != nil {
 		return false
 	}
-	return x.Scheme == y.Scheme && strings.EqualFold(x.Hostname(), y.Hostname()) && portOf(x) == portOf(y)
+	return x.Scheme == y.Scheme && sameText(x.Hostname(), y.Hostname()) && portOf(x) == portOf(y) &&
+		a.TLSServerName == b.TLSServerName && strings.TrimSpace(a.CACert) == strings.TrimSpace(b.CACert)
 }
 
 func portOf(u *url.URL) string {
@@ -296,8 +366,8 @@ func (s *DirectoryStore) Validate(c DirectoryConfig) error {
 // have it sent wherever they like.
 func (s *DirectoryStore) WithSavedPassword(c DirectoryConfig) (DirectoryConfig, error) {
 	if saved := s.Get(); c.BindPassword == "" && saved.BindPassword != "" {
-		if !sameServer(saved.URL, c.URL) {
-			return c, errors.New("the bind password must be typed again for another server")
+		if !sameServer(saved, c) {
+			return c, errors.New("the bind password must be typed again for another server, CA certificate or certificate name")
 		}
 		c.BindPassword = saved.BindPassword
 	}
@@ -351,6 +421,9 @@ var (
 	// list cut short could miss the mapping that was meant to decide, so the
 	// account is not let in on it. The directory answered: it is not down.
 	ErrDirectoryGroups = errors.New("the account is in more groups than can be read")
+	// The directory answered, and is not what the settings say it is: nobody
+	// can be let in until they are corrected.
+	ErrDirectorySettings = errors.New("the settings do not fit the directory")
 )
 
 // Unavailable says whether a directory could not be asked, which is not an
@@ -370,7 +443,7 @@ type DirectoryGroup struct {
 // entry can give itself further cn values; they are not its name.
 func (g DirectoryGroup) cn() string {
 	dn, err := ldap.ParseDN(g.DN)
-	if err != nil || len(dn.RDNs) == 0 || len(dn.RDNs[0].Attributes) != 1 || !strings.EqualFold(dn.RDNs[0].Attributes[0].Type, "cn") {
+	if err != nil || len(dn.RDNs) == 0 || len(dn.RDNs[0].Attributes) != 1 || !sameText(dn.RDNs[0].Attributes[0].Type, "cn") {
 		return ""
 	}
 	return dn.RDNs[0].Attributes[0].Value
@@ -563,7 +636,7 @@ func find(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, boo
 	for _, g := range groups.Entries {
 		u.Groups = append(u.Groups, DirectoryGroup{DN: g.DN, Name: g.GetAttributeValue("sAMAccountName")})
 	}
-	if m, ok := c.resolve(u.Groups); ok {
+	if m, ok := c.resolve(u.Groups, true); ok {
 		u.Mapped, u.Role, u.Namespaces = true, m.Role, m.Namespaces
 	}
 	return u, true, nil
@@ -648,6 +721,57 @@ func (d *Directory) Lookup(ctx context.Context, c DirectoryConfig, username stri
 	u, found, err := d.find(conn, c, username)
 	u.under = &c
 	return u, found, err
+}
+
+// Settle makes of LDAP settings that are switched on the ones a sign-in is
+// decided under, and refuses those nobody could be let in under. A mapping
+// typed as a name becomes the DN of the one group of that name where groups
+// are read from: no group of that name, or more than one, is refused, and so
+// is a group base the directory does not have. The directory is asked only
+// when there is such a name or a group base to look up. Active Directory's
+// settings, and settings switched off, come back as they are.
+func (d *Directory) Settle(ctx context.Context, c DirectoryConfig) (DirectoryConfig, error) {
+	if d.store.source != SourceLDAP || !c.Enabled {
+		return c, nil
+	}
+	ask := c.GroupBaseDN != ""
+	for _, m := range c.Mappings {
+		if _, err := ldap.ParseDN(m.Group); err != nil {
+			ask = true
+		}
+	}
+	if !ask {
+		return c, nil
+	}
+	ctx, cancel := context.WithTimeout(ctx, DirectoryTimeout)
+	defer cancel()
+	conn, err := d.connect(ctx, c)
+	if err != nil {
+		return c, err
+	}
+	defer conn.Close()
+	mappings := append([]DirectoryMapping{}, c.Mappings...)
+	// What a sign-in asks first of all, so that it is refused here and not there.
+	if _, err := groupsNamed(conn, c, ""); err != nil {
+		return c, err
+	}
+	for i, m := range mappings {
+		if _, err := ldap.ParseDN(m.Group); err == nil {
+			continue
+		}
+		found, err := groupsNamed(conn, c, m.Group)
+		switch {
+		case err != nil:
+			return c, err
+		case len(found) == 0:
+			return c, fmt.Errorf("%w: the mapping %q: there is no group of that name under %s", ErrDirectorySettings, m.Group, c.groupBase())
+		case len(found) > 1:
+			return c, fmt.Errorf("%w: the mapping %q: there are %d groups of that name under %s (%s); give the DN of the one that is meant", ErrDirectorySettings, m.Group, len(found), c.groupBase(), strings.Join(found, "; "))
+		}
+		mappings[i].Group = found[0]
+	}
+	c.Mappings = mappings
+	return c, nil
 }
 
 // Find is Lookup under the saved settings: the account a name is, for a

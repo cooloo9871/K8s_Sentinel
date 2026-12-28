@@ -13,6 +13,7 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"unicode"
 
 	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
@@ -106,14 +107,19 @@ func (c *fakeLDAPConn) Search(req *ldap.SearchRequest) (*ldap.SearchResult, erro
 		dns = append(dns, dn)
 	}
 	sort.Strings(dns)
+	base, there := strings.ReplaceAll(serverFold(req.BaseDN), " ", ""), false
 	for _, dn := range dns {
-		under := strings.HasSuffix(strings.ToLower(dn), strings.ToLower(req.BaseDN))
+		under := strings.HasSuffix(serverFold(dn), base)
 		if req.Scope == ldap.ScopeBaseObject {
-			under = strings.EqualFold(dn, req.BaseDN)
+			under = serverFold(dn) == base
 		}
+		there = there || under
 		if under && matches(filter, c.f.entries[dn]) {
 			res.Entries = append(res.Entries, ldap.NewEntry(dn, c.f.entries[dn]))
 		}
+	}
+	if !there {
+		return nil, ldap.NewError(ldap.LDAPResultNoSuchObject, errors.New("no such object"))
 	}
 	if limit := c.f.sizeLimit; req.SizeLimit == 0 && limit > 0 && len(res.Entries) > limit {
 		res.Entries = res.Entries[:limit]
@@ -149,7 +155,7 @@ func matches(f *ber.Packet, attrs map[string][]string) bool {
 		for name, values := range attrs {
 			if strings.EqualFold(name, f.Children[0].Data.String()) {
 				for _, v := range values {
-					if strings.EqualFold(v, want) {
+					if serverFold(v) == serverFold(want) {
 						return true
 					}
 				}
@@ -169,6 +175,19 @@ func matches(f *ber.Packet, attrs map[string][]string) bool {
 	return true
 }
 
+// serverFold is what a directory server takes for the same name: case is
+// not part of it, and the letters that only look like another are their own
+// (389 Directory Server and Samba keep K and the Kelvin sign apart).
+func serverFold(s string) string {
+	return strings.Map(func(r rune) rune {
+		switch r {
+		case '\u212a', '\u017f', '\u0130':
+			return r
+		}
+		return unicode.ToLower(r)
+	}, s)
+}
+
 func ldapConfig() DirectoryConfig {
 	return DirectoryConfig{
 		Enabled:      true,
@@ -177,8 +196,8 @@ func ldapConfig() DirectoryConfig {
 		BindPassword: ldapSvcPw,
 		BaseDN:       ldapBase,
 		Mappings: []DirectoryMapping{
-			{Group: "team-a", Role: RoleViewer, Namespaces: []string{"team-a"}},
-			{Group: "admins", Role: RoleAdmin},
+			{Group: group("team-a"), Role: RoleViewer, Namespaces: []string{"team-a"}},
+			{Group: group("admins"), Role: RoleAdmin},
 		},
 	}
 }

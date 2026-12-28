@@ -368,7 +368,7 @@ func TestGroupsAreReadFromTheGroupBaseAlone(t *testing.T) {
 	for _, how := range []string{GroupsByMember, GroupsByMemberUID, GroupsByMemberOf} {
 		cfg := ldapConfig()
 		cfg.Groups, cfg.GroupBaseDN = how, "OU=Groups, "+ldapBase
-		cfg.Mappings = []DirectoryMapping{{Group: "admins", Role: RoleAdmin}}
+		cfg.Mappings = []DirectoryMapping{{Group: group("admins"), Role: RoleAdmin}}
 		d, f := newTestLDAP(t, cfg)
 		rogue := "cn=admins," + ldapTeam
 		f.entries[rogue] = map[string][]string{"objectClass": {"groupOfNames", "posixGroup"}, "cn": {"admins"}, "member": {person("ben")}, "memberUid": {"ben"}}
@@ -376,14 +376,14 @@ func TestGroupsAreReadFromTheGroupBaseAlone(t *testing.T) {
 		if u, err := d.Authenticate("ben", "ben-pw"); err != nil || u.Mapped || len(u.Groups) != 0 {
 			t.Errorf("%s: ben = %+v, %v; want in no group", how, u, err)
 		}
-		// Without one, groups are read from the base DN, and a name is every
-		// group of that name there.
+		// Without one, groups are read from the base DN: it is a group
+		// there, and still not the one the mapping is.
 		cfg.GroupBaseDN = ""
 		d, f = newTestLDAP(t, cfg)
 		f.entries[rogue] = map[string][]string{"objectClass": {"groupOfNames", "posixGroup"}, "cn": {"admins"}, "member": {person("ben")}, "memberUid": {"ben"}}
 		f.entries[person("ben")]["memberOf"] = []string{rogue}
-		if u, err := d.Authenticate("ben", "ben-pw"); err != nil || !u.Mapped {
-			t.Errorf("%s, no group base: ben = %+v, %v; want mapped by the group's name", how, u, err)
+		if u, err := d.Authenticate("ben", "ben-pw"); err != nil || u.Mapped || len(u.Groups) != 1 {
+			t.Errorf("%s, no group base: ben = %+v, %v; want in one group and not mapped", how, u, err)
 		}
 	}
 	cfg := ldapConfig()
