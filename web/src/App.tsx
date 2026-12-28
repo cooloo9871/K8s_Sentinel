@@ -27,6 +27,7 @@ import { AdmissionEventsPage } from './pages/AdmissionEventsPage'
 import { VAPPage } from './pages/VAPPage'
 import { QuarantinePage } from './pages/QuarantinePage'
 import { CNPPage } from './pages/CNPPage'
+import { TrafficPolicyPage } from './pages/TrafficPolicyPage'
 import { RsyslogPage } from './pages/RsyslogPage'
 import { SecurityRetentionPage } from './pages/SecurityRetentionPage'
 import { InternalNetworksPage } from './pages/InternalNetworksPage'
@@ -112,6 +113,8 @@ function AppRoutes() {
           <Route path="/policies/admission/bindings/:name/edit" element={page('admission', <VAPPage />)} />
           <Route path="/policies/network" element={page('network', <CNPPage />)} />
           <Route path="/policies/network/new" element={page('network', <CNPPage />)} />
+          <Route path="/policies/network/from-traffic"
+            element={can('network', 'manage') ? <TrafficPolicyPage /> : <Navigate to="/policies/network" replace />} />
           <Route path="/policies/network/:name/edit" element={page('network', <CNPPage />)} />
           <Route path="/policies/quarantine" element={page('quarantine', <QuarantinePage />)} />
           <Route path="/network/topology" element={page('network', <NetworkTopologyPage />)} />

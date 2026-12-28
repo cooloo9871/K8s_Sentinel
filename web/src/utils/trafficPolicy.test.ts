@@ -1,0 +1,175 @@
+import { describe, expect, it } from 'vitest'
+import yaml from 'js-yaml'
+import type { TrafficProposal, TrafficRow, TrafficRule } from '../api/client'
+import { defaultSelection, preview, toForm, writable } from './trafficPolicy'
+import { cnpFormToYaml, tryParseCNPForm, validateCNPForm } from './cnpForm'
+import { npFormToYaml, tryParseNPForm, validateNPForm } from './npForm'
+
+let n = 0
+function row(over: Partial<TrafficRow>): TrafficRow {
+  n++
+  return {
+    id: `row-${n}`, direction: 'egress',
+    peer: { kind: 'Deployment', namespace: 'shop', name: `peer-${n}` },
+    port: '8080', protocol: 'TCP', connections: 1, flows: 10, hoursSeen: 5, spread: [],
+    firstSeen: '2026-12-21T06:00:00Z', lastSeen: '2026-12-28T06:00:00Z', selected: true,
+    ...over,
+  }
+}
+const labels = (l: Record<string, string>, port = '8080', namespace?: string): TrafficRule[] =>
+  [{ peerKind: 'labels', labels: l, namespace, ports: [{ port, protocol: 'TCP' }] }]
+const both = (l: Record<string, string>, port?: string, namespace?: string) =>
+  ({ cilium: labels(l, port, namespace), native: labels(l, port, namespace) })
+
+function proposal(rows: TrafficRow[]): TrafficProposal {
+  return {
+    namespace: 'shop', kind: 'Deployment', name: 'checkout', selector: { app: 'checkout' },
+    from: '2026-12-21T06:00:00Z', to: '2026-12-28T06:00:00Z', source: 'hubble', cilium: true, policies: [],
+    hours: [], hoursRecorded: 0, hoursTotal: 0, connections: 0, peers: 0, podsSeen: 0, spreadHours: 24, rows,
+  }
+}
+const ids = (...rows: TrafficRow[]) => new Set(rows.map(r => r.id))
+
+describe('preview', () => {
+  it('blocks what is seen and not ticked, once its direction has a rule', () => {
+    const a = row(both({ app: 'a' }))
+    const b = row({ ...both({ app: 'b' }), connections: 3 })
+    const got = preview([a, b], ids(a), 'cilium')
+    expect(got.rows.map(r => r.outcome)).toEqual(['allowed', 'blocked'])
+    expect(got.count).toEqual({ allowed: 1, blocked: 3, denied: 0, unknown: 0 })
+  })
+
+  it('leaves a direction with no ticked row as it is', () => {
+    const out = row(both({ app: 'a' }))
+    const inbound = row({ ...both({ app: 'b' }), direction: 'ingress' })
+    const got = preview([out, inbound], ids(out), 'cilium')
+    expect(got.rows[1]).toMatchObject({ outcome: 'allowed', untouched: true })
+    // With one ingress row ticked, every other ingress row is blocked.
+    const other = row({ ...both({ app: 'c' }), direction: 'ingress' })
+    expect(preview([inbound, other], ids(other), 'cilium').rows[0]).toMatchObject({ outcome: 'blocked', untouched: false })
+  })
+
+  it('never calls allowed what was being denied when it was last seen', () => {
+    const denied = row({ ...both({ app: 'a' }), denied: true, blocked: true })
+    const peer = row(both({ app: 'b' }))
+    expect(preview([denied, peer], ids(peer), 'cilium').rows[0].outcome).toBe('denied')
+    // Ticked, a rule allows it, and whatever denied it may still.
+    expect(preview([denied, peer], ids(denied, peer), 'cilium').rows[0].outcome).toBe('unknown')
+    // Its direction left alone, it stays denied.
+    expect(preview([denied], ids(), 'cilium').rows[0].outcome).toBe('denied')
+  })
+
+  it('does not vouch for what a changed policy may deny', () => {
+    const doubted = row({ ...both({ app: 'a' }), doubt: 'lockdown', doubtUntouched: 'lockdown' })
+    expect(preview([doubted], ids(doubted), 'cilium').rows[0].outcome).toBe('unknown')
+    expect(preview([doubted], ids(), 'cilium').rows[0].outcome).toBe('unknown')
+    // Only a deny rule outranks a new allow rule: a changed allow-only policy
+    // matters where the new policy leaves the direction alone.
+    const allowOnly = row({ ...both({ app: 'a' }), doubtUntouched: 'allowlist' })
+    expect(preview([allowOnly], ids(allowOnly), 'cilium').rows[0].outcome).toBe('allowed')
+    expect(preview([allowOnly], ids(), 'cilium').rows[0].outcome).toBe('unknown')
+  })
+
+  it('does not count a row the kind cannot write as ticked', () => {
+    const api = row({ cilium: [{ peerKind: 'entity', entity: 'kube-apiserver', ports: [{ port: '6443', protocol: 'TCP' }] }] })
+    const peer = row(both({ app: 'b' }))
+    expect(writable(api, 'kubernetes')).toBe(false)
+    expect(preview([api, peer], ids(api, peer), 'cilium').rows[0].outcome).toBe('allowed')
+    expect(preview([api, peer], ids(api, peer), 'kubernetes').rows[0].outcome).toBe('blocked')
+    expect([...defaultSelection([api, peer], 'kubernetes')]).toEqual([peer.id])
+  })
+
+  it('leaves the kubelet probe out', () => {
+    const probe = row({ probe: true, selected: false })
+    expect(preview([probe], ids(), 'cilium').rows).toEqual([])
+    expect(defaultSelection([probe], 'cilium').size).toBe(0)
+  })
+})
+
+describe('toForm', () => {
+  const db = row({ ...both({ app: 'orders-db' }, '5432') })
+  const dbMetrics = row({ ...both({ app: 'orders-db' }, '9187') })
+  const dns = row({
+    peer: { kind: 'Deployment', namespace: 'kube-system', name: 'coredns' }, port: '53', protocol: 'UDP+TCP',
+    cilium: [{ peerKind: 'labels', labels: { 'k8s-app': 'kube-dns' }, namespace: 'kube-system', ports: [{ port: '53', protocol: 'UDP' }, { port: '53', protocol: 'TCP' }] }],
+    native: [{ peerKind: 'labels', labels: { 'k8s-app': 'kube-dns' }, namespace: 'kube-system', ports: [{ port: '53', protocol: 'UDP' }, { port: '53', protocol: 'TCP' }] }],
+  })
+  const api = row({ cilium: [{ peerKind: 'entity', entity: 'kube-apiserver', ports: [{ port: '6443', protocol: 'TCP' }] }] })
+  const world = row({ cilium: [{ peerKind: 'cidr', cidr: '203.0.113.24/32', ports: [{ port: '443', protocol: 'TCP' }] }], native: [{ peerKind: 'cidr', cidr: '203.0.113.24/32', ports: [{ port: '443', protocol: 'TCP' }] }] })
+  const frontend = row({ ...both({ app: 'frontend' }), direction: 'ingress' })
+  const left = row({ ...both({ app: 'admin' }, '8443'), connections: 2 })
+  const rows = [db, dbMetrics, dns, api, world, frontend, left]
+
+  it('opens as a Cilium policy the form can write, apply and reopen', () => {
+    const f = toForm(proposal(rows), ids(db, dbMetrics, dns, api, world, frontend), 'cilium')
+    expect(f.blocked).toBe(2)
+    expect(validateCNPForm(f.cilium!)).toEqual([])
+    const text = cnpFormToYaml(f.cilium!)
+    const doc = yaml.load(text) as any
+    expect(doc.metadata).toEqual({
+      name: 'checkout-from-traffic', namespace: 'shop',
+      annotations: { 'sentinel.io/builder': 'true', 'sentinel.io/from-traffic': '2026-12-21T06:00:00Z/2026-12-28T06:00:00Z' },
+    })
+    expect(doc.spec.endpointSelector).toEqual({ matchLabels: { app: 'checkout' } })
+    expect(doc.spec.ingress).toEqual([
+      { fromEndpoints: [{ matchLabels: { app: 'frontend' } }], toPorts: [{ ports: [{ port: '8080', protocol: 'TCP' }] }] },
+    ])
+    // One rule for the database, with both its ports.
+    expect(doc.spec.egress).toEqual([
+      { toEndpoints: [{ matchLabels: { app: 'orders-db' } }], toPorts: [{ ports: [{ port: '5432', protocol: 'TCP' }, { port: '9187', protocol: 'TCP' }] }] },
+      { toEndpoints: [{ matchLabels: { 'k8s-app': 'kube-dns', 'io.kubernetes.pod.namespace': 'kube-system' } }], toPorts: [{ ports: [{ port: '53', protocol: 'UDP' }, { port: '53', protocol: 'TCP' }] }] },
+      { toEntities: ['kube-apiserver'], toPorts: [{ ports: [{ port: '6443', protocol: 'TCP' }] }] },
+      { toCIDR: ['203.0.113.24/32'], toPorts: [{ ports: [{ port: '443', protocol: 'TCP' }] }] },
+    ])
+    // Nothing that would make a direction deny more than the preview said.
+    expect(Object.keys(doc.spec).sort()).toEqual(['description', 'egress', 'endpointSelector', 'ingress'])
+    expect(tryParseCNPForm(text)).toEqual(f.cilium)
+  })
+
+  it('opens as a native policy that names only the directions it has rules for', () => {
+    const f = toForm(proposal(rows), ids(db, dns, world), 'kubernetes')
+    expect(validateNPForm(f.native!)).toEqual([])
+    const text = npFormToYaml(f.native!)
+    const doc = yaml.load(text) as any
+    expect(doc.spec).toEqual({
+      podSelector: { matchLabels: { app: 'checkout' } },
+      policyTypes: ['Egress'],
+      egress: [
+        { to: [{ podSelector: { matchLabels: { app: 'orders-db' } } }], ports: [{ port: 5432, protocol: 'TCP' }] },
+        {
+          to: [{ namespaceSelector: { matchLabels: { 'kubernetes.io/metadata.name': 'kube-system' } }, podSelector: { matchLabels: { 'k8s-app': 'kube-dns' } } }],
+          ports: [{ port: 53, protocol: 'UDP' }, { port: 53, protocol: 'TCP' }],
+        },
+        { to: [{ ipBlock: { cidr: '203.0.113.24/32' } }], ports: [{ port: 443, protocol: 'TCP' }] },
+      ],
+    })
+    expect(doc.metadata.annotations['sentinel.io/from-traffic']).toBe('2026-12-21T06:00:00Z/2026-12-28T06:00:00Z')
+    expect(tryParseNPForm(text)).toEqual(f.native)
+  })
+
+  it('allows a peer on every port where one of its rows has no port', () => {
+    const anyPort = row({ cilium: [{ peerKind: 'labels', labels: { app: 'orders-db' } }], native: [{ peerKind: 'labels', labels: { app: 'orders-db' } }] })
+    const f = toForm(proposal([db, anyPort]), ids(db, anyPort), 'cilium')
+    expect(f.cilium!.egress.rules).toHaveLength(1)
+    expect(f.cilium!.egress.rules[0].ports).toEqual([])
+  })
+
+  it('writes names from the cluster as data, whatever is in them', () => {
+    // None of these can be a label or a name in Kubernetes; the form is not
+    // what is relied on to know that.
+    const hostile = { 'app': 'x"\n  evil: true\n#', 'namespace': 'kube-system', '{{k}}': '<img src=x onerror=alert(1)>' }
+    const peer = row({ cilium: labels(hostile), native: labels(hostile) })
+    const p = { ...proposal([peer]), selector: { app: 'a: b\n- c' } }
+    const cilium = yaml.load(cnpFormToYaml(toForm(p, ids(peer), 'cilium').cilium!)) as any
+    expect(cilium.spec.endpointSelector.matchLabels).toEqual({ app: 'a: b\n- c' })
+    // A label called "namespace" stays that label, and is not taken for the
+    // peer's namespace.
+    expect(cilium.spec.egress[0].toEndpoints[0].matchLabels).toEqual({
+      'app': 'x"\n  evil: true\n#', 'k8s:namespace': 'kube-system', '{{k}}': '<img src=x onerror=alert(1)>',
+    })
+    expect(Object.keys(cilium.spec).sort()).toEqual(['description', 'egress', 'endpointSelector'])
+    const native = yaml.load(npFormToYaml(toForm(p, ids(peer), 'kubernetes').native!)) as any
+    expect(native.spec.egress[0].to[0].podSelector.matchLabels).toEqual(hostile)
+    expect(Object.keys(native.spec).sort()).toEqual(['egress', 'podSelector', 'policyTypes'])
+  })
+})

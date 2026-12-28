@@ -1,7 +1,7 @@
 import yaml from 'js-yaml'
 import {
-  BUILDER_ANNOTATION, DNS1123, PROTOCOLS,
-  emptyLabel, emptyRule, filledPorts, isV4CIDR, isV6CIDR, labelRowErrors, normalizeCIDR, peerLabel,
+  BUILDER_ANNOTATION, DNS1123, FROM_TRAFFIC_ANNOTATION, PROTOCOLS,
+  emptyLabel, formAnnotations, emptyRule, filledPorts, isV4CIDR, isV6CIDR, labelRowErrors, normalizeCIDR, peerLabel,
   type CNPDirection, type CNPRule, type LabelPair,
 } from './cnpForm'
 
@@ -34,6 +34,8 @@ export interface NPFormInput {
   subject: LabelPair[]
   ingress: NPSection
   egress: NPSection
+  // The stretch of traffic the policy was proposed from, where it was.
+  fromTraffic?: string
 }
 
 export function emptyNPForm(): NPFormInput {
@@ -174,7 +176,7 @@ export function npFormToYaml(input: NPFormInput): string {
     metadata: {
       name: input.name.trim(),
       namespace: input.namespace.trim(),
-      annotations: { [BUILDER_ANNOTATION]: 'true' },
+      annotations: formAnnotations(input.fromTraffic),
     },
     spec,
   }, { noRefs: true, lineWidth: 120 })
@@ -214,6 +216,8 @@ export function tryParseNPForm(rawYaml: string): NPFormInput | null {
   result.name = doc.metadata?.name ?? ''
   result.namespace = doc.metadata?.namespace ?? ''
   result.subject = labelPairs((spec.podSelector as Selector | undefined)?.matchLabels)
+  const fromTraffic = doc.metadata?.annotations?.[FROM_TRAFFIC_ANNOTATION]
+  if (typeof fromTraffic === 'string') result.fromTraffic = fromTraffic
 
   for (const direction of ['ingress', 'egress'] as CNPDirection[]) {
     const raw = spec[direction]

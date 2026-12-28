@@ -276,6 +276,83 @@ func (h *topoHistory) read(from, now time.Time) []CiliumTopoEntry {
 	return entryList(merged)
 }
 
+// TopoHour is what there is of one hour of the history.
+type TopoHour struct {
+	Hour time.Time
+	// Something was written for the hour. Without it nothing is known of the
+	// hour, which is not the same as nothing having happened in it.
+	Recorded bool
+	// The hour reached topoHistoryMaxEntries and took no new connections after
+	// that: what it holds is not all there was.
+	Full bool
+}
+
+// each hands fn every entry kept from the hour of from to now, hour by hour
+// and oldest first, and reports what there is of each hour. An entry is handed
+// over as it is read and is not kept, so a week of full hours is never held in
+// memory at once. fn is not to call back into the history.
+func (h *topoHistory) each(from, now time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
+	var hours []TopoHour
+	for hour := from.UTC().Truncate(topoHistoryBucket); !hour.After(now.UTC()); hour = hour.Add(topoHistoryBucket) {
+		h.mu.Lock()
+		held, ok := h.closed[hour]
+		if hour.Equal(h.hour) {
+			held, ok = h.cur, true
+		}
+		if ok {
+			for _, e := range held {
+				fn(hour, e)
+			}
+			hours = append(hours, TopoHour{Hour: hour, Recorded: true, Full: len(held) >= topoHistoryMaxEntries})
+			h.mu.Unlock()
+			continue
+		}
+		h.mu.Unlock()
+		n, ok := h.scan(hour, fn)
+		hours = append(hours, TopoHour{Hour: hour, Recorded: ok, Full: n >= topoHistoryMaxEntries})
+	}
+	return hours
+}
+
+// scan reads one hour's file an entry at a time. It reports how many entries
+// there were, and false for an hour with no file or one that cannot be read
+// to its end.
+func (h *topoHistory) scan(hour time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) (int, bool) {
+	f, err := os.Open(h.path(hour))
+	if err != nil {
+		return 0, false
+	}
+	defer f.Close()
+	zr, err := gzip.NewReader(f)
+	if err != nil {
+		return 0, false
+	}
+	dec := json.NewDecoder(zr)
+	if _, err := dec.Token(); err != nil {
+		return 0, false
+	}
+	n := 0
+	for dec.More() {
+		var e CiliumTopoEntry
+		if err := dec.Decode(&e); err != nil {
+			return n, false
+		}
+		n++
+		fn(hour, &e)
+	}
+	return n, true
+}
+
+// EachTopologyHour hands fn every connection kept since from, hour by hour;
+// see topoHistory.each. Nothing where the history is not kept.
+func (s *Store) EachTopologyHour(from time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
+	h, _ := s.topoHistory.Load().(*topoHistory)
+	if h == nil {
+		return nil
+	}
+	return h.each(from, time.Now(), fn)
+}
+
 // StartTopologyHistory keeps every connection by the hour under dir.
 func (s *Store) StartTopologyHistory(ctx context.Context, dir string) {
 	h := newTopoHistory(dir)

@@ -33,7 +33,7 @@ One list holds both families of network policy, and the **Kind** column says whi
 - **Cilium** — `CiliumNetworkPolicy` and `CiliumClusterwideNetworkPolicy`. Needs Cilium as the CNI
 - **Native** — Kubernetes' own `NetworkPolicy` of `networking.k8s.io/v1`, enforced by whichever CNI the cluster runs. On a cluster without Cilium it is the only kind offered
 
-A filter beside the namespace filter narrows the list to one kind. **+ New Policy** asks for the kind first. **+ New YAML** takes a manifest of either. Two policies of one name in one namespace, one of each kind, are two policies: each is edited and deleted as itself, and an edit cannot turn one into the other.
+A filter beside the namespace filter narrows the list to one kind. **+ New Policy** asks for the kind first. **+ New YAML** takes a manifest of either. **+ From Traffic** proposes one from what a workload was seen to do: see [From traffic](#from-traffic). Two policies of one name in one namespace, one of each kind, are two policies: each is edited and deleted as itself, and an edit cannot turn one into the other.
 
 #### Cilium
 
@@ -69,6 +69,49 @@ The form has the same shape, **Applies to** above the rules of each direction, a
 What Sentinel shows from a Kubernetes NetworkPolicy depends on the CNI. Under Cilium its denials are flows like any other, so they become Security Events naming the policy, fire alerts, and show as red edges in Network Topology. Under another CNI the policies are managed here and enforced there, and Sentinel does not see what they drop.
 
 Upgrading from a version before this one needs the ClusterRole in `deploy/sentinel.yaml` applied again: it now grants `networkpolicies` in `networking.k8s.io`. Without it the list shows Cilium policies only and the Native kind reads **no access**.
+
+#### From traffic
+
+**+ From Traffic** proposes a policy for one Deployment, StatefulSet or DaemonSet from the connections the [Network Topology](#network-topology) history holds for it, in four steps:
+
+1. **Workload** — the namespace, the workload and the period (24 hours, 3 days or 7 days). The page shows how much of the period was recorded, hour by hour, and the policies already on the workload, of both kinds
+2. **Rules** — one row per peer and port, each with how often and when it was seen, ticked or not
+3. **Preview** — what the ticked rules would do to every connection seen
+4. **Policy** — the existing form, filled in. Nothing reaches the cluster before **Apply** there, and Apply is audited like any other policy
+
+It only ever adds one policy, `<workload>-from-traffic`, and changes or deletes none. The policy carries `sentinel.io/from-traffic` with the period it was made from.
+
+**Kind.** A Cilium policy where Cilium runs, a native one elsewhere. On Cilium the Rules step can switch to Native while every ticked row can be written natively: a row marked **Cilium only** (an entity such as `host` or `kube-apiserver`) cannot.
+
+**How a peer is written**
+
+| Seen | Cilium | Native |
+|---|---|---|
+| Pods of a workload | the labels of that workload's selector, with the namespace when it is another one | the same, as `podSelector` and `namespaceSelector` |
+| DNS to the cluster's DNS pods | port 53, UDP and TCP in one rule | the same |
+| The API server | entity `kube-apiserver` | its address |
+| The pod's own node, another node | entity `host`, `remote-node` | — (without Cilium a node is its address) |
+| Outside the cluster, arriving through a node (NodePort, LoadBalancer) | entity `world` | `0.0.0.0/0` |
+| Outside the cluster, by address | that address | that address |
+| A port of 32768 and above | recorded as `dynamic`, so the rule has no port: **Any port**, not ticked | the same |
+| A pod in a namespace the account may not see | one row, **Other namespaces**, with neither name nor label: entity `cluster`, not ticked | any peer, not ticked |
+
+Labels come from the workload object, never from one pod, so `pod-template-hash` and its like are not written. A peer whose workload is gone, or has no label that lasts, gets a row and no rule. External destinations are addresses: there is no FQDN rule in this version. ICMP and the kubelet's probes get no rule.
+
+**Ticked by default:** everything seen and allowed, rare traffic included (a job that runs once a week is still needed). **Not ticked:** a connection a policy denied, a rule wider than what was seen (Any port, Any peer), and, when the history goes back more than two days, a peer first seen in the last 24 hours.
+
+**The preview** sorts every connection seen into:
+
+- **Stays Allowed** — a ticked rule allows it
+- **Would Be Blocked** — in a direction the new policy governs, with no ticked rule. A direction with one rule becomes default deny for everything else, also where no policy governed it before
+- **Blocked Today, Stays Blocked** — a policy denies it now
+- **Not Known** — a rule allows it, and Sentinel cannot say it gets through: a policy with deny rules on the workload changed after the connection was last seen, or, on a cluster without Cilium, a native policy governs it (on the workload, or on the workload it goes to) and what that policy drops is not seen
+
+The preview works out the new policy alone. Policies already on the workload still allow what they allow, so **Would Be Blocked** can name a connection that stays open; it does not miss one. It speaks only for the hours that were recorded: the hours with no record, and the hours that reached the 50,000-entry limit and were recorded in part, are counted above the lists.
+
+**What it cannot see.** A connection that did not happen in the period is not in the proposal and will be blocked. On a cluster without Cilium the flows come from the [flow agents](install.md#clusters-without-cilium), tested on OVN-Kubernetes. On Calico with IP-in-IP and kube-proxy (measured on kind) the agents do not record a connection that goes through a Service to a pod on another node, so a proposal there misses those connections: read the Rules step against what the workload is known to need before applying.
+
+Needs **Network: manage**. An account limited to namespaces can propose for a workload in its namespaces only, and is shown no peer, label or policy from any other.
 
 ### Quarantine
 

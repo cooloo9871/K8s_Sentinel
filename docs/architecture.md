@@ -384,6 +384,43 @@ from the address map is marked `gone`, and a pair with any denial is drawn as
 denied. Reading is from disk each time, a file per hour; the current hour and
 any not yet written come from memory.
 
+#### What an entry says of its two ends
+
+An entry also keeps, for each end, the workload that owned the pod
+(`SrcOwner`/`DstOwner`, as `Deployment/checkout`) and, for an end that is no
+pod, the reserved identity Cilium gave it (`SrcEntity`/`DstEntity`: `world`,
+`host`, `remote-node`, with `,kube-apiserver` after it where that applies).
+Both are taken when the flow arrives: Hubble names the workload itself, and for
+the flow agent it is looked up from the pod. A week later the pod is gone and
+nothing else says whose it was. The four fields are left out of the file when
+empty, so a file written by v0.98.0 reads as before (its entries are counted
+for a workload only through pods that still exist), and v0.98.0 reads a new
+file and ignores them. They cost 64 bytes an entry in memory plus the text, and
+about 3 bytes an entry on disk once compressed: 25 KB for an hour at the
+50,000 limit.
+
+### 4.16 A policy from the history
+
+`GET /api/network-policy-proposal?namespace=&kind=&name=&range=` reads the same
+files to propose a network policy for one workload. `EachTopologyHour` hands
+over the entries hour by hour, decoding each file as a stream, so a week is
+never in memory at once; an hour with no file is reported as not recorded and
+one at the 50,000 limit as recorded in part. A full hour takes about 0.2 s to
+read.
+
+`ProposeFromTraffic` (`traffic_policy.go`) is a pure function from those
+entries and what the cluster says now (workload selectors, node and API server
+addresses, the policies on the workload) to rows: one per peer and port, with
+the rule that allows it in each kind of policy, or none. It applies nothing.
+The page works the preview out from the rows (`web/src/utils/trafficPolicy.ts`)
+and hands the ticked rules to the existing form as its starting values; the
+form's own Apply is the only thing that writes.
+
+The route needs `network: manage` and is refused for a namespace outside the
+account's. Within it, a peer in a namespace the account may not see is folded
+into one row with no name and no label, and a policy from such a namespace is
+counted and not named.
+
 ### 4.2 Which flows never enter the buffer
 
 | Excluded | Why |

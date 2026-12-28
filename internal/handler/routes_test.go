@@ -35,6 +35,8 @@ func TestEveryRouteIsRegistered(t *testing.T) {
 		{http.MethodPost, "/api/cnp"},
 		{http.MethodPut, "/api/cnp/c"},
 		{http.MethodDelete, "/api/cnp/c"},
+		{http.MethodGet, "/api/network-policy-proposal"},
+		{http.MethodGet, "/api/network-policy-proposal/workloads"},
 
 		{http.MethodGet, "/api/vap"},
 		{http.MethodPost, "/api/vap"},

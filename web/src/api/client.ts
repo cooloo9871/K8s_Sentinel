@@ -604,6 +604,91 @@ export const cnpApi = {
     api.delete(`/cnp/${p.name}`, { params: { scope: p.scope, namespace: p.namespace, kind: p.kind } }),
 }
 
+// A network policy proposed from the traffic a workload was seen to make.
+export interface TrafficPort { port: string; protocol: string }
+
+/** One rule, in the shape the network policy form holds. */
+export interface TrafficRule {
+  peerKind: 'labels' | 'entity' | 'cidr' | 'any'
+  labels?: Record<string, string>
+  namespace?: string
+  entity?: string
+  cidr?: string
+  ports?: TrafficPort[]
+}
+
+export interface TrafficRow {
+  id: string
+  direction: 'ingress' | 'egress'
+  peer: { kind: string; namespace?: string; name: string; detail?: string }
+  port: string
+  protocol: string
+  connections: number
+  flows: number
+  hoursSeen: number
+  spread: number[]
+  firstSeen: string
+  lastSeen: string
+  denied?: boolean
+  deniedBy?: string
+  // The last time it was seen, it was denied.
+  blocked?: boolean
+  new?: boolean
+  rare?: boolean
+  probe?: boolean
+  note?: string
+  // Why a rule that allows it does not settle that it stays allowed, and the
+  // same where the policy leaves its direction alone.
+  doubt?: string
+  doubtUntouched?: string
+  // The rules that allow it in each kind of policy; none where that kind
+  // cannot write it.
+  cilium?: TrafficRule[]
+  native?: TrafficRule[]
+  selected: boolean
+}
+
+export interface TrafficPolicyOn {
+  kind: NetworkPolicyKind
+  name: string
+  scope: 'namespace' | 'cluster'
+  selector: string
+  ingressRules: number
+  egressRules: number
+  defaultDeny: '' | 'ingress' | 'egress' | 'both'
+  createdBy: string
+  maybe?: boolean
+}
+
+export interface TrafficProposal {
+  namespace: string
+  kind: string
+  name: string
+  selector: Record<string, string>
+  from: string
+  to: string
+  source: 'hubble' | 'agent' | 'none'
+  cilium: boolean
+  policies: TrafficPolicyOn[]
+  hours: { hour: string; state: 'missing' | 'full' | 'quiet' | 'traffic'; flows: number }[]
+  hoursRecorded: number
+  hoursTotal: number
+  connections: number
+  peers: number
+  podsSeen: number
+  spreadHours: number
+  rows: TrafficRow[]
+}
+
+export type TrafficRange = '24h' | '3d' | '7d'
+
+export const trafficPolicyApi = {
+  workloads: (namespace: string): Promise<{ kind: string; name: string }[]> =>
+    api.get('/network-policy-proposal/workloads', { params: { namespace } }).then((r) => r.data),
+  propose: (namespace: string, kind: string, name: string, range: TrafficRange): Promise<TrafficProposal> =>
+    api.get('/network-policy-proposal', { params: { namespace, kind, name, range } }).then((r) => r.data),
+}
+
 export interface QuarantinedPod {
   namespace: string
   pod: string

@@ -39,8 +39,11 @@ export const BUILDER_ANNOTATION = 'sentinel.io/builder'
 export const HTTP_METHODS = ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'HEAD']
 export const PROTOCOLS = ['TCP', 'UDP', 'SCTP']
 export const ENTITIES = [
-  'world', 'cluster', 'host', 'remote-node', 'all', 'init', 'health', 'unmanaged',
+  'world', 'cluster', 'host', 'remote-node', 'kube-apiserver', 'ingress', 'all', 'init', 'health', 'unmanaged',
 ]
+// Written on a policy proposed from traffic: the stretch of traffic it was
+// proposed from, as two instants with a slash between.
+export const FROM_TRAFFIC_ANNOTATION = 'sentinel.io/from-traffic'
 
 export interface LabelPair {
   key: string
@@ -111,6 +114,16 @@ export interface CNPFormInput {
   // form produced when it could only express one.
   ingress: CNPSection
   egress: CNPSection
+  // The stretch of traffic the policy was proposed from, where it was.
+  fromTraffic?: string
+}
+
+/** The annotations a form writes: its own mark, and where the policy came from. */
+export function formAnnotations(fromTraffic?: string): Record<string, string> {
+  return {
+    [BUILDER_ANNOTATION]: 'true',
+    ...(fromTraffic ? { [FROM_TRAFFIC_ANNOTATION]: fromTraffic } : {}),
+  }
 }
 
 /** The two sections, paired with the direction each one writes. */
@@ -501,7 +514,7 @@ export function cnpFormToYaml(input: CNPFormInput): string {
     metadata: {
       name: input.name.trim(),
       ...(clusterWide ? {} : { namespace: input.namespace.trim() }),
-      annotations: { [BUILDER_ANNOTATION]: 'true' },
+      annotations: formAnnotations(input.fromTraffic),
     },
     spec,
   }, { noRefs: true, lineWidth: 120 })
@@ -587,6 +600,8 @@ export function tryParseCNPForm(rawYaml: string): CNPFormInput | null {
     ingress: parsed.ingress,
     egress: parsed.egress,
   }
+  const fromTraffic = doc.metadata?.annotations?.[FROM_TRAFFIC_ANNOTATION]
+  if (typeof fromTraffic === 'string') result.fromTraffic = fromTraffic
 
   // The invariant behind all of this: the form may only open a policy it can
   // reproduce, because saving regenerates the whole manifest — whatever the

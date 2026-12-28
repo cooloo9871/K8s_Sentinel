@@ -442,6 +442,17 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 		// ones last read. A denial nothing explains has them read again.
 		attributed = f.PolicyName != "" || named() || (s.rereadAttribution() && named())
 	}
+	// What each pod belongs to, asked while the pod is there: the flow agents
+	// give an address and no more, and the pod may be gone when this is read.
+	if (f.SrcPod != "" && f.SrcOwner == "") || (f.DstPod != "" && f.DstOwner == "") {
+		owners := s.CachedPodWorkloads(context.Background())
+		if w, ok := owners[f.SrcNs+"/"+f.SrcPod]; ok && f.SrcOwner == "" {
+			f.SrcOwner = w.Kind + "/" + w.Name
+		}
+		if w, ok := owners[f.DstNs+"/"+f.DstPod]; ok && f.DstOwner == "" {
+			f.DstOwner = w.Kind + "/" + w.Name
+		}
+	}
 
 	s.ciliumTopoMu.Lock()
 	entry := s.ciliumTopo[key]
@@ -451,6 +462,18 @@ func (s *Store) updateCiliumTopo(f CiliumFlow) {
 	entry.DstPod, entry.DstNs = f.DstPod, f.DstNs
 	entry.SrcIP, entry.DstIP = f.SrcIP, f.DstIP
 	entry.SrcIsWorld = f.SrcIsWorld
+	if f.SrcOwner != "" {
+		entry.SrcOwner = f.SrcOwner
+	}
+	if f.DstOwner != "" {
+		entry.DstOwner = f.DstOwner
+	}
+	if f.SrcEntity != "" {
+		entry.SrcEntity = f.SrcEntity
+	}
+	if f.DstEntity != "" {
+		entry.DstEntity = f.DstEntity
+	}
 	entry.Port, entry.Protocol = port, f.Protocol
 	entry.Verdict = f.Verdict
 	if f.Verdict == "dropped" {

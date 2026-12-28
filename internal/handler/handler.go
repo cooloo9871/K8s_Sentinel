@@ -179,6 +179,13 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/cilium/flows/stream", liveStream(cfg.Users, cfg.Roles, streamCiliumFlows(cfg.Store)))
 			r.Get("/api/cnp", bounded(listCNP(cfg.Store)))
 			r.Get("/api/cnp/{name}", bounded(getCNP(cfg.Store)))
+			// A policy proposed from traffic is for an account that could
+			// apply it: it reads the traffic and ends in a policy.
+			r.Group(func(r chi.Router) {
+				r.Use(need(auth.AreaNetwork, manage))
+				r.Get("/api/network-policy-proposal", bounded(proposeNetworkPolicy(cfg.Store)))
+				r.Get("/api/network-policy-proposal/workloads", bounded(listWorkloads(cfg.Store)))
+			})
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNetwork, manage), logGate)
 				r.Post("/api/cnp", applyCNP(cfg.Store))

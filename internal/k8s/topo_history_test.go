@@ -1,8 +1,13 @@
 package k8s
 
 import (
+	"compress/gzip"
+	"encoding/json"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -117,5 +122,124 @@ func TestTopoHistoryLeavesOutWhatEndedBeforeTheStretch(t *testing.T) {
 	got := counts(h.read(now.Add(-time.Hour), now))
 	if _, ok := got["early"]; ok || got["late"] != 1 {
 		t.Errorf("the last hour: %v, want only what was seen within it", got)
+	}
+}
+
+// Hour by hour: what was never written is told apart from an hour in which
+// nothing happened, and an hour that filled up is said to have.
+func TestTopoHistoryEachSaysWhatThereIsOfEachHour(t *testing.T) {
+	dir := t.TempDir()
+	h := newTopoHistory(dir)
+	t0 := time.Date(2026, 12, 3, 9, 10, 0, 0, time.UTC)
+	h.add(histEntry("a", "allowed"), t0)
+	h.flush(t0.Add(time.Minute), nil)
+	// Two hours later, with nothing kept of the hour between; still in memory.
+	h.add(histEntry("b", "allowed"), t0.Add(2*time.Hour))
+	// An hour that cannot be read to its end.
+	if err := os.WriteFile(h.path(t0.Add(-time.Hour)), []byte("not gzip"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// And one that took all it could.
+	full := make([]CiliumTopoEntry, topoHistoryMaxEntries)
+	for i := range full {
+		full[i] = histEntry("k"+strconv.Itoa(i), "allowed")
+	}
+	if err := h.write(t0.Add(-2*time.Hour), full); err != nil {
+		t.Fatal(err)
+	}
+
+	seen := map[string]time.Time{}
+	hours := h.each(t0.Add(-2*time.Hour), t0.Add(2*time.Hour+time.Minute), func(hour time.Time, e *CiliumTopoEntry) {
+		seen[e.Key] = hour
+	})
+	want := []TopoHour{
+		{Hour: t0.Add(-2 * time.Hour).Truncate(time.Hour), Recorded: true, Full: true},
+		{Hour: t0.Add(-time.Hour).Truncate(time.Hour)},
+		{Hour: t0.Truncate(time.Hour), Recorded: true},
+		{Hour: t0.Add(time.Hour).Truncate(time.Hour)},
+		{Hour: t0.Add(2 * time.Hour).Truncate(time.Hour), Recorded: true},
+	}
+	if !reflect.DeepEqual(hours, want) {
+		t.Errorf("hours\n got %+v\nwant %+v", hours, want)
+	}
+	if !seen["a"].Equal(want[2].Hour) || !seen["b"].Equal(want[4].Hour) || len(seen) != topoHistoryMaxEntries+2 {
+		t.Errorf("a in %v, b in %v, %d entries", seen["a"], seen["b"], len(seen))
+	}
+}
+
+// An hour as v0.98.0 wrote it, before owners and identities were kept, is
+// read as it is; and an hour written now is read by v0.98.0, which keeps the
+// fields it knows and passes over the rest.
+func TestTopoHistoryFilesAreReadAcrossVersions(t *testing.T) {
+	dir := t.TempDir()
+	h := newTopoHistory(dir)
+	hour := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+
+	// Byte for byte what v0.98.0 writes for one entry.
+	old := `[{"Key":"shop/web|shop/api|8080|TCP|allowed","SrcID":"shop/web","DstID":"shop/api","SrcPod":"web","SrcNs":"shop","DstPod":"api","DstNs":"shop","SrcIP":"","DstIP":"","SrcIsWorld":false,"Port":"8080","Protocol":"TCP","Verdict":"allowed","PolicyName":"","Direction":"","L7Type":"","HTTPMethod":"","HTTPURL":"","HTTPStatus":0,"DNSQuery":"","Count":4,"LastSeen":"2026-12-03T09:10:00Z","HealthProbe":false}]` + "\n"
+	f, err := os.Create(h.path(hour))
+	if err != nil {
+		t.Fatal(err)
+	}
+	zw := gzip.NewWriter(f)
+	zw.Write([]byte(old))
+	zw.Close()
+	f.Close()
+	var got []CiliumTopoEntry
+	h.each(hour, hour, func(_ time.Time, e *CiliumTopoEntry) { got = append(got, *e) })
+	if len(got) != 1 || got[0].Count != 4 || got[0].SrcPod != "web" || got[0].SrcOwner != "" || got[0].DstEntity != "" {
+		t.Fatalf("an hour of v0.98.0: %+v", got)
+	}
+	if read := h.read(hour, hour.Add(30*time.Minute)); len(read) != 1 || read[0].Count != 4 {
+		t.Errorf("the topology's own reader: %+v", read)
+	}
+
+	// What is written now, read into the entry v0.98.0 has.
+	e := histEntry("n", "allowed")
+	e.SrcOwner, e.DstOwner, e.DstEntity = "Deployment/web", "Deployment/api", "world"
+	next := hour.Add(time.Hour)
+	if err := h.write(next, []CiliumTopoEntry{e}); err != nil {
+		t.Fatal(err)
+	}
+	type v098 struct {
+		Key           string
+		SrcID, DstID  string
+		SrcPod, SrcNs string
+		DstPod, DstNs string
+		SrcIP, DstIP  string
+		SrcIsWorld    bool
+		Port          string
+		Protocol      string
+		Verdict       string
+		PolicyName    string
+		Direction     string
+		L7Type        string
+		HTTPMethod    string
+		HTTPURL       string
+		HTTPStatus    uint32
+		DNSQuery      string
+		Count         int
+		LastSeen      time.Time
+		HealthProbe   bool
+	}
+	rf, err := os.Open(h.path(next))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rf.Close()
+	zr, _ := gzip.NewReader(rf)
+	var before []v098
+	if err := json.NewDecoder(zr).Decode(&before); err != nil || len(before) != 1 || before[0].Key != "n" || before[0].DstPod != "api" {
+		t.Errorf("v0.98.0 reading an hour written now: %v %+v", err, before)
+	}
+}
+
+// An entry with no owner or identity costs nothing more on disk than before.
+func TestTopoHistoryWritesNoEmptyOwner(t *testing.T) {
+	raw, _ := json.Marshal(histEntry("a", "allowed"))
+	for _, field := range []string{"SrcOwner", "DstOwner", "SrcEntity", "DstEntity"} {
+		if strings.Contains(string(raw), field) {
+			t.Errorf("%s is written when empty: %s", field, raw)
+		}
 	}
 }

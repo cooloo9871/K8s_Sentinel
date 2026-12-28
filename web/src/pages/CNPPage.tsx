@@ -38,6 +38,9 @@ import {
 } from '../utils/npForm'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
+import { TrafficSteps } from '../components/TrafficSteps'
+import { formatTWShort } from '../utils/time'
+import type { FromTraffic } from '../utils/trafficPolicy'
 
 function DenyBadge({ deny }: { deny: CNPRecord['defaultDeny'] }) {
   if (!deny) return <span className="text-muted-foreground text-xs">—</span>
@@ -483,6 +486,9 @@ export function CNPPage() {
   const { pathname, search: routeSearch, state: routeState } = useLocation()
   // Arriving from a template: the YAML editor opens on the template's text.
   const templateYaml = (routeState as { templateYaml?: string } | null)?.templateYaml ?? ''
+  // Arriving from traffic: the form opens filled in with the rules that were
+  // ticked, in the kind they were proposed in.
+  const fromTraffic = (isAdmin && (routeState as { fromTraffic?: FromTraffic } | null)?.fromTraffic) || null
   const [searchParams] = useSearchParams()
   const isNew = !!useMatch('/policies/network/new')
   const openedNewRef = useRef('')
@@ -544,9 +550,10 @@ export function CNPPage() {
   const openCreate = (as: 'form' | 'yaml') => {
     setEditing(null)
     setMode(as)
-    setForm(emptyForm())
-    setNpForm(emptyNPForm())
-    setKind(kinds.cilium ? 'cilium' : 'kubernetes')
+    const filled = as === 'form' ? fromTraffic : null
+    setForm(filled?.cilium ?? emptyForm())
+    setNpForm(filled?.native ?? emptyNPForm())
+    setKind(filled?.kind ?? (kinds.cilium ? 'cilium' : 'kubernetes'))
     setYamlText(as === 'yaml' ? templateYaml : '')
     setYamlValid(true)
     setEditorOpen(true)
@@ -651,8 +658,10 @@ export function CNPPage() {
 
   // ── Editor view ──────────────────────────────────────────────────────────
   if (editorOpen) {
+    const proposed = !editing && usingForm ? fromTraffic : null
     return (
       <>
+        {proposed && <TrafficSteps step={4} />}
         <div className="mb-4 flex flex-wrap items-start justify-between gap-2">
           <div>
             <h4 className="text-xl font-semibold">
@@ -671,13 +680,32 @@ export function CNPPage() {
           </div>
         </div>
 
+        {proposed && (
+          <Card className="mb-4 py-3">
+            <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
+              <Badge variant="secondary" className="text-[10px]">From traffic</Badge>
+              <Badge variant="secondary" className="font-mono text-[10px]">{proposed.workload.kind}</Badge>
+              <span className="font-medium">{proposed.workload.namespace} / {proposed.workload.name}</span>
+              <span className="text-muted-foreground">{formatTWShort(proposed.from)} – {formatTWShort(proposed.to)}</span>
+              {proposed.blocked > 0 && (
+                <Badge className="bg-destructive/10 text-[10px] text-destructive">{proposed.blocked} would be blocked</Badge>
+              )}
+              {proposed.unknown > 0 && (
+                <Badge className="bg-amber-500/15 text-[10px] text-amber-700">{proposed.unknown} not known</Badge>
+              )}
+              <Button variant="outline" size="sm" className="ml-auto" onClick={() => navigate(-1)}>Preview</Button>
+            </CardContent>
+          </Card>
+        )}
         {usingForm ? (
           <div className="grid grid-cols-1 gap-6 xl:grid-cols-2">
             {/* Left: form */}
             <Card>
               <CardContent className="flex flex-col gap-5 p-6">
                 <Field label="Kind">
-                  <Select value={kind} onValueChange={v => setKind(v as NetworkPolicyKind)} disabled={!!editing}>
+                  {/* From traffic the kind was chosen with the rules: the other
+                      kind writes them differently, or cannot. */}
+                  <Select value={kind} onValueChange={v => setKind(v as NetworkPolicyKind)} disabled={!!editing || !!proposed}>
                     <SelectTrigger className="h-9 w-full"><SelectValue /></SelectTrigger>
                     <SelectContent>
                       <SelectGroup>
@@ -941,6 +969,7 @@ export function CNPPage() {
           {isAdmin && (
             <>
               <Button size="sm" onClick={() => navigate('/policies/network/new')}>+ New Policy</Button>
+              <Button size="sm" variant="outline" onClick={() => navigate('/policies/network/from-traffic')}>+ From Traffic</Button>
               <Button size="sm" variant="outline" onClick={() => navigate('/policies/network/new?mode=yaml')}>+ New YAML</Button>
             </>
           )}

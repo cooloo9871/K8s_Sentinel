@@ -101,6 +101,8 @@ func TestNamespacedRoutesRefuseOtherNamespaces(t *testing.T) {
 		{http.MethodPost, "/api/cnp", `{"rawYaml":"\tnot yaml"}`},
 		{http.MethodDelete, "/api/cnp/x?scope=cluster", ""},
 		{http.MethodDelete, "/api/cnp/x?namespace=team-b", ""},
+		{http.MethodGet, "/api/network-policy-proposal?namespace=team-b&kind=Deployment&name=x&range=7d", ""},
+		{http.MethodGet, "/api/network-policy-proposal/workloads?namespace=team-b", ""},
 		{http.MethodGet, "/api/pods/team-b/p/labels", ""},
 		{http.MethodPost, "/api/selector-preview", `{"namespace":"team-b"}`},
 		{http.MethodPost, "/api/selector-preview", `{}`},
