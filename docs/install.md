@@ -715,10 +715,13 @@ volumes:
 
 | | requests | limits |
 |---|---|---|
-| CPU | 200m | 500m |
-| Memory | 128Mi | 256Mi |
+| CPU | 200m | 2 |
+| Memory | 128Mi | 512Mi |
 
-> On larger clusters (more than 5 Tetragon pods) or with dense TracingPolicy rules, raise the CPU limit to around 750m.
+The requests are what Sentinel uses as installed: 45 MiB idle and up to 80 MiB in use, on a cluster of 1000 pods, and a fifth of a core. The limits are for the [Event Retention](features.md#settings) numbers at their maximum:
+
+- **Memory.** With every list full of ordinary events (about 500 bytes each) Sentinel was measured at 180 MiB. With every list full of the largest events the API server and Tetragon send (about 5 KiB each: an admission policy whose `messageExpression` gives its 5120 bytes, a file path of 4000) at 410 MiB; under a limit of 256Mi that had the Pod killed for its memory again and again (`CrashLoopBackOff`), on an `emptyDir` as on a PersistentVolume, until the events file was removed.
+- **CPU.** A new event costs work in proportion to the list it joins. With the lists full, 200 new events a second take more than one core: under 500m nearly half of them were dropped (the status page counts them as lost), and reading the Network Topology of 7 days took 12 seconds against 5.
 
 ---
 
