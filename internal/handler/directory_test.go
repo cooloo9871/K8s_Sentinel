@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,8 +29,10 @@ type fakeDirectory struct {
 	found    []string
 	// Run while a password is being checked.
 	checking func()
-	// It takes a connection and never answers.
-	hang bool
+	// It takes a connection and never answers. Tests of settings come from
+	// several requests at once, so this and what they were asked are guarded.
+	hang atomic.Bool
+	mu   sync.Mutex
 }
 
 const adPassword = "ad-password"
@@ -60,13 +64,15 @@ func (f *fakeDirectory) Check(ctx context.Context, u auth.DirectoryUser, passwor
 }
 
 func (f *fakeDirectory) Lookup(ctx context.Context, c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
+	f.mu.Lock()
 	f.tested = append(f.tested, c)
 	f.looked = append(f.looked, username)
+	f.mu.Unlock()
 	return f.lookup(ctx, username)
 }
 
 func (f *fakeDirectory) lookup(ctx context.Context, username string) (auth.DirectoryUser, bool, error) {
-	if f.hang {
+	if f.hang.Load() {
 		<-ctx.Done()
 		return auth.DirectoryUser{}, false, fmt.Errorf("%w: %v", auth.ErrDirectoryUnavailable, ctx.Err())
 	}

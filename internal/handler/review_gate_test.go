@@ -17,7 +17,7 @@ func TestAnAbandonedTestDoesNotKeepTheAdministratorFromChanges(t *testing.T) {
 	do(s.h, root, http.MethodPut, "/api/settings/directory", validDirectory)
 	srv := httptest.NewServer(s.h)
 	defer srv.Close()
-	s.ad.hang = true
+	s.ad.hang.Store(true)
 	for i := 0; i < 6; i++ {
 		ctx, cancel := context.WithTimeout(context.Background(), 200*time.Millisecond)
 		req, _ := http.NewRequestWithContext(ctx, http.MethodPost, srv.URL+"/api/settings/directory/test",
@@ -30,7 +30,7 @@ func TestAnAbandonedTestDoesNotKeepTheAdministratorFromChanges(t *testing.T) {
 		}
 		cancel()
 	}
-	s.ad.hang = false
+	s.ad.hang.Store(false)
 	// Each of them has let go by the time the server has seen its browser leave.
 	deadline := time.Now().Add(5 * time.Second)
 	for {
