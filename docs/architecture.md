@@ -265,7 +265,13 @@ as one, so the packet alone reads as allowed. `ListNodeIPMap` lists both kinds
 (`refusedPorts`) from the Services and their EndpointSlices, and `translate`
 leaves out every record to a node's address on such a port: to the first kind
 whatever the source, to the second where the source is outside the cluster,
-which is what that setting is about under every way kube-proxy can be run. For
+which is what that setting is about under every way kube-proxy can be run. The
+list is as old as the node map, half a minute at most, and a Service gets its
+first ready pod in between, so a record that itself shows the connection got
+through (a TCP flag beyond the opening's, or a translation) is kept whatever
+the list says. Wrong the other way, after the last ready pod is gone, the
+refusals are recorded as they look until the list is read again: preferred to
+leaving out a connection that worked. For
 the rest of the filter (a host firewall, a source range) one rule holds without
 asking which rule it was: a policy governs pods, so a drop with a pod at
 neither end is no policy's and is left out. What is left is a pod's connection

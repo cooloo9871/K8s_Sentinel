@@ -569,6 +569,87 @@ func TestRefusedPortsAreTheNodePortsWithNoPodBehindThem(t *testing.T) {
 	}
 }
 
+// The list of refused NodePorts is read every half minute, and a Service gets
+// its first ready pod in between: scaled up from none, or its one pod
+// restarted. kube-proxy forwards at once. A connection that was answered, or a
+// packet that was translated on to a pod, got through whatever the list says,
+// and is recorded from the first one. Back at no pod, what is refused is left
+// out again.
+func TestAConnectionThatWorkedIsRecordedWhateverTheListOfRefusedPortsSays(t *testing.T) {
+	ctx := context.Background()
+	ready := true
+	typed := k8sfake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Status: corev1.NodeStatus{Addresses: []corev1.NodeAddress{{Type: corev1.NodeInternalIP, Address: "10.0.0.5"}}}},
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "web", Namespace: "demo"}, Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort,
+			Ports: []corev1.ServicePort{{Port: 80, NodePort: 30182}, {Port: 81, NodePort: 30183, Protocol: corev1.ProtocolUDP}}}},
+	)
+	s := &Store{typed: typed}
+	slice := &discoveryv1.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{Name: "web-x", Namespace: "demo", Labels: map[string]string{discoveryv1.LabelServiceName: "web"}},
+		Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.1.1.9"}, Conditions: discoveryv1.EndpointConditions{Ready: &ready}}},
+	}
+	to := func(proto, port, flags uint32) *pbflow.Record {
+		r := tcpRecord(flags)
+		r.Network.SrcAddr, r.Network.DstAddr = v4(172, 20, 0, 8), v4(10, 0, 0, 5)
+		r.Transport.Protocol, r.Transport.DstPort = proto, port
+		return r
+	}
+	answered := to(6, 30182, tcpSYN|tcpACK)
+	translated := to(17, 30183, 0)
+	translated.Xlat = &pbflow.Xlat{SrcAddr: v4(10, 0, 0, 5), DstAddr: v4(10, 1, 1, 9), SrcPort: 40000, DstPort: 8081}
+	refusedTCP := to(6, 30182, 0)
+	refusedTCP.Packets, refusedTCP.PktDropPackets, refusedTCP.PktDropLatestDropCause, refusedTCP.PktDropLatestFlags = 0, 1, 11, tcpSYN
+	refusedUDP := to(17, 30183, 0)
+	// On its way to another node's address a pod's packet has its source
+	// rewritten to its own node's. That is a translation, and not one to a pod.
+	masqueraded := to(17, 30183, 0)
+	masqueraded.Network.SrcAddr = v4(10, 1, 0, 7)
+	masqueraded.Xlat = &pbflow.Xlat{SrcAddr: v4(10, 0, 0, 6), DstAddr: v4(10, 0, 0, 5), SrcPort: 40000, DstPort: 30183}
+	kept := func(nodes NodeIPMap, r *pbflow.Record) bool {
+		tr := newFlowTranslator()
+		tr.setCauses("10.0.0.5", map[string]uint32{"SKB_DROP_REASON_NETFILTER_DROP": 11})
+		_, ok := tr.translate(r, testIPs, nodes, time.Now())
+		return ok
+	}
+
+	none := s.ListNodeIPMap(ctx)
+	if !none.refusedPorts["TCP/30182"] || !none.refusedPorts["UDP/30183"] {
+		t.Fatalf("with no pod behind the Service its NodePorts are not refused: %v", none.refusedPorts)
+	}
+	if kept(none, refusedTCP) || kept(none, refusedUDP) || kept(none, masqueraded) {
+		t.Error("what a NodePort with no pod behind it refused was recorded")
+	}
+	// The first ready pod, and the list as it was read before.
+	if !kept(none, answered) {
+		t.Error("a connection to the NodePort that was answered is not recorded, by a list read before the pod was ready")
+	}
+	if !kept(none, translated) {
+		t.Error("UDP to the NodePort that was translated on to the pod is not recorded, by a list read before the pod was ready")
+	}
+
+	if _, err := typed.DiscoveryV1().EndpointSlices("demo").Create(ctx, slice, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	backed := s.ListNodeIPMap(ctx)
+	if len(backed.refusedPorts) != 0 {
+		t.Fatalf("with a ready pod behind the Service: refused %v", backed.refusedPorts)
+	}
+	if !kept(backed, answered) || !kept(backed, translated) || !kept(backed, refusedUDP) {
+		t.Error("traffic to a NodePort with a ready pod behind it is not recorded")
+	}
+
+	if err := typed.DiscoveryV1().EndpointSlices("demo").Delete(ctx, "web-x", metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	again := s.ListNodeIPMap(ctx)
+	if !again.refusedPorts["TCP/30182"] || !again.refusedPorts["UDP/30183"] {
+		t.Fatalf("back at no pod the NodePorts are not refused: %v", again.refusedPorts)
+	}
+	if kept(again, refusedTCP) || kept(again, refusedUDP) {
+		t.Error("back at no pod, what the NodePort refused was recorded")
+	}
+}
+
 // The agent also reports an address translation by itself, of a connection
 // whose packets it saw on no interface. An opening nobody answered, sent on
 // under the node's address, looked like traffic that way.

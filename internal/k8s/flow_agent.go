@@ -451,8 +451,14 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	// A NodePort kube-proxy refuses: nothing sent there got anywhere, and the
 	// drop the kernel reports of it reads like a policy's. The record of the
 	// packet and the record of its drop do not always come as one, so both
-	// are left out here.
-	if nodes.refuses(dst, f.Protocol, f.DstPort, srcInfo.Kind == "" && !ofCluster(src, nodes)) {
+	// are left out here. The list of those ports is half a minute old at
+	// most, and a Service may have got its first ready pod since: what the
+	// record itself shows got through (an answer, or the translation on to
+	// another address, which is not the rewriting of the source alone) is
+	// kept whatever the list says.
+	to := pbAddr(r.GetXlat().GetDstAddr())
+	through := r.GetFlags()&^(tcpSYN|tcpSYNExtras) != 0 || (to != "" && to != dst)
+	if !through && nodes.refuses(dst, f.Protocol, f.DstPort, srcInfo.Kind == "" && !ofCluster(src, nodes)) {
 		return CiliumFlow{}, false
 	}
 
