@@ -513,7 +513,7 @@ func TestAnOldEntryIsDescribed(t *testing.T) {
 func TestARoleInUseIsRecordedAsRefused(t *testing.T) {
 	s := newAuditServer(t)
 	s.do("POST", "/api/roles", map[string]any{"name": "racer", "permissions": map[string]string{"events": "view"}})
-	s.do("PUT", "/api/settings/directory", map[string]any{"enabled": false, "mappings": []map[string]string{{"group": "Racers", "role": "racer"}}})
+	s.do("PUT", "/api/settings/directory", map[string]any{"enabled": false, "mappings": []map[string]any{{"group": "Racers", "role": "racer", "wholeCluster": true}}})
 	_, e := s.as("root", "DELETE", "/api/roles/racer", nil)
 	if e == nil || e.Status != 409 || e.Name != "racer" || e.Reason != "1 Active Directory group has this role. Give it another role first." {
 		t.Errorf("a role in use: %+v", e)

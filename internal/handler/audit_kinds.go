@@ -114,6 +114,9 @@ var auditRoutes = map[string]auditSpec{
 	"POST /api/settings/directory/test":   {kindDirectory, verbTest, "Test Active Directory settings"},
 	"PUT /api/settings/ldap":              {kindLDAP, verbChange, "Set LDAP settings"},
 	"POST /api/settings/ldap/test":        {kindLDAP, verbTest, "Test LDAP settings"},
+
+	"POST /api/settings/directory/certificate": {kindDirectory, verbTest, "Get the Active Directory server's certificate"},
+	"POST /api/settings/ldap/certificate":      {kindLDAP, verbTest, "Get the LDAP server's certificate"},
 }
 
 // unauditedWrites is every route that is not a GET and changes nothing, with

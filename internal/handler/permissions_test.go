@@ -170,6 +170,9 @@ var routePerms = map[string][]perm{
 	"POST /api/settings/directory/test":    systemM,
 	"PUT /api/settings/ldap":               systemM,
 	"POST /api/settings/ldap/test":         systemM,
+
+	"POST /api/settings/directory/certificate": systemM,
+	"POST /api/settings/ldap/certificate":      systemM,
 }
 
 // probe is a handler tree with one account, "probe", whose role the test

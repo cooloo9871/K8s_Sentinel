@@ -170,7 +170,7 @@ func TestEveryDirectorySettingThatChangesIsInTheAuditLog(t *testing.T) {
 		"/api/settings/ldap": {
 			`{"enabled":true,"url":"ldaps://ldap2.example.test","bindDN":"cn=reader,dc=example,dc=test","bindPassword":"another-password","baseDN":"dc=example,dc=test",
 			  "userAttribute":"cn","userFilter":"(objectClass=inetOrgPerson)","groups":"memberOf","groupBaseDN":"ou=groups,dc=example,dc=test","tlsServerName":"ldap.example.test",
-			  "mappings":[{"group":"cn=admins,ou=groups,dc=example,dc=test","role":"admin","namespaces":[]},{"group":"cn=ops,ou=groups,dc=example,dc=test","role":"viewer","namespaces":["team-b"]}]}`,
+			  "mappings":[{"group":"cn=admins,ou=groups,dc=example,dc=test","role":"admin","namespaces":[],"wholeCluster":true},{"group":"cn=ops,ou=groups,dc=example,dc=test","role":"viewer","namespaces":["team-b"]}]}`,
 			[]string{
 				"bindPassword: (changed)",
 				"groupBaseDN: ∅ → ou=groups,dc=example,dc=test",

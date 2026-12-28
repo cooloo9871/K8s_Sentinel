@@ -113,9 +113,8 @@ func (c DirectoryConfig) withLDAPDefaults() DirectoryConfig {
 // incomplete.
 func (c DirectoryConfig) Validate() error {
 	if c.URL != "" {
-		u, err := url.Parse(c.URL)
-		if err != nil || u.Scheme != "ldaps" || u.Hostname() == "" {
-			return errors.New("the server URL must look like ldaps://dc.example.com (only ldaps is accepted)")
+		if _, err := serverURL(SourceDirectory, c.URL); err != nil {
+			return err
 		}
 	}
 	// A name with both in it is a DN that was mistyped: no account name has
@@ -134,9 +133,8 @@ var attributeName = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9-]*$`)
 // StartTLS: that is what an ldap:// URL means, and nothing is sent in the clear.
 func (c DirectoryConfig) validateLDAP() error {
 	if c.URL != "" {
-		u, err := url.Parse(c.URL)
-		if err != nil || (u.Scheme != "ldaps" && u.Scheme != "ldap") || u.Hostname() == "" {
-			return errors.New("the server URL must look like ldaps://ldap.example.com, or ldap://ldap.example.com for StartTLS")
+		if _, err := serverURL(SourceLDAP, c.URL); err != nil {
+			return err
 		}
 	}
 	if !attributeName.MatchString(c.UserAttribute) {
@@ -522,7 +520,7 @@ func dialLDAPS(ctx context.Context, c DirectoryConfig) (ldapConn, error) {
 		if err := secured.HandshakeContext(connecting); err != nil {
 			stop()
 			raw.Close()
-			return nil, err
+			return nil, certificateChanged(err, c)
 		}
 		conn = ldap.NewConn(secured, true)
 		conn.Start()
@@ -532,7 +530,7 @@ func dialLDAPS(ctx context.Context, c DirectoryConfig) (ldapConn, error) {
 		if err := conn.StartTLS(tc); err != nil {
 			stop()
 			conn.Close()
-			return nil, fmt.Errorf("StartTLS: %w", err)
+			return nil, fmt.Errorf("StartTLS: %w", certificateChanged(err, c))
 		}
 	}
 	raw.SetDeadline(time.Time{})

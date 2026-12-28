@@ -35,6 +35,16 @@ type fakeDirectory struct {
 	mu   sync.Mutex
 	// What it makes of settings that are saved or tested, when not the same.
 	settle func(auth.DirectoryConfig) (auth.DirectoryConfig, error)
+	// What its server presents, or why that could not be fetched, and the
+	// URLs it was fetched from.
+	certificate    auth.ServerCertificate
+	certificateErr error
+	fetched        []string
+}
+
+func (f *fakeDirectory) Certificate(_ context.Context, url string) (auth.ServerCertificate, error) {
+	f.fetched = append(f.fetched, url)
+	return f.certificate, f.certificateErr
 }
 
 func (f *fakeDirectory) Settle(_ context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error) {

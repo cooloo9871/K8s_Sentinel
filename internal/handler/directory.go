@@ -30,6 +30,9 @@ type Directory interface {
 	// Settle makes of settings the ones that are saved, or refuses them: see
 	// auth.Directory.Settle.
 	Settle(ctx context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error)
+	// Certificate is the certificate the server at a URL presents, and what
+	// trusting it would put in the settings: see auth.Directory.Certificate.
+	Certificate(ctx context.Context, url string) (auth.ServerCertificate, error)
 }
 
 // origin is one directory accounts can come from.
@@ -337,8 +340,44 @@ func refuseDirectoryAccount(w http.ResponseWriter, users *auth.UserStore, userna
 	return true
 }
 
-type directorySettingsResp struct {
+// directoryMapping is a mapping as it is read and sent. In the settings an
+// empty list of namespaces is the whole cluster; sent, it has to say so, or
+// a namespace that was meant and not ticked would give the group everything.
+type directoryMapping struct {
+	auth.DirectoryMapping
+	WholeCluster bool `json:"wholeCluster"`
+}
+
+// directorySettings is the settings as they are read and sent.
+type directorySettings struct {
 	auth.DirectoryConfig
+	Mappings []directoryMapping `json:"mappings"`
+}
+
+// config is the settings that were sent, or why their mappings are refused.
+func (s directorySettings) config() (auth.DirectoryConfig, error) {
+	c := s.DirectoryConfig
+	c.Mappings = make([]auth.DirectoryMapping, len(s.Mappings))
+	var err error
+	for i, m := range s.Mappings {
+		c.Mappings[i] = m.DirectoryMapping
+		some := false
+		for _, ns := range m.Namespaces {
+			some = some || strings.TrimSpace(ns) != ""
+		}
+		switch {
+		case err != nil:
+		case some && m.WholeCluster:
+			err = fmt.Errorf("the mapping %q is for the whole cluster and for namespaces: it is one or the other", strings.TrimSpace(m.Group))
+		case !some && !m.WholeCluster:
+			err = fmt.Errorf("the mapping %q has no namespace: tick at least one, or give it the whole cluster", strings.TrimSpace(m.Group))
+		}
+	}
+	return c, err
+}
+
+type directorySettingsResp struct {
+	directorySettings
 	// The password itself is never sent back.
 	BindPasswordSet bool `json:"bindPasswordSet"`
 }
@@ -346,13 +385,13 @@ type directorySettingsResp struct {
 func getDirectorySettings(store *auth.DirectoryStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		c := store.Get()
-		resp := directorySettingsResp{DirectoryConfig: c, BindPasswordSet: c.BindPassword != ""}
+		resp := directorySettingsResp{BindPasswordSet: c.BindPassword != ""}
+		resp.DirectoryConfig = c
 		resp.BindPassword = ""
-		if resp.Mappings == nil {
-			resp.Mappings = []auth.DirectoryMapping{}
-		}
-		for i := range resp.Mappings {
-			resp.Mappings[i].Namespaces = nonNil(resp.Mappings[i].Namespaces)
+		resp.Mappings = []directoryMapping{}
+		for _, m := range c.Mappings {
+			m.Namespaces = nonNil(m.Namespaces)
+			resp.Mappings = append(resp.Mappings, directoryMapping{m, len(m.Namespaces) == 0})
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -386,9 +425,14 @@ func cleanDirectoryConfig(c auth.DirectoryConfig, roles *auth.RoleStore) (auth.D
 
 func setDirectorySettings(store *auth.DirectoryStore, directory Directory, roles *auth.RoleStore, users *auth.UserStore) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var body auth.DirectoryConfig
-		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		var sent directorySettings
+		if err := json.NewDecoder(r.Body).Decode(&sent); err != nil {
 			writeError(w, http.StatusBadRequest, "bad request")
+			return
+		}
+		body, err := sent.config()
+		if err != nil {
+			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		// What is saved is what the directory makes of what was typed, and it
@@ -452,18 +496,21 @@ func setDirectorySettings(store *auth.DirectoryStore, directory Directory, roles
 func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
-			Config   auth.DirectoryConfig `json:"config"`
-			Username string               `json:"username"`
+			Config   directorySettings `json:"config"`
+			Username string            `json:"username"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "bad request")
 			return
 		}
+		c, err := body.Config.config()
 		// What was tried: the settings on the form and the account looked up.
-		tried := audit.Tree(body.Config).(map[string]any)
+		tried := audit.Tree(c).(map[string]any)
 		tried["username"] = body.Username
 		auditOf(r).now(tried)
-		c, err := store.WithSavedPassword(body.Config)
+		if err == nil {
+			c, err = store.WithSavedPassword(c)
+		}
 		if err == nil {
 			c.Enabled = true
 			err = store.Validate(c)
@@ -489,5 +536,34 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 		u.Groups = append([]auth.DirectoryGroup{}, u.Groups...)
 		u.Namespaces = nonNil(u.Namespaces)
 		writeJSON(w, http.StatusOK, map[string]any{"found": found, "account": u})
+	}
+}
+
+// directoryCertificate shows the certificate the server at a URL presents, for
+// the form to take as the one to trust. It saves nothing, and sends the
+// server nothing but a TLS handshake: see auth.Directory.Certificate. It
+// connects where a test of the settings connects, for whoever may run one.
+func directoryCertificate(directory Directory) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		var body struct {
+			URL string `json:"url"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			writeError(w, http.StatusBadRequest, "bad request")
+			return
+		}
+		url := strings.TrimSpace(body.URL)
+		auditOf(r).now(map[string]any{"url": url})
+		auditOf(r).reachesOut()
+		cert, err := directory.Certificate(r.Context(), url)
+		switch {
+		case auth.Unavailable(err) || errors.Is(err, auth.ErrNoCertificate):
+			writeError(w, http.StatusBadGateway, err.Error())
+		case err != nil:
+			writeError(w, http.StatusBadRequest, err.Error())
+		default:
+			cert.Names = nonNil(cert.Names)
+			writeJSON(w, http.StatusOK, cert)
+		}
 	}
 }
