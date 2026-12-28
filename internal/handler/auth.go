@@ -60,8 +60,10 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
-			// The name is now an account from somewhere else: another person's.
-			if claims.From != u.Source {
+			// The name is now an account from somewhere else, or one made
+			// after the session's was deleted, or its sessions were ended:
+			// another person's, as far as the session goes.
+			if claims.From != u.Source || claims.Session != u.Session {
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
@@ -142,19 +144,36 @@ func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directories orig
 		// A name that is a local account's is that account's alone: it is not
 		// tried against a directory, where another could answer to it.
 		if local, exists := users.Get(body.Username); !ok && !(exists && local.Source == "") {
-			o, status, why := directories.choose(users, body.Username)
-			refusal := "invalid credentials"
-			switch {
-			case o == nil:
-			case status == http.StatusOK:
-				action, source = "Sign in ("+o.name+")", o.source
-				u, status, refusal = directorySignIn(users, o, body.Username, body.Password, detail)
-			default:
-				// Whose name it is could not be settled, so the attempt is
-				// not recorded as an account of that directory's.
-				refusal = o.unreachable()
+			status, why, refusal := http.StatusUnauthorized, "", "invalid credentials"
+			// A directory answers a bind with a name and no password with
+			// success: without a password none of them is asked anything.
+			if body.Password != "" {
+				// Read before any directory's settings are: see directorySignIn.
+				epoch := users.DirectoryEpoch()
+				// Everything the directories are asked for this sign-in has
+				// this long, and ends when the browser has gone.
+				ctx, cancel := context.WithTimeout(r.Context(), auth.DirectoryTimeout)
+				var o *origin
+				var account *auth.DirectoryUser
+				o, account, status, why = directories.choose(ctx, users, body.Username)
+				switch {
+				case o == nil:
+				case status == http.StatusOK:
+					action, source = "Sign in ("+o.name+")", o.source
+					u, status, refusal = directorySignIn(ctx, users, o, account, epoch, body.Username, body.Password, detail)
+				default:
+					// Whose name it is could not be settled, so the attempt
+					// is not recorded as an account of that directory's.
+					refusal = o.unreachable()
+				}
+				cancel()
 			}
 			if status != http.StatusOK {
+				// A directory that could not be asked is no wrong guess: it
+				// is not one of the address's attempts.
+				if status == http.StatusServiceUnavailable {
+					limiter.Forgive(ip)
+				}
 				if why == "" {
 					why = refusal
 				}

@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"crypto/tls"
 	"crypto/x509"
 	"encoding/json"
@@ -16,7 +17,21 @@ import (
 	"sync"
 	"time"
 
+	ber "github.com/go-asn1-ber/asn1-ber"
 	"github.com/go-ldap/ldap/v3"
+)
+
+// What a directory server may send in one piece. The library would take two
+// gigabytes on a server's word, and the first piece is read before the
+// server has shown a certificate.
+func init() { ber.MaxPacketLengthBytes = 4 << 20 }
+
+var (
+	// How long a connection is given to be made, TLS and all.
+	connectTimeout = 10 * time.Second
+	// How long everything asked of the directories for one sign-in, or for
+	// one test, is given.
+	DirectoryTimeout = 20 * time.Second
 )
 
 // Where an account that is not a local one signs in: Active Directory, or a
@@ -67,6 +82,16 @@ type DirectoryConfig struct {
 	UserFilter string `json:"userFilter,omitempty"`
 	// One of the GroupsBy values.
 	Groups string `json:"groups,omitempty"`
+	// Where groups are read from. Empty is the base DN.
+	GroupBaseDN string `json:"groupBaseDN,omitempty"`
+}
+
+// groupBase is where the directory's groups are: no entry outside it is one.
+func (c DirectoryConfig) groupBase() string {
+	if c.GroupBaseDN != "" {
+		return c.GroupBaseDN
+	}
+	return c.BaseDN
 }
 
 // withLDAPDefaults fills in what suits OpenLDAP, 389 Directory Server and
@@ -116,6 +141,9 @@ func (c DirectoryConfig) validateLDAP() error {
 	if c.Groups != GroupsByMember && c.Groups != GroupsByMemberUID && c.Groups != GroupsByMemberOf {
 		return errors.New("groups are found by member, memberUid or memberOf")
 	}
+	if _, err := ldap.ParseDN(c.GroupBaseDN); err != nil {
+		return errors.New("the group base DN must be a DN, such as ou=groups,dc=example,dc=com")
+	}
 	return c.validate()
 }
 
@@ -146,17 +174,56 @@ func (c DirectoryConfig) validate() error {
 	return nil
 }
 
-// resolve returns the first mapping whose group is among the given ones.
+// resolve returns the first mapping whose group is among the given ones. A
+// mapping written as a DN is that one group and is compared with DNs alone;
+// one written as a name is compared with names alone, and is every group of
+// that name there is where groups are read from.
 func (c DirectoryConfig) resolve(groups []DirectoryGroup) (DirectoryMapping, bool) {
 	for _, m := range c.Mappings {
 		want := strings.TrimSpace(m.Group)
+		wantDN, err := ldap.ParseDN(want)
+		byDN := err == nil
 		for _, g := range groups {
-			if strings.EqualFold(want, g.Name) || strings.EqualFold(want, g.DN) || strings.EqualFold(want, g.cn()) {
+			if byDN {
+				if dn, err := ldap.ParseDN(g.DN); err == nil && wantDN.EqualFold(dn) {
+					return m, true
+				}
+				continue
+			}
+			if strings.EqualFold(want, g.Name) || strings.EqualFold(want, g.cn()) {
 				return m, true
 			}
 		}
 	}
 	return DirectoryMapping{}, false
+}
+
+// sameDN compares two DNs as DNs: spacing and case are not part of one.
+func sameDN(a, b string) bool {
+	x, errA := ldap.ParseDN(a)
+	y, errB := ldap.ParseDN(b)
+	return errA == nil && errB == nil && x.EqualFold(y)
+}
+
+// sameServer says whether two URLs are one server reached one way: the same
+// host, port and kind of TLS.
+func sameServer(a, b string) bool {
+	x, errA := url.Parse(a)
+	y, errB := url.Parse(b)
+	if errA != nil || errB != nil {
+		return false
+	}
+	return x.Scheme == y.Scheme && strings.EqualFold(x.Hostname(), y.Hostname()) && portOf(x) == portOf(y)
+}
+
+func portOf(u *url.URL) string {
+	switch {
+	case u.Port() != "":
+		return u.Port()
+	case u.Scheme == "ldaps":
+		return "636"
+	}
+	return "389"
 }
 
 // DirectoryStore keeps the settings of one directory.
@@ -224,12 +291,17 @@ func (s *DirectoryStore) Validate(c DirectoryConfig) error {
 }
 
 // WithSavedPassword fills in the saved bind password where none was given, as
-// a form does that never shows it.
-func (s *DirectoryStore) WithSavedPassword(c DirectoryConfig) DirectoryConfig {
-	if c.BindPassword == "" {
-		c.BindPassword = s.Get().BindPassword
+// a form does that never shows it. The saved password is the saved server's:
+// for another server it is typed, or whoever may change the settings could
+// have it sent wherever they like.
+func (s *DirectoryStore) WithSavedPassword(c DirectoryConfig) (DirectoryConfig, error) {
+	if saved := s.Get(); c.BindPassword == "" && saved.BindPassword != "" {
+		if !sameServer(saved.URL, c.URL) {
+			return c, errors.New("the bind password must be typed again for another server")
+		}
+		c.BindPassword = saved.BindPassword
 	}
-	return s.Complete(c)
+	return s.Complete(c), nil
 }
 
 // Save replaces the settings. An empty bind password keeps the saved one, and
@@ -239,7 +311,10 @@ func (s *DirectoryStore) Save(c DirectoryConfig) error {
 	if c.BindDN == "" {
 		c.BindPassword = ""
 	} else {
-		c = s.WithSavedPassword(c)
+		var err error
+		if c, err = s.WithSavedPassword(c); err != nil {
+			return err
+		}
 	}
 	c = s.Complete(c)
 	if err := s.Validate(c); err != nil {
@@ -272,6 +347,10 @@ var (
 	ErrDirectoryUnavailable = errors.New("Active Directory could not be reached")
 	// The same of an LDAP directory.
 	ErrLDAPUnavailable = errors.New("LDAP could not be reached")
+	// The account is there, and the groups it is in could not all be read. A
+	// list cut short could miss the mapping that was meant to decide, so the
+	// account is not let in on it. The directory answered: it is not down.
+	ErrDirectoryGroups = errors.New("the account is in more groups than can be read")
 )
 
 // Unavailable says whether a directory could not be asked, which is not an
@@ -286,11 +365,12 @@ type DirectoryGroup struct {
 	Name string `json:"name"`
 }
 
-// cn is the name AD's own tools show for the group, which is the start of its
-// DN and not always its sAMAccountName.
+// cn is the name the group's entry is known by: the cn its DN starts with.
+// It is what AD's own tools show, which is not always the sAMAccountName. An
+// entry can give itself further cn values; they are not its name.
 func (g DirectoryGroup) cn() string {
 	dn, err := ldap.ParseDN(g.DN)
-	if err != nil || len(dn.RDNs) == 0 || len(dn.RDNs[0].Attributes) == 0 {
+	if err != nil || len(dn.RDNs) == 0 || len(dn.RDNs[0].Attributes) != 1 || !strings.EqualFold(dn.RDNs[0].Attributes[0].Type, "cn") {
 		return ""
 	}
 	return dn.RDNs[0].Attributes[0].Value
@@ -306,6 +386,8 @@ type DirectoryUser struct {
 	Mapped     bool             `json:"mapped"`
 	Role       Role             `json:"role,omitempty"`
 	Namespaces []string         `json:"namespaces"`
+	// The settings it was found under: its password is checked under the same.
+	under *DirectoryConfig
 }
 
 // ldapConn is the part of an LDAP connection sign-in uses.
@@ -320,7 +402,7 @@ type ldapConn interface {
 // directory: which, is its store's to say.
 type Directory struct {
 	store *DirectoryStore
-	dial  func(DirectoryConfig) (ldapConn, error)
+	dial  func(context.Context, DirectoryConfig) (ldapConn, error)
 }
 
 func NewDirectory(store *DirectoryStore) *Directory {
@@ -331,7 +413,12 @@ func NewDirectory(store *DirectoryStore) *Directory {
 // the first byte on an ldaps:// URL, StartTLS on an ldap:// one. Nothing is
 // asked of the server before that, and a server that will not start TLS is
 // not spoken to.
-func dialLDAPS(c DirectoryConfig) (ldapConn, error) {
+//
+// Connecting, StartTLS and the handshake have connectTimeout between them,
+// whatever the server does or leaves undone. After that the connection lasts
+// as long as ctx does: when whoever asked has gone, or has waited as long as
+// they may, it is closed under whatever is still waiting on it.
+func dialLDAPS(ctx context.Context, c DirectoryConfig) (ldapConn, error) {
 	tc := &tls.Config{ServerName: c.TLSServerName, MinVersion: tls.VersionTLS12}
 	if c.CACert != "" {
 		tc.RootCAs = x509.NewCertPool()
@@ -344,19 +431,51 @@ func dialLDAPS(c DirectoryConfig) (ldapConn, error) {
 	if tc.ServerName == "" {
 		tc.ServerName = u.Hostname()
 	}
-	conn, err := ldap.DialURL(c.URL, ldap.DialWithTLSConfig(tc),
-		ldap.DialWithDialer(&net.Dialer{Timeout: 5 * time.Second}))
+	until := time.Now().Add(connectTimeout)
+	if d, ok := ctx.Deadline(); ok && d.Before(until) {
+		until = d
+	}
+	connecting, cancel := context.WithDeadline(ctx, until)
+	defer cancel()
+	raw, err := (&net.Dialer{}).DialContext(connecting, "tcp", net.JoinHostPort(u.Hostname(), portOf(u)))
 	if err != nil {
 		return nil, err
 	}
-	conn.SetTimeout(10 * time.Second)
-	if u.Scheme != "ldaps" {
+	stop := context.AfterFunc(ctx, func() { raw.Close() })
+	raw.SetDeadline(until)
+	var conn *ldap.Conn
+	if u.Scheme == "ldaps" {
+		secured := tls.Client(raw, tc)
+		if err := secured.HandshakeContext(connecting); err != nil {
+			stop()
+			raw.Close()
+			return nil, err
+		}
+		conn = ldap.NewConn(secured, true)
+		conn.Start()
+	} else {
+		conn = ldap.NewConn(raw, false)
+		conn.Start()
 		if err := conn.StartTLS(tc); err != nil {
+			stop()
 			conn.Close()
 			return nil, fmt.Errorf("StartTLS: %w", err)
 		}
 	}
-	return conn, nil
+	raw.SetDeadline(time.Time{})
+	conn.SetTimeout(10 * time.Second)
+	return heldConn{conn, stop}, nil
+}
+
+// heldConn is a connection that is closed when its context ends: see dialLDAPS.
+type heldConn struct {
+	*ldap.Conn
+	stop func() bool
+}
+
+func (c heldConn) Close() error {
+	c.stop()
+	return c.Conn.Close()
 }
 
 // unavailable is the error for a directory of this kind that cannot be asked.
@@ -378,8 +497,8 @@ func (d *Directory) find(conn ldapConn, c DirectoryConfig, username string) (Dir
 func (d *Directory) Enabled() bool { return d.store.Get().Enabled }
 
 // connect opens a connection bound as the bind account.
-func (d *Directory) connect(c DirectoryConfig) (ldapConn, error) {
-	conn, err := d.dial(c)
+func (d *Directory) connect(ctx context.Context, c DirectoryConfig) (ldapConn, error) {
+	conn, err := d.dial(ctx, c)
 	if err != nil {
 		return nil, fmt.Errorf("%w: %v", d.unavailable(), err)
 	}
@@ -417,14 +536,20 @@ func find(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, boo
 	}
 	e := res.Entries[0]
 	uac, _ := strconv.Atoi(e.GetAttributeValue("userAccountControl"))
+	username, ok, err := lowered(conn, c.BaseDN, func(name string) string {
+		return fmt.Sprintf("(&(objectCategory=person)(objectClass=user)(sAMAccountName=%s))", ldap.EscapeFilter(name))
+	}, e.GetAttributeValue("sAMAccountName"), e.DN)
+	if err != nil {
+		return DirectoryUser{}, false, fmt.Errorf("%w: searching for the account: %s", ErrDirectoryUnavailable, said(err))
+	}
+	if !ok {
+		return DirectoryUser{}, false, nil
+	}
 	u := DirectoryUser{
-		Username: strings.ToLower(e.GetAttributeValue("sAMAccountName")),
+		Username: username,
 		DN:       e.DN,
 		Disabled: uac&accountDisabled != 0,
 		Groups:   []DirectoryGroup{},
-	}
-	if u.Username == "" {
-		return DirectoryUser{}, false, nil
 	}
 	// LDAP_MATCHING_RULE_IN_CHAIN: every group the account is in, through
 	// however many groups. Paged: AD returns at most 1000 entries at a time,
@@ -442,6 +567,27 @@ func find(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, boo
 		u.Mapped, u.Role, u.Namespaces = true, m.Role, m.Namespaces
 	}
 	return u, true, nil
+}
+
+// lowered is the name an account has in Sentinel: the directory's own, in
+// lower case. Lower case can make one name of two that the directory keeps
+// apart, so the directory is asked whose the lowered name is. Only when it is
+// this same entry's is the entry an account; otherwise it would be let in as
+// somebody else. byName is the filter that finds an account by its name.
+func lowered(conn ldapConn, base string, byName func(string) string, name, dn string) (string, bool, error) {
+	low := strings.ToLower(name)
+	if low == "" || low == name {
+		return low, low != "", nil
+	}
+	res, err := conn.Search(ldap.NewSearchRequest(base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 2, 10, false,
+		byName(low), []string{"1.1"}, nil))
+	if ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return low, len(res.Entries) == 1 && sameDN(res.Entries[0].DN, dn), nil
 }
 
 // bindRefusals is what the code in AD's answer to a refused bind stands for.
@@ -491,50 +637,55 @@ func (d *Directory) refusesAccount(err error) bool {
 
 // Lookup tries the settings given, and with a username reports what that
 // account would get. It asks for nobody's password but the bind account's.
-func (d *Directory) Lookup(c DirectoryConfig, username string) (DirectoryUser, bool, error) {
-	conn, err := d.connect(c)
+func (d *Directory) Lookup(ctx context.Context, c DirectoryConfig, username string) (DirectoryUser, bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, DirectoryTimeout)
+	defer cancel()
+	conn, err := d.connect(ctx, c)
 	if err != nil {
 		return DirectoryUser{}, false, err
 	}
 	defer conn.Close()
-	return d.find(conn, c, username)
+	u, found, err := d.find(conn, c, username)
+	u.under = &c
+	return u, found, err
 }
 
-// Authenticate checks a name and password against AD and resolves what the
-// account's groups give it; an account in no mapped group comes back with
-// Mapped unset. The error is ErrDirectoryCredentials or
-// ErrDirectoryUnavailable; what AD said is wrapped in it for the log.
-func (d *Directory) Authenticate(username, password string) (DirectoryUser, error) {
+// Find is Lookup under the saved settings: the account a name is, for a
+// sign-in. A directory that is switched off has no accounts.
+func (d *Directory) Find(ctx context.Context, username string) (DirectoryUser, bool, error) {
 	c := d.store.Get()
+	if !c.Enabled {
+		return DirectoryUser{}, false, nil
+	}
+	return d.Lookup(ctx, c, username)
+}
+
+// Check checks the password of an account Find returned, under the settings
+// it was found under. The error is ErrDirectoryCredentials or that the
+// directory is unavailable; what the server said is wrapped in it for the log.
+func (d *Directory) Check(ctx context.Context, u DirectoryUser, password string) error {
 	// A directory answers a bind with a name and an empty password as an
 	// anonymous bind, with success. It must never get that far.
-	if !c.Enabled || password == "" {
-		return DirectoryUser{}, ErrDirectoryCredentials
+	if password == "" || u.under == nil || u.DN == "" {
+		return ErrDirectoryCredentials
 	}
-	conn, err := d.connect(c)
+	ctx, cancel := context.WithTimeout(ctx, DirectoryTimeout)
+	defer cancel()
+	// The password is checked on a connection of its own, so no search was
+	// ever made as the person signing in.
+	check, err := d.dial(ctx, *u.under)
 	if err != nil {
-		return DirectoryUser{}, err
-	}
-	defer conn.Close()
-	u, found, err := d.find(conn, c, username)
-	if err != nil {
-		return DirectoryUser{}, err
-	}
-	if !found {
-		return DirectoryUser{}, fmt.Errorf("%w: no such account", ErrDirectoryCredentials)
-	}
-	// The password is checked on a connection of its own, so the searches
-	// above were never made as the person signing in.
-	check, err := d.dial(c)
-	if err != nil {
-		return DirectoryUser{}, fmt.Errorf("%w: %v", d.unavailable(), err)
+		return fmt.Errorf("%w: %v", d.unavailable(), err)
 	}
 	defer check.Close()
-	if err := check.Bind(u.DN, password); err != nil {
-		if d.refusesAccount(err) {
-			return DirectoryUser{}, fmt.Errorf("%w: %s", ErrDirectoryCredentials, bindRefusal(err))
-		}
-		return DirectoryUser{}, fmt.Errorf("%w: %v", d.unavailable(), err)
+	err = check.Bind(u.DN, password)
+	switch {
+	case err == nil:
+		return nil
+	case ldap.IsErrorWithCode(err, ldap.LDAPResultInvalidCredentials):
+		return fmt.Errorf("%w: %s", ErrDirectoryCredentials, bindRefusal(err))
+	case d.refusesAccount(err):
+		return fmt.Errorf("%w: the server would not sign the account in, and did not say the password is wrong: %s", ErrDirectoryCredentials, said(err))
 	}
-	return u, nil
+	return fmt.Errorf("%w: %v", d.unavailable(), err)
 }

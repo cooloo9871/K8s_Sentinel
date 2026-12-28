@@ -209,7 +209,7 @@ var directoryFields = audit.Schema{
 	"baseDN": {Class: plain}, "mappings.group": {Class: plain}, "mappings.role": {Class: plain},
 	"mappings.namespaces": {Class: plain},
 	// What an LDAP directory adds.
-	"userAttribute": {Class: plain}, "userFilter": {Class: plain}, "groups": {Class: plain},
+	"userAttribute": {Class: plain}, "userFilter": {Class: plain}, "groups": {Class: plain}, "groupBaseDN": {Class: plain},
 	// A test names the account it looked up.
 	"username": {Class: plain},
 }
@@ -218,5 +218,5 @@ var directoryFields = audit.Schema{
 var userFields = audit.Schema{
 	"username": {Class: plain}, "passHash": {Class: secret, As: "password"}, "role": {Class: plain},
 	"namespaces": {Class: plain}, "mustChangePassword": {Class: plain}, "createdAt": {Class: omit},
-	"passwordChangedAt": {Class: omit}, "source": {Class: plain}, "assigned": {Class: plain},
+	"passwordChangedAt": {Class: omit}, "session": {Class: omit}, "source": {Class: plain}, "assigned": {Class: plain},
 }

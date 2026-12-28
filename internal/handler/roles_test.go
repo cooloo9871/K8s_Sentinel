@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -396,10 +397,14 @@ func TestAnAccountGivenARoleWhileItIsDeletedIsNotLeftOnAMissingRole(t *testing.T
 type everyoneIsThere struct{}
 
 func (everyoneIsThere) Enabled() bool { return true }
-func (everyoneIsThere) Authenticate(string, string) (auth.DirectoryUser, error) {
-	return auth.DirectoryUser{}, auth.ErrDirectoryCredentials
+func (everyoneIsThere) Find(_ context.Context, username string) (auth.DirectoryUser, bool, error) {
+	return auth.DirectoryUser{Username: username}, true, nil
 }
 
-func (everyoneIsThere) Lookup(_ auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
+func (everyoneIsThere) Check(context.Context, auth.DirectoryUser, string) error {
+	return auth.ErrDirectoryCredentials
+}
+
+func (everyoneIsThere) Lookup(_ context.Context, _ auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
 	return auth.DirectoryUser{Username: username}, true, nil
 }

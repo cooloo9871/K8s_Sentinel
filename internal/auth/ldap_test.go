@@ -1,6 +1,7 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -24,6 +25,7 @@ type fakeLDAP struct {
 	passwords map[string]string              // by DN
 	refuse    map[string]uint16              // by DN: the result code a bind gets
 	down      bool
+	sizeLimit int // the server's own, on a search that asks for everything
 	dials     int
 	searches  []string
 }
@@ -57,7 +59,7 @@ func newFakeLDAP() *fakeLDAP {
 	return f
 }
 
-func (f *fakeLDAP) dial(DirectoryConfig) (ldapConn, error) {
+func (f *fakeLDAP) dial(context.Context, DirectoryConfig) (ldapConn, error) {
 	f.dials++
 	if f.down {
 		return nil, errors.New("dial tcp: connection refused")
@@ -112,6 +114,10 @@ func (c *fakeLDAPConn) Search(req *ldap.SearchRequest) (*ldap.SearchResult, erro
 		if under && matches(filter, c.f.entries[dn]) {
 			res.Entries = append(res.Entries, ldap.NewEntry(dn, c.f.entries[dn]))
 		}
+	}
+	if limit := c.f.sizeLimit; req.SizeLimit == 0 && limit > 0 && len(res.Entries) > limit {
+		res.Entries = res.Entries[:limit]
+		return res, ldap.NewError(ldap.LDAPResultSizeLimitExceeded, errors.New("size limit exceeded"))
 	}
 	if req.SizeLimit > 0 && len(res.Entries) > req.SizeLimit {
 		return nil, ldap.NewError(ldap.LDAPResultSizeLimitExceeded, errors.New("size limit exceeded"))
@@ -233,14 +239,14 @@ func TestGroupsTheAccountListsAreReadAndFollowed(t *testing.T) {
 	cfg := ldapConfig()
 	cfg.Groups = GroupsByMemberOf
 	d, f := newTestLDAP(t, cfg)
-	// As OpenLDAP's memberof overlay keeps it: the direct group only. One the
-	// bind account cannot read is still a group, named by its DN.
+	// As OpenLDAP's memberof overlay keeps it: the direct group only. What
+	// the bind account cannot read as a group is not counted as one.
 	f.entries[person("ben")]["memberOf"] = []string{group("ops"), "cn=hidden,ou=elsewhere,dc=other,dc=test"}
 	f.entries[group("ops")]["memberOf"] = []string{group("admins")}
 	f.entries[group("admins")]["memberOf"] = []string{group("ops")}
 	u, err := d.Authenticate("ben", "ben-pw")
-	if err != nil || u.Role != RoleAdmin || !reflect.DeepEqual(names(u.Groups), []string{"admins", "hidden", "ops"}) {
-		t.Errorf("got %+v, %v; want ben as admin, in ops, admins and hidden", u, err)
+	if err != nil || u.Role != RoleAdmin || !reflect.DeepEqual(names(u.Groups), []string{"admins", "ops"}) {
+		t.Errorf("got %+v, %v; want ben as admin, in ops and admins", u, err)
 	}
 }
 
@@ -248,16 +254,31 @@ func TestAnAccountInMoreGroupsThanAreReadIsNotLetInOnPartOfThem(t *testing.T) {
 	d, f := newTestLDAP(t, ldapConfig())
 	for i := 0; i <= maxLDAPGroups; i++ {
 		cn := fmt.Sprintf("g%04d", i)
-		f.entries[group(cn)] = map[string][]string{"cn": {cn}, "member": {person("ben")}}
+		f.entries[group(cn)] = map[string][]string{"objectClass": {"groupOfNames"}, "cn": {cn}, "member": {person("ben")}}
 	}
-	if _, err := d.Authenticate("ben", "ben-pw"); !errors.Is(err, ErrLDAPUnavailable) || !strings.Contains(err.Error(), "more groups") {
+	// It is the directory's answer, not an outage.
+	if _, err := d.Authenticate("ben", "ben-pw"); !errors.Is(err, ErrDirectoryGroups) || Unavailable(err) || !strings.Contains(err.Error(), "1000") {
 		t.Errorf("err = %v, want a refusal that says the account is in more groups than are read", err)
+	}
+	// Nor is the server's own limit one.
+	d, f = newTestLDAP(t, ldapConfig())
+	f.sizeLimit = 2
+	for _, cn := range []string{"a", "b", "c"} {
+		f.entries[group(cn)] = map[string][]string{"objectClass": {"groupOfNames"}, "cn": {cn}, "member": {person("ben")}}
+	}
+	if _, err := d.Authenticate("ben", "ben-pw"); !errors.Is(err, ErrDirectoryGroups) || Unavailable(err) {
+		t.Errorf("past the server's size limit: err = %v", err)
 	}
 }
 
 func TestAnEmptyPasswordNeverReachesTheLDAPServer(t *testing.T) {
 	d, f := newTestLDAP(t, ldapConfig())
-	if _, err := d.Authenticate("amy", ""); !errors.Is(err, ErrDirectoryCredentials) {
+	amy, found, err := d.Find(context.Background(), "amy")
+	if err != nil || !found {
+		t.Fatalf("amy: %v, %v", found, err)
+	}
+	f.dials = 0
+	if err := d.Check(context.Background(), amy, ""); !errors.Is(err, ErrDirectoryCredentials) {
 		t.Errorf("err = %v, want invalid credentials", err)
 	}
 	if f.dials != 0 {
@@ -319,7 +340,7 @@ func TestANameWithASlashIsNoAccount(t *testing.T) {
 	if _, err := d.Authenticate("team/amy", "slash-pw"); !errors.Is(err, ErrDirectoryCredentials) {
 		t.Errorf("err = %v, want no such account", err)
 	}
-	if _, found, err := d.Lookup(d.store.Get(), "team/amy"); found || err != nil {
+	if _, found, err := d.Lookup(context.Background(), d.store.Get(), "team/amy"); found || err != nil {
 		t.Errorf("found = %v, %v; want not found", found, err)
 	}
 }
@@ -369,7 +390,7 @@ func TestLDAPTellsAWrongPasswordFromAServerThatIsNotThere(t *testing.T) {
 func TestAnAccountSwitchedOffIsShownSo(t *testing.T) {
 	d, f := newTestLDAP(t, ldapConfig())
 	f.entries[person("ben")]["nsAccountLock"] = []string{"TRUE"}
-	u, found, err := d.Lookup(d.store.Get(), "ben")
+	u, found, err := d.Lookup(context.Background(), d.store.Get(), "ben")
 	if err != nil || !found || !u.Disabled {
 		t.Errorf("got %+v, %v, %v; want ben found and disabled", u, found, err)
 	}

@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -41,6 +43,20 @@ type User struct {
 	// it here, by name, and stay until they are changed here. Unset, they are
 	// what its groups there gave it at its last sign-in.
 	Assigned bool `json:"assigned,omitempty"`
+	// Which sessions are the account's: those made while it had this value.
+	// An account made again under a name that was deleted has another, and so
+	// has a directory's account once its directory's settings are saved, so
+	// what ended a session has ended it for good. Empty on an account from
+	// before this field, whose sessions carry none either.
+	Session string `json:"session,omitempty"`
+}
+
+func newSession() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("auth: no random bytes: %v", err)
+	}
+	return hex.EncodeToString(b)
 }
 
 // MinPasswordLength is the shortest password accepted. Short enough not to
@@ -65,6 +81,9 @@ type UserStore struct {
 	// In-memory token blocklist: JTI → expiry time.
 	// Entries are pruned lazily on RevokeToken calls.
 	revokedTokens map[string]time.Time
+	// How many times a directory's settings have been saved: see
+	// DirectoryEpoch.
+	epoch uint64
 }
 
 func NewUserStore(path string) *UserStore {
@@ -233,27 +252,39 @@ func (s *UserStore) Create(username, password string, role Role, namespaces []st
 		Role:       role,
 		Namespaces: namespaces,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Session:    newSession(),
 	}
 	s.flush()
 	return nil
 }
 
+// DirectoryEpoch changes whenever a directory's settings are saved. A sign-in
+// reads it before it reads the settings and gives it back with what it
+// decided: decided under settings that have been replaced since, it is not
+// written.
+func (s *UserStore) DirectoryEpoch() uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epoch
+}
+
 // PutDirectoryUser records a directory's account that signed in by one of its
 // groups: made on the first sign-in, and given what the groups say on every
 // one. An account that was given its role by name keeps it. A local account
-// of that name, or another directory's, is left alone, and false is returned.
-func (s *UserStore) PutDirectoryUser(source, username string, role Role, namespaces []string) bool {
+// of that name, or another directory's, is left alone, and false is returned;
+// and so it is when a directory's settings were saved since epoch was read.
+func (s *UserStore) PutDirectoryUser(source string, epoch uint64, username string, role Role, namespaces []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, exists := s.users[username]
-	if exists && u.Source != source {
+	if epoch != s.epoch || exists && u.Source != source {
 		return false
 	}
 	if exists && u.Assigned {
 		return true
 	}
 	if !exists {
-		u = User{Username: username, Source: source, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+		u = User{Username: username, Source: source, CreatedAt: time.Now().UTC().Format(time.RFC3339), Session: newSession()}
 	}
 	u.Role, u.Namespaces = role, namespaces
 	s.users[username] = u
@@ -276,6 +307,7 @@ func (s *UserStore) AddDirectoryUser(source, username string, role Role, namespa
 		Source:     source,
 		Assigned:   true,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Session:    newSession(),
 	}
 	s.flush()
 	return nil
@@ -283,10 +315,12 @@ func (s *UserStore) AddDirectoryUser(source, username string, role Role, namespa
 
 // EndDirectorySessions makes every account of one directory sign in again.
 // Those that came in by a group are dropped, to be decided afresh; those
-// given a role by name keep it.
+// given a role by name keep it. No session made before this is good again,
+// and no sign-in that was under way is written: see DirectoryEpoch.
 func (s *UserStore) EndDirectorySessions(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.epoch++
 	for name, u := range s.users {
 		if u.Source != source {
 			continue
@@ -295,7 +329,7 @@ func (s *UserStore) EndDirectorySessions(source string) {
 			delete(s.users, name)
 			continue
 		}
-		u.PasswordChangedAt = time.Now().Unix()
+		u.Session = newSession()
 		s.users[name] = u
 	}
 	s.flush()

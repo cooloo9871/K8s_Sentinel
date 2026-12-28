@@ -9,6 +9,7 @@ export function signInError(e: unknown): string {
   // Not checked because Sentinel is busy, which is not too many attempts.
   if (status === 429 && said.includes('under way')) return 'A sign-in from this address is under way. Try again in a moment.'
   if (status === 503 && said.includes('busy')) return 'K8s Sentinel is busy with sign-ins. Try again in a moment.'
+  if (status === 503 && said.includes('settings were changed')) return 'The sign-in settings were changed just now. Sign in again.'
   if (status === 429) return 'Too many attempts. Try again in a minute.'
   if (status === 403 && directory) return `This ${directory} account has not been given access to K8s Sentinel. Ask an administrator for it.`
   if (status === 503 && directory) return `${directory} could not be reached, so this account could not be checked. Local accounts still work.`

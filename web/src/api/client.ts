@@ -471,6 +471,8 @@ export interface DirectorySettings {
   userAttribute?: string
   userFilter?: string
   groups?: 'member' | 'memberUid' | 'memberOf'
+  // Where groups are read from; empty is the base DN.
+  groupBaseDN?: string
 }
 
 export interface DirectoryTestResult {

@@ -203,17 +203,24 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
                     value={form.userFilter ?? ''} disabled={!canManage} onChange={e => set({ userFilter: e.target.value })} />
                 </div>
               </div>
-              <div className="flex flex-col gap-1">
-                <Label htmlFor={`${kind}-groups`} className="text-xs">Groups</Label>
-                <Select value={form.groups ?? 'member'} disabled={!canManage}
-                  onValueChange={groups => set({ groups: groups as DirectorySettings['groups'] })}>
-                  <SelectTrigger id={`${kind}-groups`} className="h-8 w-full text-sm"><SelectValue /></SelectTrigger>
-                  <SelectContent>
-                    <SelectGroup>
-                      {GROUPS_BY.map(g => <SelectItem key={g.value} value={g.value}>{g.label}</SelectItem>)}
-                    </SelectGroup>
-                  </SelectContent>
-                </Select>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-groups`} className="text-xs">Groups</Label>
+                  <Select value={form.groups ?? 'member'} disabled={!canManage}
+                    onValueChange={groups => set({ groups: groups as DirectorySettings['groups'] })}>
+                    <SelectTrigger id={`${kind}-groups`} className="h-8 w-full text-sm"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {GROUPS_BY.map(g => <SelectItem key={g.value} value={g.value}>{g.label}</SelectItem>)}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-group-base-dn`} className="text-xs">Group base DN</Label>
+                  <Input id={`${kind}-group-base-dn`} className="h-8 font-mono text-sm" placeholder={form.baseDN}
+                    value={form.groupBaseDN ?? ''} disabled={!canManage} onChange={e => set({ groupBaseDN: e.target.value })} />
+                </div>
               </div>
             </CardContent>
           </Card>
@@ -301,7 +308,7 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
                     <div className="mt-2 flex flex-col gap-1">
                       <p>Account <span className="font-mono text-xs">{account.username}</span>{account.disabled && <span className="text-destructive"> is disabled in {name} and cannot sign in</span>}</p>
                       <p className="break-all font-mono text-xs text-muted-foreground">{account.dn}</p>
-                      <p>Groups: {account.groups.length === 0 ? 'none' : account.groups.map(g => g.name).join(', ')}</p>
+                      <p>Groups: {account.groups.length === 0 ? 'none' : account.groups.map(g => g.name || g.dn).join(', ')}</p>
                       {account.mapped ? (
                         <p>By its groups: role <strong>{account.role}</strong>, {account.namespaces.length === 0 ? 'whole cluster' : `namespaces ${account.namespaces.join(', ')}`}.</p>
                       ) : (

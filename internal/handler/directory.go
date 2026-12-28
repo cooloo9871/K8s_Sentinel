@@ -17,12 +17,15 @@ import (
 type Directory interface {
 	// Enabled reports whether accounts from the directory may sign in.
 	Enabled() bool
-	// Authenticate checks a name and a password. Its error is one of
-	// auth.ErrDirectoryCredentials, ErrDirectoryNoAccess and ErrDirectoryUnavailable.
-	Authenticate(username, password string) (auth.DirectoryUser, error)
+	// Find is the account a name is in the directory, as it is set up, and
+	// what its groups give it.
+	Find(ctx context.Context, username string) (auth.DirectoryUser, bool, error)
+	// Check checks the password of an account Find returned. Its error is
+	// auth.ErrDirectoryCredentials, or one that auth.Unavailable knows.
+	Check(ctx context.Context, u auth.DirectoryUser, password string) error
 	// Lookup tries the given settings, and with a username reports what that
 	// account would get.
-	Lookup(c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error)
+	Lookup(ctx context.Context, c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error)
 }
 
 // origin is one directory accounts can come from.
@@ -51,6 +54,9 @@ func (o *origin) noAccess() string {
 
 func (o *origin) unreachable() string { return o.name + " could not be reached" }
 
+// What a sign-in is told that was decided under settings saved over since.
+const settingsChanged = "The directory's settings were changed during the sign-in. Try again."
+
 const nameInTwoDirectories = "the name is an account in more than one directory; give the one that is meant a role by name on the Users page"
 
 // choose says which directory a name that is no local account's is checked
@@ -58,16 +64,20 @@ const nameInTwoDirectories = "the name is an account in more than one directory;
 //
 //   - A name Sentinel has an account for is checked against that account's
 //     directory and no other, whatever the others answer and whether or not
-//     they can be reached.
+//     they can be reached. So is another form of that name (EXAMPLE\alice,
+//     alice@example.com) once the account's own directory has said whose it
+//     is.
 //   - A name it has no account for is let through only when every directory
 //     that is switched on has answered and exactly one of them has it. One
 //     that cannot be reached could have it, so the sign-in is refused; two
 //     that have it are two people, and neither is let in until an
 //     administrator gives one of them a role by name.
 //
-// No password is sent anywhere before that is settled. A nil origin with
-// status 401 is nobody's name; why is for the log, not the browser.
-func (ds origins) choose(users *auth.UserStore, typed string) (o *origin, status int, why string) {
+// No password is sent anywhere before that is settled. The account comes
+// back as the directory had it when it was asked, so it is not asked again.
+// A nil origin with status 401 is nobody's name; why is for the log, not the
+// browser.
+func (ds origins) choose(ctx context.Context, users *auth.UserStore, typed string) (o *origin, account *auth.DirectoryUser, status int, why string) {
 	var on []*origin
 	for i := range ds {
 		if ds[i].dir.Enabled() {
@@ -75,38 +85,67 @@ func (ds origins) choose(users *auth.UserStore, typed string) (o *origin, status
 		}
 	}
 	if len(on) == 0 {
-		return nil, http.StatusUnauthorized, ""
+		return nil, nil, http.StatusUnauthorized, ""
 	}
-	if u, ok := users.Get(typed); ok && u.Source != "" {
-		if o := ds.of(u.Source); o != nil && o.dir.Enabled() {
-			return o, http.StatusOK, ""
+	// Accounts are kept in lower case, and people type as they like.
+	for _, name := range []string{typed, strings.ToLower(strings.TrimSpace(typed))} {
+		if u, ok := users.Get(name); ok && u.Source != "" {
+			if o := ds.of(u.Source); o != nil && o.dir.Enabled() {
+				return o, nil, http.StatusOK, ""
+			}
+			return nil, nil, http.StatusUnauthorized, "its directory is switched off"
 		}
-		return nil, http.StatusUnauthorized, "its directory is switched off"
 	}
 	// With one directory there is no other to mistake the name for.
 	if len(on) == 1 {
-		return on[0], http.StatusOK, ""
+		return on[0], nil, http.StatusOK, ""
 	}
 	type hit struct {
-		o    *origin
-		name string
+		o       *origin
+		name    string
+		account *auth.DirectoryUser
 	}
 	var found []hit
-	look := func(o *origin, name string) (bool, error) {
-		du, ok, err := o.dir.Lookup(o.settings.Get(), name)
+	var down *origin
+	// look asks one directory. It reports whether that settles it: the name
+	// is the account Sentinel has from that directory.
+	look := func(o *origin, name string, first bool) (settled bool, err error) {
+		du, ok, err := o.dir.Find(ctx, name)
 		if err != nil {
 			log.Printf("auth: %s sign-in of %q failed: %v", o.name, typed, err)
 			return false, err
 		}
-		if ok {
-			found = append(found, hit{o, du.Username})
+		if !ok {
+			return false, nil
 		}
-		return ok, nil
+		h := hit{o: o, name: du.Username}
+		// What was found by the name as it was typed is who signs in. What
+		// was found by the name another directory gave is not: the person
+		// typed a name that directory does not answer to.
+		if first {
+			h.account = &du
+		}
+		found = append(found, h)
+		u, has := users.Get(du.Username)
+		return has && u.Source == o.source, nil
 	}
 	for _, o := range on {
-		if _, err := look(o, typed); err != nil {
-			return o, http.StatusServiceUnavailable, ""
+		settled, err := look(o, typed, true)
+		switch {
+		case auth.Unavailable(err):
+			if down == nil {
+				down = o
+			}
+		case err != nil:
+			// It is there and cannot be let in: why is in the log.
+			return nil, nil, http.StatusUnauthorized, ""
+		case settled:
+			h := found[len(found)-1]
+			return h.o, h.account, http.StatusOK, ""
 		}
+	}
+	if down != nil {
+		return down, nil, http.StatusServiceUnavailable, ""
 	}
 	// What was typed can be another form of a name: EXAMPLE\alice is alice,
 	// and alice may be somebody in the other directory.
@@ -116,24 +155,25 @@ func (ds origins) choose(users *auth.UserStore, typed string) (o *origin, status
 			if o == first.o {
 				continue
 			}
-			if _, err := look(o, first.name); err != nil {
-				return o, http.StatusServiceUnavailable, ""
+			settled, err := look(o, first.name, false)
+			switch {
+			case auth.Unavailable(err):
+				return o, nil, http.StatusServiceUnavailable, ""
+			case err != nil:
+				return nil, nil, http.StatusUnauthorized, ""
+			case settled:
+				h := found[len(found)-1]
+				return h.o, h.account, http.StatusOK, ""
 			}
-		}
-	}
-	// The one Sentinel already has an account for is the one that is meant.
-	for _, h := range found {
-		if u, ok := users.Get(h.name); ok && u.Source == h.o.source {
-			return h.o, http.StatusOK, ""
 		}
 	}
 	switch len(found) {
 	case 0:
-		return nil, http.StatusUnauthorized, ""
+		return nil, nil, http.StatusUnauthorized, ""
 	case 1:
-		return found[0].o, http.StatusOK, ""
+		return found[0].o, found[0].account, http.StatusOK, ""
 	}
-	return nil, http.StatusUnauthorized, nameInTwoDirectories
+	return nil, nil, http.StatusUnauthorized, nameInTwoDirectories
 }
 
 // directorySignIn signs a name and password in through a directory. A role
@@ -141,8 +181,26 @@ func (ds origins) choose(users *auth.UserStore, typed string) (o *origin, status
 // without one, the first group mapping it matches does; with neither it is
 // refused. On a refusal it returns the status and what to tell the browser;
 // why the directory refused goes to the log only.
-func directorySignIn(users *auth.UserStore, o *origin, username, password string, detail *auditRec) (auth.User, int, string) {
-	du, err := o.dir.Authenticate(username, password)
+//
+// account is the account when choose has asked the directory already. epoch
+// is auth.UserStore.DirectoryEpoch as it was before any settings were read:
+// what is decided here under settings that have been saved over since is not
+// written, and makes no session.
+func directorySignIn(ctx context.Context, users *auth.UserStore, o *origin, account *auth.DirectoryUser, epoch uint64, username, password string, detail *auditRec) (auth.User, int, string) {
+	var du auth.DirectoryUser
+	var err error
+	if account != nil {
+		du = *account
+	} else {
+		var found bool
+		du, found, err = o.dir.Find(ctx, username)
+		if err == nil && !found {
+			err = fmt.Errorf("%w: no such account", auth.ErrDirectoryCredentials)
+		}
+	}
+	if err == nil {
+		err = o.dir.Check(ctx, du, password)
+	}
 	switch {
 	case auth.Unavailable(err):
 		log.Printf("auth: %s sign-in of %q failed: %v", o.name, username, err)
@@ -166,6 +224,9 @@ func directorySignIn(users *auth.UserStore, o *origin, username, password string
 		return auth.User{}, http.StatusUnauthorized, "invalid credentials"
 	}
 	if exists && u.Assigned {
+		if users.DirectoryEpoch() != epoch {
+			return auth.User{}, http.StatusServiceUnavailable, settingsChanged
+		}
 		return u, http.StatusOK, ""
 	}
 	// From here the sign-in changes the account: what its groups give it now
@@ -181,8 +242,12 @@ func directorySignIn(users *auth.UserStore, o *origin, username, password string
 		log.Printf("auth: %s sign-in of %q refused: no role given by name and in no mapped group", o.name, username)
 		return auth.User{}, http.StatusForbidden, o.noAccess()
 	}
-	users.PutDirectoryUser(o.source, du.Username, du.Role, du.Namespaces)
-	u, _ = users.Get(du.Username)
+	if !users.PutDirectoryUser(o.source, epoch, du.Username, du.Role, du.Namespaces) {
+		return auth.User{}, http.StatusServiceUnavailable, settingsChanged
+	}
+	if u, exists = users.Get(du.Username); !exists {
+		return auth.User{}, http.StatusServiceUnavailable, settingsChanged
+	}
 	detail.now(u)
 	return u, http.StatusOK, ""
 }
@@ -207,7 +272,7 @@ func addDirectoryUser(w http.ResponseWriter, r *http.Request, users *auth.UserSt
 		http.Error(w, fmt.Sprintf("%s is not set up; do that under Settings, %s first", o.name, o.name), http.StatusBadRequest)
 		return
 	}
-	du, found, err := o.dir.Lookup(c, username)
+	du, found, err := o.dir.Lookup(r.Context(), c, username)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
@@ -271,6 +336,7 @@ func cleanDirectoryConfig(c auth.DirectoryConfig, roles *auth.RoleStore) (auth.D
 	c.BaseDN = strings.TrimSpace(c.BaseDN)
 	c.UserAttribute = strings.TrimSpace(c.UserAttribute)
 	c.UserFilter = strings.TrimSpace(c.UserFilter)
+	c.GroupBaseDN = strings.TrimSpace(c.GroupBaseDN)
 	for i, m := range c.Mappings {
 		m.Group = strings.TrimSpace(m.Group)
 		if _, ok := roles.Get(m.Role); !ok {
@@ -340,14 +406,19 @@ func testDirectorySettings(store *auth.DirectoryStore, directory Directory) http
 		tried := audit.Tree(body.Config).(map[string]any)
 		tried["username"] = body.Username
 		auditOf(r).now(tried)
-		c := store.WithSavedPassword(body.Config)
-		c.Enabled = true
-		if err := store.Validate(c); err != nil {
+		c, err := store.WithSavedPassword(body.Config)
+		if err == nil {
+			c.Enabled = true
+			err = store.Validate(c)
+		}
+		if err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
 		auditOf(r).reachesOut()
-		u, found, err := directory.Lookup(c, body.Username)
+		// Whoever asked and went away takes the test with them: see
+		// auth.Directory.Lookup.
+		u, found, err := directory.Lookup(r.Context(), c, body.Username)
 		if err != nil {
 			// It is the administrator asking, so the reason is the answer.
 			writeError(w, http.StatusBadGateway, err.Error())

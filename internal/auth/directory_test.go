@@ -1,15 +1,16 @@
 package auth
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
+	"strconv"
 	"strings"
 	"testing"
-	"time"
 
 	"github.com/go-ldap/ldap/v3"
 )
@@ -52,7 +53,7 @@ func newFakeAD() *fakeAD {
 	return f
 }
 
-func (f *fakeAD) dial(DirectoryConfig) (ldapConn, error) {
+func (f *fakeAD) dial(context.Context, DirectoryConfig) (ldapConn, error) {
 	if f.down {
 		return nil, errors.New("dial tcp: connection refused")
 	}
@@ -62,6 +63,22 @@ func (f *fakeAD) dial(DirectoryConfig) (ldapConn, error) {
 type fakeConn struct {
 	ad    *fakeAD
 	bound bool
+}
+
+// Authenticate is a sign-in as the handlers do it: the account is found, and
+// then its password is checked.
+func (d *Directory) Authenticate(username, password string) (DirectoryUser, error) {
+	u, found, err := d.Find(context.Background(), username)
+	if err == nil && !found {
+		err = fmt.Errorf("%w: no such account", ErrDirectoryCredentials)
+	}
+	if err == nil {
+		err = d.Check(context.Background(), u, password)
+	}
+	if err != nil {
+		return DirectoryUser{}, err
+	}
+	return u, nil
 }
 
 func refused(data string) error {
@@ -99,6 +116,7 @@ func (c *fakeConn) Bind(name, password string) error {
 
 var (
 	samFilter    = regexp.MustCompile(`\(sAMAccountName=([^)]*)\)`)
+	escapedByte  = regexp.MustCompile(`\\[0-9a-f]{2}`)
 	memberFilter = regexp.MustCompile(`\(member:1\.2\.840\.113556\.1\.4\.1941:=([^)]*)\)`)
 )
 
@@ -125,8 +143,13 @@ func (c *fakeConn) SearchWithPaging(req *ldap.SearchRequest, _ uint32) (*ldap.Se
 	if m == nil {
 		return res, nil
 	}
+	// What is not ASCII is escaped in a filter, a byte at a time.
+	typed := escapedByte.ReplaceAllStringFunc(m[1], func(e string) string {
+		b, _ := strconv.ParseUint(e[1:], 16, 8)
+		return string([]byte{byte(b)})
+	})
 	for _, p := range c.ad.people {
-		if strings.EqualFold(p.sam, m[1]) || strings.EqualFold(p.upn, m[1]) {
+		if strings.EqualFold(p.sam, typed) || strings.EqualFold(p.upn, typed) {
 			uac := "66048"
 			if p.disabled {
 				uac = "66050"
@@ -306,13 +329,13 @@ func TestNothingADSaysCarriesANUL(t *testing.T) {
 	d, _ := newTestDirectory(t, testConfig())
 	elsewhere := testConfig()
 	elsewhere.BaseDN = "DC=elsewhere,DC=test"
-	_, _, err := d.Lookup(elsewhere, "alice")
+	_, _, err := d.Lookup(context.Background(), elsewhere, "alice")
 	if err == nil || !strings.Contains(err.Error(), "Referral") || strings.ContainsRune(err.Error(), 0) {
 		t.Errorf("another domain's base DN: err = %q, want the referral and no NUL", err)
 	}
 	wrong := testConfig()
 	wrong.BindPassword = "not-it"
-	_, _, err = d.Lookup(wrong, "")
+	_, _, err = d.Lookup(context.Background(), wrong, "")
 	if err == nil || !strings.Contains(err.Error(), "wrong password") || strings.ContainsRune(err.Error(), 0) {
 		t.Errorf("a wrong bind password: err = %q, want it to say so and carry no NUL", err)
 	}
@@ -322,7 +345,12 @@ func TestNothingADSaysCarriesANUL(t *testing.T) {
 // success, which would sign anyone in as anyone.
 func TestAnEmptyPasswordNeverReachesAD(t *testing.T) {
 	d, ad := newTestDirectory(t, testConfig())
-	if _, err := d.Authenticate("alice", ""); !errors.Is(err, ErrDirectoryCredentials) {
+	alice, found, err := d.Find(context.Background(), "alice")
+	if err != nil || !found {
+		t.Fatalf("alice: %v, %v", found, err)
+	}
+	ad.binds = nil
+	if err := d.Check(context.Background(), alice, ""); !errors.Is(err, ErrDirectoryCredentials) {
 		t.Errorf("err = %v, want ErrDirectoryCredentials", err)
 	}
 	if len(ad.binds) != 0 {
@@ -366,7 +394,7 @@ func TestADisabledDirectorySignsNobodyIn(t *testing.T) {
 
 func TestLookupSaysWhatAPersonWouldGetWithoutTheirPassword(t *testing.T) {
 	d, _ := newTestDirectory(t, testConfig())
-	u, found, err := d.Lookup(testConfig(), "nina")
+	u, found, err := d.Lookup(context.Background(), testConfig(), "nina")
 	if err != nil || !found {
 		t.Fatalf("found = %v, err = %v", found, err)
 	}
@@ -374,17 +402,17 @@ func TestLookupSaysWhatAPersonWouldGetWithoutTheirPassword(t *testing.T) {
 		!reflect.DeepEqual(u.Groups, []DirectoryGroup{{DN: teamDN, Name: "TeamA"}}) {
 		t.Errorf("got %+v", u)
 	}
-	if u, _, _ := d.Lookup(testConfig(), "dan"); !u.Disabled {
+	if u, _, _ := d.Lookup(context.Background(), testConfig(), "dan"); !u.Disabled {
 		t.Error("dan is not reported as disabled")
 	}
-	if u, found, err := d.Lookup(testConfig(), "nora"); err != nil || !found || u.Mapped {
+	if u, found, err := d.Lookup(context.Background(), testConfig(), "nora"); err != nil || !found || u.Mapped {
 		t.Errorf("nora: %+v, %v, %v; want found and not mapped", u, found, err)
 	}
-	if _, found, err := d.Lookup(testConfig(), "nobody"); err != nil || found {
+	if _, found, err := d.Lookup(context.Background(), testConfig(), "nobody"); err != nil || found {
 		t.Errorf("nobody: found = %v, err = %v", found, err)
 	}
 	// With no name it is only the connection and the bind account that are tried.
-	if _, found, err := d.Lookup(testConfig(), ""); err != nil || found {
+	if _, found, err := d.Lookup(context.Background(), testConfig(), ""); err != nil || found {
 		t.Errorf("no name: found = %v, err = %v", found, err)
 	}
 }
@@ -483,7 +511,7 @@ func TestClearingTheBindAccountForgetsItsPassword(t *testing.T) {
 
 func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	if !users.PutDirectoryUser(SourceDirectory, "alice", RoleViewer, []string{"team-a"}) {
+	if !users.PutDirectoryUser(SourceDirectory, 0, "alice", RoleViewer, []string{"team-a"}) {
 		t.Fatal("not stored")
 	}
 	u, ok := users.Get("alice")
@@ -496,7 +524,7 @@ func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 		}
 	}
 	// The next sign-in brings what its groups give it now.
-	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, 0, "alice", RoleAdmin, nil)
 	if u, _ := users.Get("alice"); u.Role != RoleAdmin || len(u.Namespaces) != 0 {
 		t.Errorf("after the second sign-in: %+v", u)
 	}
@@ -504,7 +532,7 @@ func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 
 func TestADirectoryAccountNeverReplacesALocalOne(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	if users.PutDirectoryUser(SourceDirectory, "admin", RoleAdmin, nil) {
+	if users.PutDirectoryUser(SourceDirectory, 0, "admin", RoleAdmin, nil) {
 		t.Error("the local admin was replaced by a sign-in")
 	}
 	if err := users.AddDirectoryUser(SourceDirectory, "admin", RoleAdmin, nil); err == nil {
@@ -522,7 +550,7 @@ func TestARoleGivenByNameOutlastsWhatTheGroupsSay(t *testing.T) {
 	if err := users.AddDirectoryUser(SourceDirectory, "nora", RoleViewer, []string{"team-a"}); err != nil {
 		t.Fatal(err)
 	}
-	if !users.PutDirectoryUser(SourceDirectory, "nora", RoleAdmin, nil) {
+	if !users.PutDirectoryUser(SourceDirectory, 0, "nora", RoleAdmin, nil) {
 		t.Fatal("the sign-in was refused")
 	}
 	u, _ := users.Get("nora")
@@ -535,13 +563,13 @@ func TestARoleGivenByNameOutlastsWhatTheGroupsSay(t *testing.T) {
 // the account's own, or the next sign-in would undo it.
 func TestChangingAnADAccountsAccessMakesItItsOwn(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, 0, "alice", RoleAdmin, nil)
 	users.SetRole("alice", RoleViewer)
-	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, 0, "alice", RoleAdmin, nil)
 	if u, _ := users.Get("alice"); !u.Assigned || u.Role != RoleViewer {
 		t.Errorf("got %+v, want the viewer role it was given here", u)
 	}
-	users.PutDirectoryUser(SourceDirectory, "nina", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, 0, "nina", RoleAdmin, nil)
 	users.SetNamespaces("nina", []string{"team-a"})
 	if u, _ := users.Get("nina"); !u.Assigned {
 		t.Errorf("got %+v, want assigned", u)
@@ -557,20 +585,31 @@ func TestChangingAnADAccountsAccessMakesItItsOwn(t *testing.T) {
 // that came in by a group go, the others have to sign in again.
 func TestEndingDirectorySessionsKeepsAssignments(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, 0, "alice", RoleAdmin, nil)
 	if err := users.AddDirectoryUser(SourceDirectory, "nora", RoleViewer, nil); err != nil {
 		t.Fatal(err)
 	}
-	before := time.Now().Unix()
+	before, _ := users.Get("nora")
+	epoch := users.DirectoryEpoch()
 	users.EndDirectorySessions(SourceDirectory)
 	if _, ok := users.Get("alice"); ok {
 		t.Error("the account that came in by a group is still there")
 	}
 	nora, ok := users.Get("nora")
-	if !ok || nora.Role != RoleViewer || nora.PasswordChangedAt < before {
+	if !ok || nora.Role != RoleViewer || nora.Session == "" || nora.Session == before.Session {
 		t.Errorf("nora = %+v, %v; want kept, with its sessions ended", nora, ok)
 	}
-	if admin, _ := users.Get("admin"); admin.PasswordChangedAt != 0 {
+	if admin, _ := users.Get("admin"); admin.PasswordChangedAt != 0 || admin.Session != "" {
 		t.Error("a local account's sessions were ended")
+	}
+	// What a sign-in decided before that is not written after it.
+	if users.PutDirectoryUser(SourceDirectory, epoch, "alice", RoleAdmin, nil) {
+		t.Error("a sign-in from before the sessions were ended was written")
+	}
+	if _, ok := users.Get("alice"); ok {
+		t.Error("alice is an account again")
+	}
+	if !users.PutDirectoryUser(SourceDirectory, users.DirectoryEpoch(), "alice", RoleAdmin, nil) {
+		t.Error("a sign-in from after it was not written")
 	}
 }

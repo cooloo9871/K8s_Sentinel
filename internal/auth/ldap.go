@@ -15,6 +15,10 @@ const maxLDAPGroups = 1000
 
 var errTooManyGroups = errors.New("the account is in more groups than are read (1000)")
 
+// What an entry must be to be a group that lists its members by DN. An entry
+// of another kind that lists members is not one, whatever it is named.
+const groupsOfMembers = "(|(objectClass=groupOfNames)(objectClass=groupOfUniqueNames))"
+
 // findLDAP looks an account up by the user name attribute and reads the
 // groups it is in. A name that is two entries' is nobody's, and so is an
 // entry with several names, or with a name Sentinel cannot use.
@@ -23,9 +27,12 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	if name == "" {
 		return DirectoryUser{}, false, nil
 	}
+	byName := func(name string) string {
+		return fmt.Sprintf("(&%s(%s=%s))", c.UserFilter, c.UserAttribute, ldap.EscapeFilter(name))
+	}
 	res, err := conn.Search(ldap.NewSearchRequest(c.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 2, 10, false,
-		fmt.Sprintf("(&%s(%s=%s))", c.UserFilter, c.UserAttribute, ldap.EscapeFilter(name)),
-		[]string{c.UserAttribute, "nsAccountLock", "memberOf"}, nil))
+		byName(name),
+		[]string{c.UserAttribute, "uid", "nsAccountLock", "memberOf"}, nil))
 	// More than the two asked for is more than one.
 	if ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) {
 		return DirectoryUser{}, false, nil
@@ -43,8 +50,15 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	if len(names) != 1 || names[0] == "" || strings.Contains(names[0], "/") {
 		return DirectoryUser{}, false, nil
 	}
+	lowName, ok, err := lowered(conn, c.BaseDN, byName, names[0], e.DN)
+	if err != nil {
+		return DirectoryUser{}, false, fmt.Errorf("%w: searching for the account: %s", ErrLDAPUnavailable, said(err))
+	}
+	if !ok {
+		return DirectoryUser{}, false, nil
+	}
 	u := DirectoryUser{
-		Username: strings.ToLower(names[0]),
+		Username: lowName,
 		DN:       e.DN,
 		// How 389 Directory Server and FreeIPA mark an account switched off.
 		Disabled: strings.EqualFold(e.GetAttributeValue("nsAccountLock"), "true"),
@@ -52,12 +66,18 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	}
 	switch c.Groups {
 	case GroupsByMemberUID:
-		// Groups that list names have no way to list a group.
-		u.Groups, err = groupsNaming(conn, c, fmt.Sprintf("(memberUid=%s)", ldap.EscapeFilter(names[0])))
+		// Groups that list names list uids, whatever attribute people sign
+		// in by, and have no way to list a group.
+		if uids := e.GetAttributeValues("uid"); len(uids) > 0 {
+			u.Groups, err = groupsNaming(conn, c, "(&(objectClass=posixGroup)"+anyOf("memberUid", uids)+")")
+		}
 	case GroupsByMemberOf:
-		u.Groups, err = groupsListed(conn, e.GetAttributeValues("memberOf"))
+		u.Groups, err = groupsListed(conn, c, e.GetAttributeValues("memberOf"))
 	default:
 		u.Groups, err = groupsHolding(conn, c, e.DN)
+	}
+	if errors.Is(err, errTooManyGroups) || ldap.IsErrorWithCode(err, ldap.LDAPResultSizeLimitExceeded) || ldap.IsErrorWithCode(err, ldap.LDAPResultAdminLimitExceeded) {
+		return DirectoryUser{}, false, fmt.Errorf("%w: %s", ErrDirectoryGroups, said(err))
 	}
 	if err != nil {
 		return DirectoryUser{}, false, fmt.Errorf("%w: reading the account's groups: %s", ErrLDAPUnavailable, said(err))
@@ -68,16 +88,29 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	return u, true, nil
 }
 
-// groupsNaming is the groups under the base DN that match a filter.
+// anyOf is the filter for an attribute that has one of the values.
+func anyOf(attribute string, values []string) string {
+	var of strings.Builder
+	for _, v := range values {
+		of.WriteString("(" + attribute + "=" + ldap.EscapeFilter(v) + ")")
+	}
+	return "(|" + of.String() + ")"
+}
+
+// groupsNaming is the groups, where groups are read from, that match a
+// filter. A group is known by the cn its DN starts with: see
+// DirectoryGroup.cn.
 func groupsNaming(conn ldapConn, c DirectoryConfig, filter string) ([]DirectoryGroup, error) {
-	res, err := conn.SearchWithPaging(ldap.NewSearchRequest(c.BaseDN, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 10, false,
-		filter, []string{"cn"}, nil), 500)
+	res, err := conn.SearchWithPaging(ldap.NewSearchRequest(c.groupBase(), ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 10, false,
+		filter, []string{"1.1"}, nil), 500)
 	if err != nil {
 		return nil, err
 	}
 	groups := []DirectoryGroup{}
-	for _, g := range res.Entries {
-		groups = append(groups, DirectoryGroup{DN: g.DN, Name: g.GetAttributeValue("cn")})
+	for _, e := range res.Entries {
+		g := DirectoryGroup{DN: e.DN}
+		g.Name = g.cn()
+		groups = append(groups, g)
 	}
 	return groups, nil
 }
@@ -95,16 +128,12 @@ func groupsHolding(conn ldapConn, c DirectoryConfig, dn string) ([]DirectoryGrou
 		// A filter of every DN of a wide level would be refused for its size.
 		for len(level) > 0 {
 			n := min(len(level), 50)
-			var of strings.Builder
-			for _, member := range level[:n] {
-				esc := ldap.EscapeFilter(member)
-				of.WriteString("(member=" + esc + ")(uniqueMember=" + esc + ")")
-			}
-			level = level[n:]
-			found, err := groupsNaming(conn, c, "(|"+of.String()+")")
+			found, err := groupsNaming(conn, c, "(|(&(objectClass=groupOfNames)"+anyOf("member", level[:n])+
+				")(&(objectClass=groupOfUniqueNames)"+anyOf("uniqueMember", level[:n])+"))")
 			if err != nil {
 				return nil, err
 			}
+			level = level[n:]
 			for _, g := range found {
 				key := strings.ToLower(g.DN)
 				if seen[key] {
@@ -126,8 +155,14 @@ func groupsHolding(conn ldapConn, c DirectoryConfig, dn string) ([]DirectoryGrou
 // groupsListed is the groups an entry lists itself as a member of, and those
 // that these list, read one at a time. FreeIPA and 389 Directory Server list
 // the nested ones on the account already; OpenLDAP lists the direct ones.
-func groupsListed(conn ldapConn, listed []string) ([]DirectoryGroup, error) {
+// What is listed is a group when it is where groups are read from and the
+// bind account can read it as one: anything else is passed over.
+func groupsListed(conn ldapConn, c DirectoryConfig, listed []string) ([]DirectoryGroup, error) {
 	groups := []DirectoryGroup{}
+	base, err := ldap.ParseDN(c.groupBase())
+	if err != nil {
+		return groups, nil
+	}
 	seen := map[string]bool{}
 	for len(listed) > 0 {
 		dn := listed[0]
@@ -136,26 +171,28 @@ func groupsListed(conn ldapConn, listed []string) ([]DirectoryGroup, error) {
 		if seen[key] {
 			continue
 		}
-		if len(groups) == maxLDAPGroups {
+		if len(seen) == maxLDAPGroups {
 			return nil, errTooManyGroups
 		}
 		seen[key] = true
-		g := DirectoryGroup{DN: dn}
+		if parsed, err := ldap.ParseDN(dn); err != nil || !base.AncestorOfFold(parsed) {
+			continue
+		}
 		res, err := conn.Search(ldap.NewSearchRequest(dn, ldap.ScopeBaseObject, ldap.NeverDerefAliases, 1, 10, false,
-			"(objectClass=*)", []string{"cn", "memberOf"}, nil))
-		switch {
-		// A group the bind account may not read is still a group the account is in.
-		case ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) || ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights):
-		case err != nil:
+			groupsOfMembers, []string{"memberOf"}, nil))
+		if ldap.IsErrorWithCode(err, ldap.LDAPResultNoSuchObject) || ldap.IsErrorWithCode(err, ldap.LDAPResultInsufficientAccessRights) {
+			continue
+		}
+		if err != nil {
 			return nil, err
-		case len(res.Entries) == 1:
-			g.Name = res.Entries[0].GetAttributeValue("cn")
-			listed = append(listed, res.Entries[0].GetAttributeValues("memberOf")...)
 		}
-		if g.Name == "" {
-			g.Name = g.cn()
+		if len(res.Entries) != 1 {
+			continue
 		}
+		g := DirectoryGroup{DN: res.Entries[0].DN}
+		g.Name = g.cn()
 		groups = append(groups, g)
+		listed = append(listed, res.Entries[0].GetAttributeValues("memberOf")...)
 	}
 	return groups, nil
 }
