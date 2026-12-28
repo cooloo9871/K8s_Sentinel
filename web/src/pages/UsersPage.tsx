@@ -15,7 +15,7 @@ import { Checkbox } from '@/components/ui/checkbox'
 import {
   Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
-import { userApi, roleApi, settingsApi, namespaceApi, type UserRecord } from '../api/client'
+import { userApi, roleApi, settingsApi, namespaceApi, type UserRecord, type DirectoryKind, DIRECTORIES, directoryBadge } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
 import { formatTWDate } from '../utils/time'
@@ -97,9 +97,10 @@ export function UsersPage() {
   const [newUsername, setNewUsername] = useState('')
   const [newPassword, setNewPassword] = useState('')
   const [newRole, setNewRole] = useState('viewer')
-  // The new account is one from Active Directory: it is found there by name
-  // and has no password here.
-  const [newFromDirectory, setNewFromDirectory] = useState(false)
+  // The new account is one from a directory: it is found there by name and
+  // has no password here. Empty is a local account.
+  const [newSource, setNewSource] = useState<DirectoryKind | ''>('')
+  const newFromDirectory = newSource !== ''
   const [roles, setRoles] = useState<string[]>(BUILT_IN)
   const [newLimited, setNewLimited] = useState(false)
   const [newNamespaces, setNewNamespaces] = useState<string[]>([])
@@ -149,7 +150,7 @@ export function UsersPage() {
   // The one place the form closes, so the typed password never outlives it;
   // cancelling must not leave credentials sitting in component state.
   const closeForm = () => {
-    setNewUsername(''); setNewPassword(''); setNewRole('viewer'); setNewFromDirectory(false)
+    setNewUsername(''); setNewPassword(''); setNewRole('viewer'); setNewSource('')
     setNewLimited(false); setNewNamespaces([])
     navigate('/settings/users')
   }
@@ -168,9 +169,9 @@ export function UsersPage() {
     }
     setCreating(true)
     try {
-      if (newFromDirectory) {
-        await userApi.addFromDirectory(newUsername.trim(), newRole, newLimited ? newNamespaces : [])
-        toast.success(`Active Directory user "${newUsername.trim()}" added.`)
+      if (newSource) {
+        await userApi.addFromDirectory(newSource, newUsername.trim(), newRole, newLimited ? newNamespaces : [])
+        toast.success(`${DIRECTORIES[newSource].name} user "${newUsername.trim()}" added.`)
       } else {
         await userApi.create(newUsername.trim(), newPassword, newRole, newLimited ? newNamespaces : [])
         toast.success(`User "${newUsername.trim()}" created.`)
@@ -244,13 +245,15 @@ export function UsersPage() {
             <div className="flex flex-col gap-1">
               <Label className="text-xs">Account</Label>
               <div className="flex gap-2">
-                <Button size="sm" variant={!newFromDirectory ? 'default' : 'outline'} onClick={() => setNewFromDirectory(false)}>Local</Button>
-                <Button size="sm" variant={newFromDirectory ? 'default' : 'outline'} onClick={() => { setNewFromDirectory(true); setNewPassword('') }}>Active Directory</Button>
+                <Button size="sm" variant={!newFromDirectory ? 'default' : 'outline'} onClick={() => setNewSource('')}>Local</Button>
+                {(Object.keys(DIRECTORIES) as DirectoryKind[]).map(kind => (
+                  <Button key={kind} size="sm" variant={newSource === kind ? 'default' : 'outline'} onClick={() => { setNewSource(kind); setNewPassword('') }}>{DIRECTORIES[kind].name}</Button>
+                ))}
               </div>
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
-                <Label htmlFor="new-username" className="text-xs">{newFromDirectory ? 'Active Directory username' : 'Username'} <span className="text-destructive">*</span></Label>
+                <Label htmlFor="new-username" className="text-xs">{newSource ? `${DIRECTORIES[newSource].name} username` : 'Username'} <span className="text-destructive">*</span></Label>
                 <Input id="new-username" className="h-8 text-sm" value={newUsername} onChange={e => setNewUsername(e.target.value)} />
               </div>
               {!newFromDirectory && (
@@ -312,8 +315,8 @@ export function UsersPage() {
                   <TableCell className={`font-medium ${CELL_WRAP}`}>
                     <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
                       {u.username}
-                      {u.source === 'ad' && <Badge variant="outline" className="text-[10px]">AD</Badge>}
-                      {u.source === 'ad' && !u.assigned && <Badge variant="outline" className="text-[10px]">By group</Badge>}
+                      {directoryBadge(u.source) && <Badge variant="outline" className="text-[10px]">{directoryBadge(u.source)}</Badge>}
+                      {!!u.source && !u.assigned && <Badge variant="outline" className="text-[10px]">By group</Badge>}
                       {u.username === me?.username && <Badge variant="outline" className="text-[10px]">You</Badge>}
                     </div>
                   </TableCell>
@@ -330,7 +333,7 @@ export function UsersPage() {
                   <TableCell className="text-muted-foreground">{formatTWDate(u.createdAt)}</TableCell>
                   <TableCell className="text-right">
                     <RowActions>
-                      {(canManage || u.username === me?.username) && u.source !== 'ad' && (
+                      {(canManage || u.username === me?.username) && !u.source && (
                         <RowAction onClick={() => { setPwTarget(u.username); setNewPw('') }}>Change Password</RowAction>
                       )}
                       {canManage && u.username !== me?.username && (

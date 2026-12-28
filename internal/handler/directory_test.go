@@ -1,12 +1,15 @@
 package handler
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -21,30 +24,74 @@ type fakeDirectory struct {
 	err      error                         // answered to everything when set
 	asked    []string
 	tested   []auth.DirectoryConfig
+	off      bool
+	looked   []string
+	found    []string
+	// Run while a password is being checked.
+	checking func()
+	// It takes a connection and never answers. Tests of settings come from
+	// several requests at once, so this and what they were asked are guarded.
+	hang atomic.Bool
+	mu   sync.Mutex
+	// What it makes of settings that are saved or tested, when not the same.
+	settle func(auth.DirectoryConfig) (auth.DirectoryConfig, error)
+}
+
+func (f *fakeDirectory) Settle(_ context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error) {
+	if f.settle != nil {
+		return f.settle(c)
+	}
+	return c, nil
 }
 
 const adPassword = "ad-password"
 
-func (f *fakeDirectory) Enabled() bool { return true }
+func (f *fakeDirectory) Enabled() bool { return !f.off }
 
-func (f *fakeDirectory) Authenticate(username, password string) (auth.DirectoryUser, error) {
-	f.asked = append(f.asked, username)
-	if f.err != nil {
-		return auth.DirectoryUser{}, f.err
+// Find is an account as a sign-in asks for it; found counts them.
+func (f *fakeDirectory) Find(ctx context.Context, username string) (auth.DirectoryUser, bool, error) {
+	f.found = append(f.found, username)
+	if f.off {
+		return auth.DirectoryUser{}, false, nil
 	}
-	u, ok := f.accounts[username]
-	if !ok || password != adPassword {
-		return auth.DirectoryUser{}, auth.ErrDirectoryCredentials
-	}
-	return u, nil
+	return f.lookup(ctx, username)
 }
 
-func (f *fakeDirectory) Lookup(c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
+// Check is the one place a password is sent to: asked is whose.
+func (f *fakeDirectory) Check(ctx context.Context, u auth.DirectoryUser, password string) error {
+	f.asked = append(f.asked, u.Username)
+	if f.checking != nil {
+		f.checking()
+	}
+	if f.err != nil {
+		return f.err
+	}
+	if password != adPassword {
+		return auth.ErrDirectoryCredentials
+	}
+	return nil
+}
+
+func (f *fakeDirectory) Lookup(ctx context.Context, c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
+	f.mu.Lock()
 	f.tested = append(f.tested, c)
+	f.looked = append(f.looked, username)
+	f.mu.Unlock()
+	return f.lookup(ctx, username)
+}
+
+func (f *fakeDirectory) lookup(ctx context.Context, username string) (auth.DirectoryUser, bool, error) {
+	if f.hang.Load() {
+		<-ctx.Done()
+		return auth.DirectoryUser{}, false, fmt.Errorf("%w: %v", auth.ErrDirectoryUnavailable, ctx.Err())
+	}
 	if f.err != nil {
 		return auth.DirectoryUser{}, false, f.err
 	}
-	u, ok := f.accounts[strings.ToLower(username)]
+	u, ok := f.accounts[username]
+	if !ok {
+		u, ok = f.accounts[strings.ToLower(strings.TrimSpace(username))]
+	}
 	return u, ok, nil
 }
 
@@ -174,7 +221,7 @@ func TestAnADAccountCannotSignInAsALocalOne(t *testing.T) {
 			t.Errorf("%s: %d, want 401", typed, w.Code)
 		}
 	}
-	if len(s.ad.asked) != 1 || s.ad.asked[0] != `EXAMPLE\root` {
+	if len(s.ad.found) != 1 || s.ad.found[0] != `EXAMPLE\root` {
 		t.Errorf("AD was asked about %v; the local account's own name must not reach it", s.ad.asked)
 	}
 	if u, _ := s.users.Get("root"); u.Source != "" {

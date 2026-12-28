@@ -278,8 +278,8 @@ func csvSafe(v string) string {
 
 func auditCSVRows(e audit.Entry) [][]string {
 	account := "Local"
-	if e.Source == "ad" {
-		account = "Active Directory"
+	if e.Source != "" {
+		account = sourceName(e.Source)
 	}
 	local := func(at string) string {
 		t, err := time.Parse(time.RFC3339, at)

@@ -17,6 +17,11 @@ type Claims struct {
 	Namespaces []string `json:"-"`
 	// Where the account signs in, read from the account too.
 	Source string `json:"-"`
+	// Where the account signed in for this session. A session is that
+	// account's alone: one of the same name from elsewhere does not inherit it.
+	From string `json:"src,omitempty"`
+	// Which of the account's sessions it is one of: see User.Session.
+	Session string `json:"sid,omitempty"`
 	// What the account's role grants, resolved on every request too.
 	Perms Permissions `json:"-"`
 	jwt.RegisteredClaims
@@ -71,13 +76,21 @@ func SignToken(secret []byte, u User, expiry time.Duration) (string, error) {
 	if _, err := rand.Read(jti); err != nil {
 		return "", err
 	}
+	// A session is from after whatever ended the account's sessions last: see
+	// UserStore.EndDirectorySessions.
+	issued := time.Now()
+	if ended := time.Unix(u.PasswordChangedAt, 0); ended.After(issued) {
+		issued = ended
+	}
 	claims := Claims{
 		Username: u.Username,
 		Role:     u.Role,
+		From:     u.Source,
+		Session:  u.Session,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        fmt.Sprintf("%x", jti),
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			IssuedAt:  jwt.NewNumericDate(issued),
 		},
 	}
 	return jwt.NewWithClaims(jwt.SigningMethodHS256, claims).SignedString(secret)

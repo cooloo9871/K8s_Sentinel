@@ -31,10 +31,27 @@ describe('signInError', () => {
     expect(signInError({ response: { status: 403 }, message: 'cross-origin request refused' })).toContain('HTTP 403')
   })
 
+  it('says the same of an LDAP account, by its own name', () => {
+    const refused = { response: { status: 403 }, message: 'this LDAP account has not been given access to K8s Sentinel' }
+    expect(signInError(refused)).toBe('This LDAP account has not been given access to K8s Sentinel. Ask an administrator for it.')
+    const down = { response: { status: 503 }, message: 'LDAP could not be reached' }
+    expect(signInError(down)).toBe('LDAP could not be reached, so this account could not be checked. Local accounts still work.')
+  })
+
   it('says when Active Directory could not be reached', () => {
     const down = { response: { status: 503 }, message: 'Active Directory could not be reached' }
     expect(signInError(down)).toBe('Active Directory could not be reached, so this account could not be checked. Local accounts still work.')
     // A proxy in front can answer 503 too, and knows nothing of the directory.
     expect(signInError(answered(503))).toContain('HTTP 503')
+  })
+
+  it('says when the directory is not what its settings say, which is no outage', () => {
+    expect(signInError({ response: { status: 503 }, message: 'LDAP sign-in is set up wrongly: its group base DN was not found in the directory' }))
+      .toBe('LDAP sign-in is set up wrongly: its group base DN was not found. Ask an administrator.')
+  })
+
+  it('says when the directory settings were saved during the sign-in', () => {
+    expect(signInError({ response: { status: 503 }, message: "The directory's settings were changed during the sign-in. Try again." }))
+      .toBe('The sign-in settings were changed just now. Sign in again.')
   })
 })

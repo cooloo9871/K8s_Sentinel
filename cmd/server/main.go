@@ -217,6 +217,7 @@ func main() {
 		VulnGate:        vulnGate,
 		// Handler builds the directory itself from where its settings are kept.
 		DirectorySettings: auth.NewDirectoryStore(data("directory.json")),
+		LDAPSettings:      auth.NewLDAPStore(data("ldap.json")),
 		// Optional shared secret for the audit webhook. Unset keeps the endpoint
 		// open, matching apiserver configs written before the token existed.
 		AuditWebhookToken: os.Getenv("AUDIT_WEBHOOK_TOKEN"),

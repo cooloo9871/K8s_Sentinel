@@ -626,7 +626,31 @@ The domain controller's certificate carries its DNS name, not its address. If th
 
 One server URL is used, and one domain is searched: the one the base DN names. Sentinel does not try a second domain controller when the first is down, and does not follow a referral to another domain; a base DN the server is not the authority for is answered with the referral as an error. For several domain controllers, give a name that reaches whichever is up (a load balancer, or the domain's own DNS name where the certificate carries it). AD itself refuses to sign in an account that is in more than about a thousand groups.
 
-Keep a local account with the Admin role: it is how you sign in when the domain controller cannot be reached. The settings are in `directory.json` under the data directory, so on an `emptyDir` they are gone after a Pod restart, as the accounts are. To remove the saved bind password, switch sign-in with Active Directory off, clear the bind account and save: a bind account that is cleared takes its password with it.
+Keep a local account with the Admin role: it is how you sign in when the domain controller cannot be reached. The settings are in `directory.json` under the data directory, so on an `emptyDir` they are gone after a Pod restart, as the accounts are. To remove the saved bind password, switch sign-in with Active Directory off, clear the bind account and save: a bind account that is cleared takes its password with it. To point the settings at another server (another host, port or kind of encryption), or to change the CA certificate or the certificate name, type the bind password again: the saved one is not sent to a server other than the one it was saved for. Roles given to accounts by name are kept when the settings change, so look them over afterwards: in another directory the same name can be another person.
+
+## Sign-in with LDAP
+
+Optional as well, under **Settings → LDAP**, for a general LDAP directory (OpenLDAP, 389 Directory Server, FreeIPA); see [features.md](features.md#settings). It can be switched on beside Active Directory. What it needs from outside the cluster:
+
+| From | What |
+|---|---|
+| The network | The Sentinel pod reaches the LDAP server on **TCP 636** (LDAPS) or **TCP 389** (StartTLS). Nothing is sent unencrypted on either |
+| The directory's administrator | An account for Sentinel to read the directory with, by its DN (it needs to read and search the people and the groups, not their passwords), and the base DN both are under |
+| The directory's administrator | The certificate of the CA that issued the server's certificate, as PEM |
+
+Most directories need nothing else set: accounts are found by `uid` among entries of class `person`, and groups by the DNs they list in `member` or `uniqueMember`. That suits OpenLDAP with `groupOfNames` or `groupOfUniqueNames`, 389 Directory Server and FreeIPA (base DN `cn=accounts,dc=...`, or the whole suffix). For `posixGroup` groups choose **Members by name**. A group in **Group access** is kept as its DN: a name typed there is looked up when the settings are saved and must be exactly one group under the group base DN, so the directory has to answer for that save; set **Group base DN** to the branch the groups are in when a name is more than one group under the base DN. The certificate's name and the server URL work as for Active Directory, and so do the single server URL, the local account to keep, and the bind password, which is kept in `ldap.json`.
+
+When Active Directory and LDAP are both switched on and one of them cannot be reached, people who have signed in before are not affected unless theirs is the one that is down; a name Sentinel has not seen yet waits until both answer, unless it is typed as `EXAMPLE\name`, which only Active Directory can have: that sign-in goes through after the 10 seconds LDAP is given to say whether it has somebody of that name too.
+
+Three things about the directory itself are worth knowing:
+
+- A name that is two entries under the base DN is nobody, so whoever may add an entry there can keep an account from signing in by adding a second one of its name. Narrow **User filter** or the base DN to where only administrators write; the local administrator is not affected.
+- The directory's own password policy is the directory's: an account it has locked is refused, a password it has marked to be changed is accepted when the server accepts the bind, and wrong guesses on Sentinel's sign-in form count towards the directory's lockout (Sentinel limits them per address, not per account).
+- With **memberOf on the account**, what the account's entry lists is believed, for the groups under the group base DN that the bind account can read. Where people may write their own `memberOf`, use **Members by DN**.
+
+A **Group base DN** the directory does not have is refused when the settings are saved; if the branch is removed later, LDAP sign-ins fail saying that LDAP is set up wrongly, not that it cannot be reached.
+
+An upgrade from a version without LDAP needs nothing done: `directory.json` is read as before. A session of an Active Directory account that was open during the upgrade is ended once, and the person signs in again.
 
 ## Persistent storage
 
@@ -638,6 +662,7 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 |---|---|
 | `users.json` | Accounts and session settings |
 | `directory.json` | The **Settings → Active Directory** settings, with the bind account's password. Readable by Sentinel's user only |
+| `ldap.json` | The **Settings → LDAP** settings, likewise |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
 | `internal-networks.json` | The internal networks of **Settings → Internal Networks** |

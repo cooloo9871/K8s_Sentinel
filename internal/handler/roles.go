@@ -128,7 +128,7 @@ func onRole(roles *auth.RoleStore, role auth.Role, give func()) bool {
 	return true
 }
 
-func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *auth.DirectoryStore) http.HandlerFunc {
+func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directories origins) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := auth.Role(chi.URLParam(r, "name"))
 		// Said first: moving accounts and groups off it would not help.
@@ -155,19 +155,21 @@ func deleteRoleHandler(roles *auth.RoleStore, users *auth.UserStore, directory *
 		}
 		// Nor would whoever signs in through a group that is mapped to it,
 		// whether or not anyone has yet. A group may have several rows.
-		groups := map[string]bool{}
-		for _, m := range directory.Get().Mappings {
-			if m.Role == name {
-				groups[strings.ToLower(m.Group)] = true
+		for _, o := range directories {
+			groups := map[string]bool{}
+			for _, m := range o.settings.Get().Mappings {
+				if m.Role == name {
+					groups[strings.ToLower(m.Group)] = true
+				}
 			}
-		}
-		if n := len(groups); n > 0 {
-			msg := fmt.Sprintf("%d Active Directory groups have this role. Give them another role first.", n)
-			if n == 1 {
-				msg = "1 Active Directory group has this role. Give it another role first."
+			if n := len(groups); n > 0 {
+				msg := fmt.Sprintf("%d %s groups have this role. Give them another role first.", n, o.name)
+				if n == 1 {
+					msg = "1 " + o.name + " group has this role. Give it another role first."
+				}
+				writeError(w, http.StatusConflict, msg)
+				return
 			}
-			writeError(w, http.StatusConflict, msg)
-			return
 		}
 		auditRole(r, roles, name, (*auditRec).was)
 		if err := roles.Delete(name); err != nil {

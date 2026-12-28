@@ -667,6 +667,7 @@ func TestEveryAuditedFieldIsClassified(t *testing.T) {
 		{kindSession, "", auth.User{}},
 		{kindRole, "", auth.RoleDef{}},
 		{kindDirectory, "", auth.DirectoryConfig{}},
+		{kindLDAP, "", auth.DirectoryConfig{}},
 		{kindAlert, "", alert.AlertRule{}},
 		{kindSyslog, "", rsyslog.Config{}},
 		{kindRegistry, "", registry.Config{}},
@@ -856,7 +857,7 @@ func TestAuditOfWhatADirectorySignInGives(t *testing.T) {
 	}
 	s.ad.accounts["nina"] = auth.DirectoryUser{Username: "nina"}
 	s.signIn("nina", adPassword)
-	if e := last(); e.Status != 403 || e.Reason != directoryNoAccess {
+	if e := last(); e.Status != 403 || e.Reason != "this Active Directory account has not been given access to K8s Sentinel" {
 		t.Errorf("sign-in once in no mapped group: %+v", e)
 	}
 }

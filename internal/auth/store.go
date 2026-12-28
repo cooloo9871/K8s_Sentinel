@@ -1,6 +1,8 @@
 package auth
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"log"
@@ -33,13 +35,28 @@ type User struct {
 	// Unix seconds of the last password change. A session signed before it is
 	// no longer accepted, so resetting a password ends whoever was using it.
 	PasswordChangedAt int64 `json:"passwordChangedAt,omitempty"`
-	// SourceDirectory for an account that signs in through Active Directory.
-	// It has no password here. Empty is a local account.
+	// SourceDirectory for an account that signs in through Active Directory,
+	// SourceLDAP for one from the LDAP directory. It has no password here.
+	// Empty is a local account.
 	Source string `json:"source,omitempty"`
-	// For an account from Active Directory: its role and namespaces were
-	// given to it here, by name, and stay until they are changed here. Unset,
-	// they are what its AD groups gave it at its last sign-in.
+	// For an account from a directory: its role and namespaces were given to
+	// it here, by name, and stay until they are changed here. Unset, they are
+	// what its groups there gave it at its last sign-in.
 	Assigned bool `json:"assigned,omitempty"`
+	// Which sessions are the account's: those made while it had this value.
+	// An account made again under a name that was deleted has another, and so
+	// has a directory's account once its directory's settings are saved, so
+	// what ended a session has ended it for good. Empty on an account from
+	// before this field, whose sessions carry none either.
+	Session string `json:"session,omitempty"`
+}
+
+func newSession() string {
+	b := make([]byte, 8)
+	if _, err := rand.Read(b); err != nil {
+		log.Fatalf("auth: no random bytes: %v", err)
+	}
+	return hex.EncodeToString(b)
 }
 
 // MinPasswordLength is the shortest password accepted. Short enough not to
@@ -64,6 +81,9 @@ type UserStore struct {
 	// In-memory token blocklist: JTI → expiry time.
 	// Entries are pruned lazily on RevokeToken calls.
 	revokedTokens map[string]time.Time
+	// How many times each directory's settings have been saved: see
+	// DirectoryEpoch.
+	epochs map[string]uint64
 }
 
 func NewUserStore(path string) *UserStore {
@@ -190,7 +210,7 @@ func (s *UserStore) Authenticate(username, password string) (User, bool) {
 	u, ok := s.users[username]
 	s.mu.RUnlock()
 	// A directory account has no password here to check.
-	if !ok || u.Source == SourceDirectory {
+	if !ok || u.Source != "" {
 		// Always run bcrypt to prevent timing-based username enumeration.
 		bcrypt.CompareHashAndPassword(dummyHash, []byte(password))
 		return User{}, false
@@ -232,27 +252,39 @@ func (s *UserStore) Create(username, password string, role Role, namespaces []st
 		Role:       role,
 		Namespaces: namespaces,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Session:    newSession(),
 	}
 	s.flush()
 	return nil
 }
 
-// PutDirectoryUser records an AD account that signed in by one of its groups:
-// made on the first sign-in, and given what the groups say on every one. An
-// account that was given its role by name keeps it. A local account of that
-// name is left alone, and false is returned.
-func (s *UserStore) PutDirectoryUser(username string, role Role, namespaces []string) bool {
+// DirectoryEpoch changes whenever that directory's settings are saved. A
+// sign-in reads it before it reads the settings and gives it back with what it
+// decided: decided under settings that have been replaced since, it is not
+// written.
+func (s *UserStore) DirectoryEpoch(source string) uint64 {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.epochs[source]
+}
+
+// PutDirectoryUser records a directory's account that signed in by one of its
+// groups: made on the first sign-in, and given what the groups say on every
+// one. An account that was given its role by name keeps it. A local account
+// of that name, or another directory's, is left alone, and false is returned;
+// and so it is when the directory's settings were saved since epoch was read.
+func (s *UserStore) PutDirectoryUser(source string, epoch uint64, username string, role Role, namespaces []string) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	u, exists := s.users[username]
-	if exists && u.Source != SourceDirectory {
+	if epoch != s.epochs[source] || exists && u.Source != source {
 		return false
 	}
 	if exists && u.Assigned {
 		return true
 	}
 	if !exists {
-		u = User{Username: username, Source: SourceDirectory, CreatedAt: time.Now().UTC().Format(time.RFC3339)}
+		u = User{Username: username, Source: source, CreatedAt: time.Now().UTC().Format(time.RFC3339), Session: newSession()}
 	}
 	u.Role, u.Namespaces = role, namespaces
 	s.users[username] = u
@@ -260,9 +292,9 @@ func (s *UserStore) PutDirectoryUser(username string, role Role, namespaces []st
 	return true
 }
 
-// AddDirectoryUser gives an AD account a role and namespaces by name, before
-// it has ever signed in. The caller has found it in the directory.
-func (s *UserStore) AddDirectoryUser(username string, role Role, namespaces []string) error {
+// AddDirectoryUser gives a directory's account a role and namespaces by name,
+// before it has ever signed in. The caller has found it in the directory.
+func (s *UserStore) AddDirectoryUser(source, username string, role Role, namespaces []string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if _, exists := s.users[username]; exists {
@@ -272,29 +304,40 @@ func (s *UserStore) AddDirectoryUser(username string, role Role, namespaces []st
 		Username:   username,
 		Role:       role,
 		Namespaces: namespaces,
-		Source:     SourceDirectory,
+		Source:     source,
 		Assigned:   true,
 		CreatedAt:  time.Now().UTC().Format(time.RFC3339),
+		Session:    newSession(),
 	}
 	s.flush()
 	return nil
 }
 
-// EndDirectorySessions makes every AD account sign in again. Those that came
-// in by a group are dropped, to be decided afresh; those given a role by name
-// keep it.
-func (s *UserStore) EndDirectorySessions() {
+// EndDirectorySessions makes every account of one directory sign in again.
+// Those that came in by a group are dropped, to be decided afresh; those
+// given a role by name keep it. No session made before this is good again,
+// and no sign-in that was under way is written: see DirectoryEpoch.
+func (s *UserStore) EndDirectorySessions(source string) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.epochs == nil {
+		s.epochs = map[string]uint64{}
+	}
+	s.epochs[source]++
 	for name, u := range s.users {
-		if u.Source != SourceDirectory {
+		if u.Source != source {
 			continue
 		}
 		if !u.Assigned {
 			delete(s.users, name)
 			continue
 		}
-		u.PasswordChangedAt = time.Now().Unix()
+		u.Session = newSession()
+		// What a version before the session identifier goes by: rolled back
+		// to, it too takes no session made before this. It compares whole
+		// seconds, and a session made earlier in this one is from before:
+		// see SignToken for the sessions made later in it.
+		u.PasswordChangedAt = time.Now().Unix() + 1
 		s.users[name] = u
 	}
 	s.flush()
@@ -310,8 +353,8 @@ func (s *UserStore) SetNamespaces(username string, namespaces []string) bool {
 		return false
 	}
 	u.Namespaces = namespaces
-	// Set here, it is no longer what the account's AD groups say.
-	u.Assigned = u.Source == SourceDirectory
+	// Set here, it is no longer what the account's groups say.
+	u.Assigned = u.Source != ""
 	s.users[username] = u
 	s.flush()
 	return true
@@ -326,7 +369,7 @@ func (s *UserStore) SetRole(username string, role Role) bool {
 		return false
 	}
 	u.Role = role
-	u.Assigned = u.Source == SourceDirectory
+	u.Assigned = u.Source != ""
 	s.users[username] = u
 	s.flush()
 	return true

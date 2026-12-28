@@ -150,9 +150,19 @@ export interface AuthUser {
   // The namespaces the account is limited to; empty is the whole cluster.
   namespaces?: string[]
   mustChangePassword?: boolean
-  // 'ad' for an account that signs in through Active Directory.
+  // 'ad' for an account that signs in through Active Directory, 'ldap' for
+  // one from LDAP.
   source?: string
 }
+
+// The directories an account can be from, by what the server calls them.
+export type DirectoryKind = 'ad' | 'ldap'
+export const DIRECTORIES: Record<DirectoryKind, { name: string; badge: string; path: string }> = {
+  ad: { name: 'Active Directory', badge: 'AD', path: 'directory' },
+  ldap: { name: 'LDAP', badge: 'LDAP', path: 'ldap' },
+}
+// What marks an account, or an audit entry, as a directory's.
+export const directoryBadge = (source?: string) => DIRECTORIES[source as DirectoryKind]?.badge
 
 export const authApi = {
   login: (username: string, password: string): Promise<AuthUser> =>
@@ -168,9 +178,10 @@ export interface UserRecord {
   role: string
   namespaces: string[]
   createdAt: string
-  // 'ad' for an account from Active Directory; empty for a local one.
+  // 'ad' for an account from Active Directory, 'ldap' for one from LDAP;
+  // empty for a local one.
   source: string
-  // For an AD account: its role was given to it by name. Unset, it came in by
+  // For a directory's account: its role was given to it by name. Unset, it came in by
   // one of its groups and has what the group mapping gives.
   assigned: boolean
 }
@@ -180,10 +191,10 @@ export const userApi = {
     api.get('/users').then((r) => r.data),
   create: (username: string, password: string, role: string, namespaces: string[]): Promise<void> =>
     api.post('/users', { username, password, role, namespaces }),
-  // Gives an Active Directory account a role by name. The server looks the
-  // name up in the directory; no password is kept.
-  addFromDirectory: (username: string, role: string, namespaces: string[]): Promise<void> =>
-    api.post('/users', { username, source: 'ad', role, namespaces }),
+  // Gives a directory's account a role by name. The server looks the name up
+  // in the directory; no password is kept.
+  addFromDirectory: (source: DirectoryKind, username: string, role: string, namespaces: string[]): Promise<void> =>
+    api.post('/users', { username, source, role, namespaces }),
   setRole: (username: string, role: string): Promise<void> =>
     api.put(`/users/${encodeURIComponent(username)}/role`, { role }),
   setNamespaces: (username: string, namespaces: string[]): Promise<void> =>
@@ -365,7 +376,7 @@ export interface AuditEntry {
   id: string
   time: string
   user: string
-  // 'ad' when the account is one from Active Directory.
+  // 'ad' when the account is one from Active Directory, 'ldap' from LDAP.
   source?: string
   action: string
   target?: string
@@ -437,7 +448,7 @@ export const settingsApi = {
 }
 
 export interface DirectoryMapping {
-  // The AD group's name or its DN.
+  // The group's name or its DN.
   group: string
   role: string
   // Empty is the whole cluster.
@@ -455,6 +466,13 @@ export interface DirectorySettings {
   bindPasswordSet?: boolean
   baseDN: string
   mappings: DirectoryMapping[]
+  // LDAP alone: the attribute an account's name is in, what an entry must
+  // match to be an account, and how groups say who is in them.
+  userAttribute?: string
+  userFilter?: string
+  groups?: 'member' | 'memberUid' | 'memberOf'
+  // Where groups are read from; empty is the base DN.
+  groupBaseDN?: string
 }
 
 export interface DirectoryTestResult {
@@ -470,12 +488,15 @@ export interface DirectoryTestResult {
   }
 }
 
-export const directoryApi = {
-  get: (): Promise<DirectorySettings> => api.get('/settings/directory').then((r) => r.data),
-  save: (settings: DirectorySettings): Promise<void> => api.put('/settings/directory', settings),
-  // Tries the settings as they are on the form, saved or not.
-  test: (config: DirectorySettings, username: string): Promise<DirectoryTestResult> =>
-    api.post('/settings/directory/test', { config, username }).then((r) => r.data),
+export const directoryApi = (kind: DirectoryKind) => {
+  const at = `/settings/${DIRECTORIES[kind].path}`
+  return {
+    get: (): Promise<DirectorySettings> => api.get(at).then((r) => r.data),
+    save: (settings: DirectorySettings): Promise<void> => api.put(at, settings),
+    // Tries the settings as they are on the form, saved or not.
+    test: (config: DirectorySettings, username: string): Promise<DirectoryTestResult> =>
+      api.post(`${at}/test`, { config, username }).then((r) => r.data),
+  }
 }
 
 export interface SecurityRetention {

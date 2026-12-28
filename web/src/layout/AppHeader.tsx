@@ -42,6 +42,7 @@ const ROUTE_LABELS: Record<string, string> = {
   users: 'Users',
   roles: 'Roles',
   directory: 'Active Directory',
+  ldap: 'LDAP',
   audit: 'Audit Log',
   networks: 'Internal Networks',
   quarantine: 'Quarantine',
@@ -164,8 +165,8 @@ export function AppHeader({ onLogout }: Props) {
 
       <div className="ml-auto flex items-center gap-2">
         <span className="text-xs text-muted-foreground">{user?.username}</span>
-        {/* An Active Directory account's password is changed there. */}
-        {user?.source !== 'ad' && (
+        {/* A directory account's password is changed there. */}
+        {!user?.source && (
           <Button variant="ghost" size="sm" className="text-xs h-7" onClick={() => setPwOpen(true)}>
             Change password
           </Button>

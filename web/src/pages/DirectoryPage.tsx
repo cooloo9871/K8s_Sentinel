@@ -10,7 +10,8 @@ import {
 } from '@/components/ui/select'
 import { CommaListInput } from '../components/CommaListInput'
 import {
-  directoryApi, roleApi, type DirectoryMapping, type DirectorySettings, type DirectoryTestResult,
+  DIRECTORIES, directoryApi, roleApi,
+  type DirectoryKind, type DirectoryMapping, type DirectorySettings, type DirectoryTestResult,
 } from '../api/client'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
@@ -19,10 +20,20 @@ import { FormActions, FORM_WIDTH } from '../components/SettingsLayout'
 const said = (err: unknown, fallback: string) =>
   err instanceof Error && err.message ? err.message : fallback
 
-// How Active Directory is reached, and which of its groups get which role.
-// One account at a time is given a role on the Users page; that wins over
-// what is here.
-export function DirectoryPage() {
+// How LDAP's groups say who is in them.
+const GROUPS_BY = [
+  { value: 'member', label: 'Members by DN (groupOfNames, groupOfUniqueNames)' },
+  { value: 'memberUid', label: 'Members by name (posixGroup)' },
+  { value: 'memberOf', label: 'memberOf on the account' },
+]
+
+// How a directory is reached, and which of its groups get which role: Active
+// Directory, or LDAP, which has more to say about itself. One account at a
+// time is given a role on the Users page; that wins over what is here.
+export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
+  const { name, badge } = DIRECTORIES[kind]
+  const ldap = kind === 'ldap'
+  const api = directoryApi(kind)
   const { can } = useAuth()
   const canManage = can('system', 'manage')
   const toast = useToast()
@@ -42,12 +53,13 @@ export function DirectoryPage() {
 
   const load = () => {
     setFailed(false)
-    directoryApi.get().then(s => { setForm({ ...s, bindPassword: '' }); setRowsVersion(v => v + 1) }).catch(() => setFailed(true))
+    api.get().then(s => { setForm({ ...s, bindPassword: '' }); setRowsVersion(v => v + 1) }).catch(() => setFailed(true))
   }
   useEffect(() => {
+    setForm(null); setTestResult(null); setTestError(''); setTestName('')
     load()
     roleApi.list().then(rs => setRoles(rs.map(r => r.name))).catch(() => {})
-  }, [])
+  }, [kind])
 
   const set = (patch: Partial<DirectorySettings>) => setForm(f => f && { ...f, ...patch })
   const setMappings = (change: (ms: DirectoryMapping[]) => DirectoryMapping[], reorder = false) => {
@@ -66,11 +78,11 @@ export function DirectoryPage() {
     if (!form) return
     setSaving(true)
     try {
-      await directoryApi.save(form)
-      toast.success('Active Directory settings saved. Active Directory accounts sign in again.')
+      await api.save(form)
+      toast.success(`${name} settings saved. ${name} accounts sign in again.`)
       load()
     } catch (err) {
-      toast.error(said(err, 'Failed to save the Active Directory settings.'))
+      toast.error(said(err, `Failed to save the ${name} settings.`))
     } finally {
       setSaving(false)
     }
@@ -80,7 +92,7 @@ export function DirectoryPage() {
     if (!form) return
     setTesting(true); setTestResult(null); setTestError('')
     try {
-      setTestResult(await directoryApi.test(form, testName.trim()))
+      setTestResult(await api.test(form, testName.trim()))
       setTested(testName.trim())
     } catch (err) {
       setTestError(said(err, 'The test failed.'))
@@ -92,7 +104,7 @@ export function DirectoryPage() {
   if (failed) {
     return (
       <div className="flex flex-col gap-3">
-        <p className="text-sm text-destructive">Failed to load the Active Directory settings.</p>
+        <p className="text-sm text-destructive">Failed to load the {name} settings.</p>
         <Button size="sm" variant="outline" className="w-fit" onClick={load}>Retry</Button>
       </div>
     )
@@ -103,7 +115,7 @@ export function DirectoryPage() {
   return (
     <>
       <div className="mb-6">
-        <h4 className="text-xl font-semibold">Active Directory</h4>
+        <h4 className="text-xl font-semibold">{name}</h4>
       </div>
 
       <div className={`flex flex-col gap-4 ${FORM_WIDTH}`}>
@@ -115,47 +127,104 @@ export function DirectoryPage() {
             <label className="flex cursor-pointer items-center gap-2 text-sm">
               <Checkbox checked={form.enabled} disabled={!canManage}
                 onCheckedChange={on => set({ enabled: on === true })} />
-              Let Active Directory accounts sign in
+              Let {name} accounts sign in
             </label>
-            <div className="grid grid-cols-2 gap-3">
+            <div className={`grid gap-3 ${ldap ? 'grid-cols-[10rem_1fr_1fr]' : 'grid-cols-2'}`}>
+              {ldap && (
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-encryption`} className="text-xs">Encryption</Label>
+                  {/* The URL's scheme says which: ldap:// is StartTLS. */}
+                  <Select value={form.url.startsWith('ldap://') ? 'ldap' : 'ldaps'} disabled={!canManage}
+                    onValueChange={scheme => set({ url: `${scheme}://${form.url.replace(/^[a-z]*:\/\//i, '')}` })}>
+                    <SelectTrigger id={`${kind}-encryption`} className="h-8 w-full text-sm"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        <SelectItem value="ldaps">LDAPS</SelectItem>
+                        <SelectItem value="ldap">StartTLS</SelectItem>
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
               <div className="flex flex-col gap-1">
-                <Label htmlFor="ad-url" className="text-xs">Server URL</Label>
-                <Input id="ad-url" className="h-8 font-mono text-sm"
+                <Label htmlFor={`${kind}-url`} className="text-xs">Server URL</Label>
+                <Input id={`${kind}-url`} className="h-8 font-mono text-sm"
                   value={form.url} disabled={!canManage} onChange={e => set({ url: e.target.value })} />
               </div>
               <div className="flex flex-col gap-1">
-                <Label htmlFor="ad-tls-name" className="text-xs">Certificate name (optional)</Label>
-                <Input id="ad-tls-name" className="h-8 font-mono text-sm"
+                <Label htmlFor={`${kind}-tls-name`} className="text-xs">Certificate name (optional)</Label>
+                <Input id={`${kind}-tls-name`} className="h-8 font-mono text-sm"
                   value={form.tlsServerName} disabled={!canManage} onChange={e => set({ tlsServerName: e.target.value })} />
               </div>
             </div>
             <div className="flex flex-col gap-1">
-              <Label htmlFor="ad-ca" className="text-xs">CA certificate (PEM)</Label>
-              <textarea id="ad-ca" rows={5} spellCheck={false} disabled={!canManage}
+              <Label htmlFor={`${kind}-ca`} className="text-xs">CA certificate (PEM)</Label>
+              <textarea id={`${kind}-ca`} rows={5} spellCheck={false} disabled={!canManage}
                 className="rounded-md border bg-transparent px-3 py-2 font-mono text-xs shadow-xs outline-none focus-visible:border-ring focus-visible:ring-[3px] focus-visible:ring-ring/50 disabled:opacity-50"
                 placeholder="-----BEGIN CERTIFICATE-----"
                 value={form.caCert} onChange={e => set({ caCert: e.target.value })} />
             </div>
             <div className="grid grid-cols-2 gap-3">
               <div className="flex flex-col gap-1">
-                <Label htmlFor="ad-bind" className="text-xs">Bind account</Label>
-                <Input id="ad-bind" className="h-8 font-mono text-sm"
+                <Label htmlFor={`${kind}-bind`} className="text-xs">Bind account</Label>
+                <Input id={`${kind}-bind`} className="h-8 font-mono text-sm"
                   value={form.bindDN} disabled={!canManage} onChange={e => set({ bindDN: e.target.value })} />
               </div>
               <div className="flex flex-col gap-1">
-                <Label htmlFor="ad-bind-password" className="text-xs">Bind password</Label>
-                <Input id="ad-bind-password" className="h-8 text-sm" type="password" autoComplete="new-password"
+                <Label htmlFor={`${kind}-bind-password`} className="text-xs">Bind password</Label>
+                <Input id={`${kind}-bind-password`} className="h-8 text-sm" type="password" autoComplete="new-password"
                   placeholder={form.bindPasswordSet ? 'Saved. Leave empty to keep it.' : ''}
                   value={form.bindPassword ?? ''} disabled={!canManage} onChange={e => set({ bindPassword: e.target.value })} />
               </div>
             </div>
             <div className="flex flex-col gap-1">
-              <Label htmlFor="ad-base" className="text-xs">Base DN</Label>
-              <Input id="ad-base" className="h-8 font-mono text-sm"
+              <Label htmlFor={`${kind}-base`} className="text-xs">Base DN</Label>
+              <Input id={`${kind}-base`} className="h-8 font-mono text-sm"
                 value={form.baseDN} disabled={!canManage} onChange={e => set({ baseDN: e.target.value })} />
             </div>
           </CardContent>
         </Card>
+
+        {ldap && (
+          <Card>
+            <CardHeader className="border-b pb-3">
+              <CardTitle className="text-sm font-medium">Accounts and groups</CardTitle>
+            </CardHeader>
+            <CardContent className="flex flex-col gap-3 pt-4">
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-user-attribute`} className="text-xs">User name attribute</Label>
+                  <Input id={`${kind}-user-attribute`} className="h-8 font-mono text-sm"
+                    value={form.userAttribute ?? ''} disabled={!canManage} onChange={e => set({ userAttribute: e.target.value })} />
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-user-filter`} className="text-xs">User filter</Label>
+                  <Input id={`${kind}-user-filter`} className="h-8 font-mono text-sm"
+                    value={form.userFilter ?? ''} disabled={!canManage} onChange={e => set({ userFilter: e.target.value })} />
+                </div>
+              </div>
+              <div className="grid grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-groups`} className="text-xs">Groups</Label>
+                  <Select value={form.groups ?? 'member'} disabled={!canManage}
+                    onValueChange={groups => set({ groups: groups as DirectorySettings['groups'] })}>
+                    <SelectTrigger id={`${kind}-groups`} className="h-8 w-full text-sm"><SelectValue /></SelectTrigger>
+                    <SelectContent>
+                      <SelectGroup>
+                        {GROUPS_BY.map(g => <SelectItem key={g.value} value={g.value}>{g.label}</SelectItem>)}
+                      </SelectGroup>
+                    </SelectContent>
+                  </Select>
+                </div>
+                <div className="flex flex-col gap-1">
+                  <Label htmlFor={`${kind}-group-base-dn`} className="text-xs">Group base DN</Label>
+                  <Input id={`${kind}-group-base-dn`} className="h-8 font-mono text-sm" placeholder={form.baseDN}
+                    value={form.groupBaseDN ?? ''} disabled={!canManage} onChange={e => set({ groupBaseDN: e.target.value })} />
+                </div>
+              </div>
+            </CardContent>
+          </Card>
+        )}
 
         <Card>
           <CardHeader className="border-b pb-3">
@@ -164,7 +233,7 @@ export function DirectoryPage() {
           <CardContent className="flex flex-col gap-3 pt-4">
             {form.mappings.length > 0 && (
               <div className="grid grid-cols-[1.4fr_10rem_1.2fr_auto] items-center gap-x-2 gap-y-2">
-                <span className="text-xs text-muted-foreground">AD group (name or DN)</span>
+                <span className="text-xs text-muted-foreground">{badge} group (name or DN)</span>
                 <span className="text-xs text-muted-foreground">Role</span>
                 <span className="text-xs text-muted-foreground">Namespaces</span>
                 <span />
@@ -222,8 +291,8 @@ export function DirectoryPage() {
             <CardContent className="flex flex-col gap-3 pt-4">
               <div className="flex items-end gap-2">
                 <div className="flex flex-col gap-1">
-                  <Label htmlFor="ad-test-user" className="text-xs">Username (optional)</Label>
-                  <Input id="ad-test-user" className="h-8 w-64 text-sm" value={testName}
+                  <Label htmlFor={`${kind}-test-user`} className="text-xs">Username (optional)</Label>
+                  <Input id={`${kind}-test-user`} className="h-8 w-64 text-sm" value={testName}
                     onChange={e => setTestName(e.target.value)} onKeyDown={e => e.key === 'Enter' && test()} />
                 </div>
                 <Button size="sm" variant="outline" onClick={test} disabled={testing}>
@@ -237,9 +306,9 @@ export function DirectoryPage() {
                   {tested && !testResult.found && <p className="text-destructive">No account named "{tested}" was found under the base DN.</p>}
                   {account && testResult.found && (
                     <div className="mt-2 flex flex-col gap-1">
-                      <p>Account <span className="font-mono text-xs">{account.username}</span>{account.disabled && <span className="text-destructive"> is disabled in Active Directory and cannot sign in</span>}</p>
+                      <p>Account <span className="font-mono text-xs">{account.username}</span>{account.disabled && <span className="text-destructive"> is disabled in {name} and cannot sign in</span>}</p>
                       <p className="break-all font-mono text-xs text-muted-foreground">{account.dn}</p>
-                      <p>Groups: {account.groups.length === 0 ? 'none' : account.groups.map(g => g.name).join(', ')}</p>
+                      <p>Groups: {account.groups.length === 0 ? 'none' : account.groups.map(g => g.name || g.dn).join(', ')}</p>
                       {account.mapped ? (
                         <p>By its groups: role <strong>{account.role}</strong>, {account.namespaces.length === 0 ? 'whole cluster' : `namespaces ${account.namespaces.join(', ')}`}.</p>
                       ) : (
