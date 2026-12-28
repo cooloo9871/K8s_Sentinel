@@ -1,9 +1,11 @@
 package k8s
 
 import (
+	"bytes"
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"io"
 	"log"
 	"os"
 	"path/filepath"
@@ -285,72 +287,155 @@ type TopoHour struct {
 	// The hour reached topoHistoryMaxEntries and took no new connections after
 	// that: what it holds is not all there was.
 	Full bool
+	// It has connections and none says what owned its pods: it was written
+	// before owners were kept, and what its replaced pods did cannot be given
+	// to a workload.
+	Unowned bool
 }
 
-// each hands fn every entry kept from the hour of from to now, hour by hour
-// and oldest first, and reports what there is of each hour. An entry is handed
-// over as it is read and is not kept, so a week of full hours is never held in
-// memory at once. fn is not to call back into the history.
-func (h *topoHistory) each(from, now time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
+// each hands fn the entries kept in the hours from from to to that name
+// namespace at either end, hour by hour and oldest first, and reports what
+// there is of each hour. An entry is handed over as it is read and is not kept,
+// and one of another namespace is passed over without being decoded, so a week
+// of full hours is neither held in memory nor decoded whole. It stops at the
+// hour ctx ends in, and the hours it reports are the ones it finished. fn is
+// not to call back into the history.
+func (h *topoHistory) each(ctx context.Context, from, to time.Time, namespace string, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
 	var hours []TopoHour
-	for hour := from.UTC().Truncate(topoHistoryBucket); !hour.After(now.UTC()); hour = hour.Add(topoHistoryBucket) {
+	for hour := from.UTC().Truncate(topoHistoryBucket); !hour.After(to.UTC()); hour = hour.Add(topoHistoryBucket) {
+		if ctx.Err() != nil {
+			return hours
+		}
 		h.mu.Lock()
 		held, ok := h.closed[hour]
 		if hour.Equal(h.hour) {
 			held, ok = h.cur, true
 		}
 		if ok {
+			owned := false
 			for _, e := range held {
-				fn(hour, e)
+				owned = owned || e.SrcOwner != "" || e.DstOwner != ""
+				if e.SrcNs == namespace || e.DstNs == namespace {
+					fn(hour, e)
+				}
 			}
-			hours = append(hours, TopoHour{Hour: hour, Recorded: true, Full: len(held) >= topoHistoryMaxEntries})
+			hours = append(hours, TopoHour{Hour: hour, Recorded: true, Full: len(held) >= topoHistoryMaxEntries, Unowned: len(held) > 0 && !owned})
 			h.mu.Unlock()
 			continue
 		}
 		h.mu.Unlock()
-		n, ok := h.scan(hour, fn)
-		hours = append(hours, TopoHour{Hour: hour, Recorded: ok, Full: n >= topoHistoryMaxEntries})
+		n, owned, ok := h.scan(ctx, hour, namespace, fn)
+		if ctx.Err() != nil {
+			return hours
+		}
+		hours = append(hours, TopoHour{Hour: hour, Recorded: ok, Full: n >= topoHistoryMaxEntries, Unowned: ok && n > 0 && !owned})
 	}
 	return hours
 }
 
+// first is the earliest hour there is a file for, or zero.
+func (h *topoHistory) first() time.Time {
+	names, _ := os.ReadDir(h.dir)
+	var first time.Time
+	for _, n := range names {
+		if !strings.HasSuffix(n.Name(), topoHistoryFileSuffix) {
+			continue
+		}
+		t, err := time.Parse(topoHistoryFileLayout, strings.TrimSuffix(n.Name(), topoHistoryFileSuffix))
+		if err == nil && (first.IsZero() || t.Before(first)) {
+			first = t
+		}
+	}
+	return first
+}
+
 // scan reads one hour's file an entry at a time. It reports how many entries
-// there were, and false for an hour with no file or one that cannot be read
-// to its end.
-func (h *topoHistory) scan(hour time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) (int, bool) {
+// there were, whether any said what owned a pod, and false for an hour with no
+// file or one that cannot be read to its end.
+//
+// The file is one array of objects. It is cut into its objects by their braces
+// alone, which costs a fraction of decoding them, and only an object that has
+// the namespace in it is decoded.
+func (h *topoHistory) scan(ctx context.Context, hour time.Time, namespace string, fn func(hour time.Time, e *CiliumTopoEntry)) (n int, owned, ok bool) {
 	f, err := os.Open(h.path(hour))
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
 	defer f.Close()
 	zr, err := gzip.NewReader(f)
 	if err != nil {
-		return 0, false
+		return 0, false, false
 	}
-	dec := json.NewDecoder(zr)
-	if _, err := dec.Token(); err != nil {
-		return 0, false
-	}
-	n := 0
-	for dec.More() {
-		var e CiliumTopoEntry
-		if err := dec.Decode(&e); err != nil {
-			return n, false
+	needle, owner := []byte(`"`+namespace+`"`), []byte(`Owner":"`)
+	var (
+		chunk         = make([]byte, 64<<10)
+		object        []byte
+		depth         int
+		quoted, slash bool
+	)
+	for {
+		got, err := zr.Read(chunk)
+		for _, c := range chunk[:got] {
+			if depth > 0 {
+				object = append(object, c)
+			}
+			switch {
+			case slash:
+				slash = false
+			case quoted:
+				slash, quoted = c == '\\', c != '"'
+			case c == '"':
+				quoted = true
+			case c == '{':
+				if depth == 0 {
+					object = append(object[:0], c)
+				}
+				depth++
+			case c == '}':
+				if depth--; depth != 0 {
+					continue
+				}
+				n++
+				owned = owned || bytes.Contains(object, owner)
+				if !bytes.Contains(object, needle) {
+					continue
+				}
+				var e CiliumTopoEntry
+				if json.Unmarshal(object, &e) != nil {
+					return n, owned, false
+				}
+				if e.SrcNs == namespace || e.DstNs == namespace {
+					fn(hour, &e)
+				}
+			}
 		}
-		n++
-		fn(hour, &e)
+		if err == io.EOF {
+			return n, owned, depth == 0
+		}
+		if err != nil || ctx.Err() != nil {
+			return n, owned, false
+		}
 	}
-	return n, true
 }
 
-// EachTopologyHour hands fn every connection kept since from, hour by hour;
-// see topoHistory.each. Nothing where the history is not kept.
-func (s *Store) EachTopologyHour(from time.Time, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
+// EachTopologyHour hands fn the connections kept from from to to with
+// namespace at either end, hour by hour; see topoHistory.each. Nothing where
+// the history is not kept.
+func (s *Store) EachTopologyHour(ctx context.Context, from, to time.Time, namespace string, fn func(hour time.Time, e *CiliumTopoEntry)) []TopoHour {
 	h, _ := s.topoHistory.Load().(*topoHistory)
 	if h == nil {
 		return nil
 	}
-	return h.each(from, time.Now(), fn)
+	return h.each(ctx, from, to, namespace, fn)
+}
+
+// TopologyHistoryStart is the earliest hour the history has a file for.
+func (s *Store) TopologyHistoryStart() time.Time {
+	h, _ := s.topoHistory.Load().(*topoHistory)
+	if h == nil {
+		return time.Time{}
+	}
+	return h.first()
 }
 
 // StartTopologyHistory keeps every connection by the hour under dir.

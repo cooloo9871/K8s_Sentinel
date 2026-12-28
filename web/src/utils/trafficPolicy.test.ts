@@ -8,6 +8,9 @@ import { npFormToYaml, tryParseNPForm, validateNPForm } from './npForm'
 let n = 0
 function row(over: Partial<TrafficRow>): TrafficRow {
   n++
+  // A row is on the port its rule is for.
+  const ruled = (over.cilium ?? over.native)?.[0]?.ports?.[0]
+  if (ruled && !over.port) over = { ...over, port: ruled.port }
   return {
     id: `row-${n}`, direction: 'egress',
     peer: { kind: 'Deployment', namespace: 'shop', name: `peer-${n}` },
@@ -23,7 +26,7 @@ const both = (l: Record<string, string>, port?: string, namespace?: string) =>
 
 function proposal(rows: TrafficRow[]): TrafficProposal {
   return {
-    namespace: 'shop', kind: 'Deployment', name: 'checkout', selector: { app: 'checkout' },
+    namespace: 'shop', kind: 'Deployment', name: 'checkout', selector: { app: 'checkout' }, alsoSelects: [],
     from: '2026-12-21T06:00:00Z', to: '2026-12-28T06:00:00Z', source: 'hubble', cilium: true, policies: [],
     hours: [], hoursRecorded: 0, hoursTotal: 0, connections: 0, peers: 0, podsSeen: 0, spreadHours: 24, rows,
   }
@@ -77,6 +80,54 @@ describe('preview', () => {
     expect(preview([api, peer], ids(api, peer), 'cilium').rows[0].outcome).toBe('allowed')
     expect(preview([api, peer], ids(api, peer), 'kubernetes').rows[0].outcome).toBe('blocked')
     expect([...defaultSelection([api, peer], 'kubernetes')]).toEqual([peer.id])
+  })
+
+  // The reviewer's S3: judged by the rules, not by the row.
+  it('lets through what a wider ticked rule reaches, ticked or not', () => {
+    const port = (p: string) => [{ port: p, protocol: 'TCP' }]
+    const world = row({
+      direction: 'ingress', peer: { kind: 'Entity', name: 'world' },
+      cilium: [{ peerKind: 'entity', entity: 'world', ports: port('8080') }],
+      native: [{ peerKind: 'cidr', cidr: '0.0.0.0/0', ports: port('8080') }],
+    })
+    const addr = (cidr: string, p = '8080') => row({
+      direction: 'ingress', peer: { kind: 'CIDR', name: cidr }, port: p,
+      cilium: [{ peerKind: 'cidr', cidr, ports: port(p) }], native: [{ peerKind: 'cidr', cidr, ports: port(p) }],
+    })
+    const seen = addr('10.89.0.1/32'), otherPort = addr('10.89.0.2/32', '9090')
+    const pod = row({ ...both({ app: 'web' }), direction: 'ingress' })
+    for (const kind of ['cilium', 'kubernetes'] as const) {
+      const got = preview([world, seen, otherPort, pod], ids(world), kind)
+      // An outside address on the port is let through; one on another port is not.
+      expect(got.rows.slice(0, 3).map(r => r.outcome)).toEqual(['allowed', 'allowed', 'blocked'])
+      // Cilium's world is no pod. Every address in a native policy may be one.
+      expect(got.rows[3].outcome).toBe(kind === 'cilium' ? 'blocked' : 'unknown')
+    }
+
+    // Every port of a peer covers its other rows, and a selector covers a
+    // workload whose pods have those labels and more.
+    const anyPort = row({ cilium: [{ peerKind: 'labels', labels: { app: 'db' } }], port: 'dynamic', note: 'Any port' })
+    const db = row(both({ app: 'db' }, '5432'))
+    const admin = row(both({ app: 'db', role: 'admin' }, '5432'))
+    const elsewhere = row(both({ app: 'db' }, '5432', 'bank'))
+    expect(preview([anyPort, db, admin, elsewhere], ids(anyPort), 'cilium').rows.map(r => r.outcome))
+      .toEqual(['allowed', 'allowed', 'allowed', 'blocked'])
+    expect(preview([db, anyPort, admin], ids(db), 'cilium').rows.map(r => r.outcome))
+      .toEqual(['allowed', 'blocked', 'allowed'])
+
+    // Every peer on a port: what is in the cluster, whatever it is.
+    const others = row({
+      peer: { kind: 'Other', name: 'Other namespaces' }, note: 'Any peer', port: '53', protocol: 'UDP+TCP',
+      cilium: [{ peerKind: 'entity', entity: 'cluster', ports: [{ port: '53', protocol: 'UDP' }, { port: '53', protocol: 'TCP' }] }],
+    })
+    const dns = row({ ...both({ 'k8s-app': 'kube-dns' }, '53', 'kube-system'), port: '53' })
+    const gone = row({ peer: { kind: 'Deployment', namespace: 'shop', name: 'gone' }, port: '53', note: 'Gone' })
+    const out = row({ port: '53', cilium: [{ peerKind: 'cidr', cidr: '8.8.8.8/32', ports: port('53') }] })
+    expect(preview([others, dns, gone, out, db], ids(others), 'cilium').rows.map(r => r.outcome))
+      .toEqual(['allowed', 'allowed', 'unknown', 'blocked', 'blocked'])
+    // Half of what DNS needs is not DNS allowed.
+    const udpOnly = row({ port: '53', cilium: [{ peerKind: 'entity', entity: 'cluster', ports: [{ port: '53', protocol: 'UDP' }] }] })
+    expect(preview([udpOnly, others], ids(udpOnly), 'cilium').rows[1].outcome).toBe('unknown')
   })
 
   it('leaves the kubelet probe out', () => {

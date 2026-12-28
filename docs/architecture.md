@@ -394,7 +394,8 @@ Both are taken when the flow arrives: Hubble names the workload itself, and for
 the flow agent it is looked up from the pod. A week later the pod is gone and
 nothing else says whose it was. The four fields are left out of the file when
 empty, so a file written by v0.98.0 reads as before (its entries are counted
-for a workload only through pods that still exist), and v0.98.0 reads a new
+for a workload only through pods that still exist, and an hour in which no
+entry names an owner is reported as recorded in part), and v0.98.0 reads a new
 file and ignores them. They cost 64 bytes an entry in memory plus the text, and
 about 3 bytes an entry on disk once compressed: 25 KB for an hour at the
 50,000 limit.
@@ -402,24 +403,56 @@ about 3 bytes an entry on disk once compressed: 25 KB for an hour at the
 ### 4.16 A policy from the history
 
 `GET /api/network-policy-proposal?namespace=&kind=&name=&range=` reads the same
-files to propose a network policy for one workload. `EachTopologyHour` hands
-over the entries hour by hour, decoding each file as a stream, so a week is
-never in memory at once; an hour with no file is reported as not recorded and
-one at the 50,000 limit as recorded in part. A full hour takes about 0.2 s to
-read.
+files to propose a network policy for one workload. It answers only where the
+flows are Hubble's (`DetectCilium`); with the flow agents it is 422, and the
+console disables the button. The agents miss connections, record dropped ones
+as allowed and leave pod addresses unresolved, and a policy made from that
+cuts off what it never showed.
 
-`ProposeFromTraffic` (`traffic_policy.go`) is a pure function from those
-entries and what the cluster says now (workload selectors, node and API server
-addresses, the policies on the workload) to rows: one per peer and port, with
-the rule that allows it in each kind of policy, or none. It applies nothing.
-The page works the preview out from the rows (`web/src/utils/trafficPolicy.ts`)
-and hands the ticked rules to the existing form as its starting values; the
-form's own Apply is the only thing that writes.
+**Reading.** `EachTopologyHour(ctx, from, to, namespace, fn)` hands over the
+entries of one namespace hour by hour. A file is never decoded whole: `scan`
+cuts the array into objects by their braces, counts them, and decodes only
+those that carry the namespace's name. An hour with no file is not recorded;
+one at the 50,000 limit, or with no owner on any entry, is recorded in part.
+
+**Aggregating.** `trafficProposer` (`traffic_policy.go`) takes each entry as it
+is read and keeps one row per peer and port, with its counts, its first and
+last time allowed and dropped, and the hours it was seen in. No entry is kept.
+Rows stop at 5,000 and the pod pairs counted for them at 200,000; past that the
+request is refused. After the period, older hours are read backwards only
+while some row still has to be told from a newcomer.
+
+**Bounds.** One proposal at a time (`proposing`, a channel of one): a second
+request is answered 429 without waiting. The request has 90 seconds, then 503.
+The route is not under `bounded`, so other accounts' lists do not wait for it.
+Measured under the shipped 500m and 256Mi, 167 hours at the 50,000 limit with
+5,000 entries an hour touching the workload: 44 s, 32 MiB peak for an account
+limited to the namespace, 72 MiB for one that sees all 2,000 peers.
+
+**What is asked of the cluster.** The workload's selector; the other workloads
+whose pods it selects (their traffic is read too, and they are named); the
+node and API server addresses; and every policy, native, Cilium and
+cluster-wide, with the namespaces' labels. `trafficPolicies.selects` says
+whether a policy is on a set of pod labels: yes, no, or maybe for a selector
+it cannot evaluate. The same is asked, once per peer workload, of the policies
+on the other end.
+
+**Stays allowed.** A connection is promised only on evidence: it was last seen
+allowed, and no policy that can stop it was written after that. The policies
+that can are a deny policy on the selected pods, any policy governing that
+direction on them where the new policy leaves the direction alone, and any
+policy governing the opposite direction on the peer's pods. Anything else is
+Not Known.
+
+The page works the preview out from the rows (`web/src/utils/trafficPolicy.ts`),
+judging each against every ticked rule of its direction, and hands the ticked
+rules to the existing form as its starting values; the form's own Apply is the
+only thing that writes.
 
 The route needs `network: manage` and is refused for a namespace outside the
 account's. Within it, a peer in a namespace the account may not see is folded
-into one row with no name and no label, and a policy from such a namespace is
-counted and not named.
+into one row with no name, no label and no address, and a policy from such a
+namespace is counted and not named.
 
 ### 4.2 Which flows never enter the buffer
 

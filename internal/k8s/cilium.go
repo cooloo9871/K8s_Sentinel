@@ -303,6 +303,11 @@ func reservedEntity(labels []string) string {
 		case name == "kube-apiserver":
 			apiServer = true
 		case entity == "":
+			// A dual-stack cluster says which family of world; a rule names
+			// world.
+			if name == "world-ipv4" || name == "world-ipv6" {
+				name = "world"
+			}
 			entity = name
 		}
 	}

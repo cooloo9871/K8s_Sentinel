@@ -74,14 +74,18 @@ Upgrading from a version before this one needs the ClusterRole in `deploy/sentin
 
 **+ From Traffic** proposes a policy for one Deployment, StatefulSet or DaemonSet from the connections the [Network Topology](#network-topology) history holds for it, in four steps:
 
-1. **Workload** — the namespace, the workload and the period (24 hours, 3 days or 7 days). The page shows how much of the period was recorded, hour by hour, and the policies already on the workload, of both kinds
+1. **Workload** — the namespace, the workload and the period (24 hours, 3 days or 7 days). The page shows how much of the period was recorded, hour by hour, the other workloads the policy would select too, and the policies already on the workload, of both kinds
 2. **Rules** — one row per peer and port, each with how often and when it was seen, ticked or not
 3. **Preview** — what the ticked rules would do to every connection seen
 4. **Policy** — the existing form, filled in. Nothing reaches the cluster before **Apply** there, and Apply is audited like any other policy
 
 It only ever adds one policy, `<workload>-from-traffic`, and changes or deletes none. The policy carries `sentinel.io/from-traffic` with the period it was made from.
 
-**Kind.** A Cilium policy where Cilium runs, a native one elsewhere. On Cilium the Rules step can switch to Native while every ticked row can be written natively: a row marked **Cilium only** (an entity such as `host` or `kube-apiserver`) cannot.
+**Needs Cilium with Hubble.** Where the flows come from Sentinel's flow agents the button is disabled, **+ From Traffic (Cilium not installed)**, and the API answers 422: the agents do not record every connection, record some that a policy dropped as allowed, and cannot always tell whose an address is, so a policy made from them would cut off traffic it never showed.
+
+**Kind.** A Cilium policy, or on the Rules step a native one while every ticked row can be written natively: a row marked **Cilium only** (an entity such as `host` or `kube-apiserver`) cannot.
+
+**Which pods.** The policy selects by the workload's selector. When that selector also selects pods of another workload (`app=api` and a canary labelled `app=api, track=canary`), step 1 names those workloads under **Also Selected**, every later step repeats it, and their traffic is read with the workload's own: the rules and the preview are about every pod the policy would govern.
 
 **How a peer is written**
 
@@ -89,25 +93,44 @@ It only ever adds one policy, `<workload>-from-traffic`, and changes or deletes 
 |---|---|---|
 | Pods of a workload | the labels of that workload's selector, with the namespace when it is another one | the same, as `podSelector` and `namespaceSelector` |
 | DNS to the cluster's DNS pods | port 53, UDP and TCP in one rule | the same |
-| The API server | entity `kube-apiserver` | its address |
-| The pod's own node, another node | entity `host`, `remote-node` | — (without Cilium a node is its address) |
-| Outside the cluster, arriving through a node (NodePort, LoadBalancer) | entity `world` | `0.0.0.0/0` |
+| The API server | entity `kube-apiserver` | — |
+| The pod's own node, another node | entity `host`, `remote-node` | — |
+| Outside the cluster, arriving through a node (NodePort, LoadBalancer) | entity `world` | `0.0.0.0/0`, shown on the row |
 | Outside the cluster, by address | that address | that address |
+| An address in the pod network that is no pod Sentinel knows | no rule: **Unknown identity** | the same |
 | A port of 32768 and above | recorded as `dynamic`, so the rule has no port: **Any port**, not ticked | the same |
-| A pod in a namespace the account may not see | one row, **Other namespaces**, with neither name nor label: entity `cluster`, not ticked | any peer, not ticked |
+| A pod in a namespace the account may not see | one row, **Other namespaces**, with neither name, label nor address: entity `cluster`, not ticked | any peer, not ticked |
 
 Labels come from the workload object, never from one pod, so `pod-template-hash` and its like are not written. A peer whose workload is gone, or has no label that lasts, gets a row and no rule. External destinations are addresses: there is no FQDN rule in this version. ICMP and the kubelet's probes get no rule.
 
-**Ticked by default:** everything seen and allowed, rare traffic included (a job that runs once a week is still needed). **Not ticked:** a connection a policy denied, a rule wider than what was seen (Any port, Any peer), and, when the history goes back more than two days, a peer first seen in the last 24 hours.
+**Marks on a row**
 
-**The preview** sorts every connection seen into:
+- **Also `<workload>`** — the row's labels also match that workload, which was not seen: the rule lets it through too (`app=db` and an admin pod labelled `app=db, role=admin`). The row stays ticked
+- **Denied** (red) — a policy denied it the last time it was seen, with the policy's name when that policy is known and was there at the time. Not ticked
+- **Denied `<when>`** (amber) — it was denied once and has got through since. Ticked once it has got through for an hour after the denial
+- **First seen `<when>`** — first seen in the last 24 hours, when the history goes back more than two days. The whole history is asked, whatever the period chosen. Not ticked
+- **`n` of `m` hours** — rare. Ticked: a job that runs once a week is still needed
+- **Any port**, **Any peer**, **Gone**, **Unknown identity** — wider than what was seen, or nothing to write. Not ticked
 
-- **Stays Allowed** — a ticked rule allows it
-- **Would Be Blocked** — in a direction the new policy governs, with no ticked rule. A direction with one rule becomes default deny for everything else, also where no policy governed it before
+**The preview** judges every connection seen against all the ticked rules of its direction, so a connection whose own row is not ticked and which a wider ticked rule reaches (`0.0.0.0/0`, an entity, a rule with no port) is not listed as blocked:
+
+- **Stays Allowed** — a ticked rule allows it, and no policy that could stop it has been written since it last got through
+- **Would Be Blocked** — in a direction the new policy governs, with no ticked rule that reaches it. A direction with one rule becomes default deny for everything else, also where no policy governed it before
 - **Blocked Today, Stays Blocked** — a policy denies it now
-- **Not Known** — a rule allows it, and Sentinel cannot say it gets through: a policy with deny rules on the workload changed after the connection was last seen, or, on a cluster without Cilium, a native policy governs it (on the workload, or on the workload it goes to) and what that policy drops is not seen
+- **Not Known** — everything else. A policy that can stop it changed after it was last seen to get through: one with deny rules on the selected pods, or one governing the other end's side of it on the workload it goes to or comes from, of either kind, cluster-wide ones included. Or a ticked rule may reach it and Sentinel cannot tell
 
-The preview works out the new policy alone. Policies already on the workload still allow what they allow, so **Would Be Blocked** can name a connection that stays open; it does not miss one. It speaks only for the hours that were recorded: the hours with no record, and the hours that reached the 50,000-entry limit and were recorded in part, are counted above the lists.
+A policy counts as on a workload however it selects it: by labels, `matchExpressions`, `k8s:` or `any:` keys, the namespace, or the namespace's labels. A selector Sentinel cannot evaluate (a key from another label source, a service account) counts as on it and is listed with **May apply**.
+
+The preview works out the new policy alone. Policies already on the workload still allow what they allow, so **Would Be Blocked** can name a connection that stays open; it does not miss one. It speaks only for the hours that were recorded: the hours with no record, and the hours recorded in part (those that reached the 50,000-entry limit, and those written by v0.98.0, which did not record whose a pod was, so the traffic of pods replaced since is missing) are counted above the lists.
+
+In the form, the numbers of the preview stay above it until a rule is changed; after that the banner says **Edited since preview**.
+
+**Limits**
+
+- One proposal is worked out at a time. A second request meanwhile is answered 429 at once, and one that takes longer than 90 seconds 503. A week of full hours takes about 45 seconds on the half core Sentinel is given, in under 80 MiB
+- A workload with more than 5,000 peer-and-port rows in the period is refused (422)
+- A policy on the other end that was deleted since the connection was last seen leaves no trace, and labels put on running pods by hand are not seen: selectors are matched against the workload's template
+- A destination port of 32768 and above (gRPC's 50051) is recorded as `dynamic` and can only be allowed as Any port
 
 **What it cannot see.** A connection that did not happen in the period is not in the proposal and will be blocked. On a cluster without Cilium the flows come from the [flow agents](install.md#clusters-without-cilium), tested on OVN-Kubernetes. On Calico with IP-in-IP and kube-proxy (measured on kind) the agents do not record a connection that goes through a Service to a pod on another node, so a proposal there misses those connections: read the Rules step against what the workload is known to need before applying.
 

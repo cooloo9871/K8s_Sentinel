@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"compress/gzip"
+	"context"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -149,15 +150,15 @@ func TestTopoHistoryEachSaysWhatThereIsOfEachHour(t *testing.T) {
 	}
 
 	seen := map[string]time.Time{}
-	hours := h.each(t0.Add(-2*time.Hour), t0.Add(2*time.Hour+time.Minute), func(hour time.Time, e *CiliumTopoEntry) {
+	hours := h.each(context.Background(), t0.Add(-2*time.Hour), t0.Add(2*time.Hour+time.Minute), "shop", func(hour time.Time, e *CiliumTopoEntry) {
 		seen[e.Key] = hour
 	})
 	want := []TopoHour{
-		{Hour: t0.Add(-2 * time.Hour).Truncate(time.Hour), Recorded: true, Full: true},
+		{Hour: t0.Add(-2 * time.Hour).Truncate(time.Hour), Recorded: true, Full: true, Unowned: true},
 		{Hour: t0.Add(-time.Hour).Truncate(time.Hour)},
-		{Hour: t0.Truncate(time.Hour), Recorded: true},
+		{Hour: t0.Truncate(time.Hour), Recorded: true, Unowned: true},
 		{Hour: t0.Add(time.Hour).Truncate(time.Hour)},
-		{Hour: t0.Add(2 * time.Hour).Truncate(time.Hour), Recorded: true},
+		{Hour: t0.Add(2 * time.Hour).Truncate(time.Hour), Recorded: true, Unowned: true},
 	}
 	if !reflect.DeepEqual(hours, want) {
 		t.Errorf("hours\n got %+v\nwant %+v", hours, want)
@@ -186,7 +187,7 @@ func TestTopoHistoryFilesAreReadAcrossVersions(t *testing.T) {
 	zw.Close()
 	f.Close()
 	var got []CiliumTopoEntry
-	h.each(hour, hour, func(_ time.Time, e *CiliumTopoEntry) { got = append(got, *e) })
+	h.each(context.Background(), hour, hour, "shop", func(_ time.Time, e *CiliumTopoEntry) { got = append(got, *e) })
 	if len(got) != 1 || got[0].Count != 4 || got[0].SrcPod != "web" || got[0].SrcOwner != "" || got[0].DstEntity != "" {
 		t.Fatalf("an hour of v0.98.0: %+v", got)
 	}
@@ -231,6 +232,44 @@ func TestTopoHistoryFilesAreReadAcrossVersions(t *testing.T) {
 	var before []v098
 	if err := json.NewDecoder(zr).Decode(&before); err != nil || len(before) != 1 || before[0].Key != "n" || before[0].DstPod != "api" {
 		t.Errorf("v0.98.0 reading an hour written now: %v %+v", err, before)
+	}
+}
+
+// A file is cut into its entries by their braces, so text that holds a brace or
+// a quote must not end one early; only entries of the namespace asked for are
+// handed over; and an hour says whether anything in it names an owner.
+func TestTopoHistoryEachCutsEntriesAndPassesOverOtherNamespaces(t *testing.T) {
+	h := newTopoHistory(t.TempDir())
+	hour := time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC)
+	odd := histEntry("odd", "allowed")
+	odd.HTTPURL = `/a"},{"SrcNs":"shop\\"}`
+	odd.DstOwner = "Deployment/api"
+	other := histEntry("other", "allowed")
+	other.SrcNs, other.DstNs = "bank", "bank"
+	named := histEntry("named", "allowed")
+	named.SrcNs, named.DstNs, named.DNSQuery = "bank", "bank", "shop" // the word, in no namespace field
+	if err := h.write(hour, []CiliumTopoEntry{odd, other, named, histEntry("plain", "allowed")}); err != nil {
+		t.Fatal(err)
+	}
+	var got []string
+	hours := h.each(context.Background(), hour, hour, "shop", func(_ time.Time, e *CiliumTopoEntry) {
+		got = append(got, e.Key+" "+e.HTTPURL)
+	})
+	if want := []string{"odd " + odd.HTTPURL, "plain "}; !reflect.DeepEqual(got, want) {
+		t.Errorf("entries %q, want %q", got, want)
+	}
+	if len(hours) != 1 || !hours[0].Recorded || hours[0].Unowned {
+		t.Errorf("the hour: %+v", hours)
+	}
+
+	// Stopped, it reports only the hours it finished.
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if hours := h.each(ctx, hour, hour, "shop", func(time.Time, *CiliumTopoEntry) {}); len(hours) != 0 {
+		t.Errorf("after the end: %+v", hours)
+	}
+	if first := h.first(); !first.Equal(hour) {
+		t.Errorf("the first hour kept: %v", first)
 	}
 }
 

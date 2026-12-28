@@ -630,6 +630,7 @@ export interface TrafficRow {
   firstSeen: string
   lastSeen: string
   denied?: boolean
+  deniedAt?: string
   deniedBy?: string
   // The last time it was seen, it was denied.
   blocked?: boolean
@@ -637,6 +638,8 @@ export interface TrafficRow {
   rare?: boolean
   probe?: boolean
   note?: string
+  // Other workloads the row's rule would let through with its peer.
+  alsoMatches?: string[]
   // Why a rule that allows it does not settle that it stays allowed, and the
   // same where the policy leaves its direction alone.
   doubt?: string
@@ -665,12 +668,14 @@ export interface TrafficProposal {
   kind: string
   name: string
   selector: Record<string, string>
+  // Other workloads whose pods the selector selects too.
+  alsoSelects: { kind: string; name: string }[]
   from: string
   to: string
   source: 'hubble' | 'agent' | 'none'
   cilium: boolean
   policies: TrafficPolicyOn[]
-  hours: { hour: string; state: 'missing' | 'full' | 'quiet' | 'traffic'; flows: number }[]
+  hours: { hour: string; state: 'missing' | 'part' | 'quiet' | 'traffic'; flows: number }[]
   hoursRecorded: number
   hoursTotal: number
   connections: number

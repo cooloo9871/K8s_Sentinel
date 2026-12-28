@@ -183,8 +183,10 @@ func New(cfg Config) http.Handler {
 			// apply it: it reads the traffic and ends in a policy.
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNetwork, manage))
-				r.Get("/api/network-policy-proposal", bounded(proposeNetworkPolicy(cfg.Store)))
-				r.Get("/api/network-policy-proposal/workloads", bounded(listWorkloads(cfg.Store)))
+				// Not among the bounded lists: it has a limit of its own, and
+				// one long proposal must not hold up everybody's lists.
+				r.Get("/api/network-policy-proposal", proposeNetworkPolicy(cfg.Store))
+				r.Get("/api/network-policy-proposal/workloads", bounded(proposalWorkloads(cfg.Store)))
 			})
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaNetwork, manage), logGate)

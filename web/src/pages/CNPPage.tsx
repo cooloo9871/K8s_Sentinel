@@ -542,6 +542,13 @@ export function CNPPage() {
   const native = kind === 'kubernetes'
   const formErrors = useMemo(() => native ? validateNPForm(npForm) : validateCNPForm(form), [native, form, npForm])
   const formYaml = useMemo(() => native ? npFormToYaml(npForm) : cnpFormToYaml(form), [native, form, npForm])
+  // Whether what came from traffic has had its rules changed since: what the
+  // preview counted is then no longer about this policy.
+  const trafficEdited = useMemo(() => {
+    if (!fromTraffic) return false
+    const rules = (f?: object) => JSON.stringify({ ...f, name: '', comment: '' })
+    return native ? rules(npForm) !== rules(fromTraffic.native) : rules(form) !== rules(fromTraffic.cilium)
+  }, [fromTraffic, native, form, npForm])
   const setNpSection = (direction: CNPDirection, next: Partial<NPSection>) =>
     setNpForm(f => ({ ...f, [direction]: { ...f[direction], ...next } }))
   const setField = <K extends keyof CNPFormInput>(key: K, value: CNPFormInput[K]) =>
@@ -687,10 +694,11 @@ export function CNPPage() {
               <Badge variant="secondary" className="font-mono text-[10px]">{proposed.workload.kind}</Badge>
               <span className="font-medium">{proposed.workload.namespace} / {proposed.workload.name}</span>
               <span className="text-muted-foreground">{formatTWShort(proposed.from)} – {formatTWShort(proposed.to)}</span>
-              {proposed.blocked > 0 && (
+              {trafficEdited && <Badge className="bg-amber-500/15 text-[10px] text-amber-700">Edited since preview</Badge>}
+              {!trafficEdited && proposed.blocked > 0 && (
                 <Badge className="bg-destructive/10 text-[10px] text-destructive">{proposed.blocked} would be blocked</Badge>
               )}
-              {proposed.unknown > 0 && (
+              {!trafficEdited && proposed.unknown > 0 && (
                 <Badge className="bg-amber-500/15 text-[10px] text-amber-700">{proposed.unknown} not known</Badge>
               )}
               <Button variant="outline" size="sm" className="ml-auto" onClick={() => navigate(-1)}>Preview</Button>
@@ -969,7 +977,10 @@ export function CNPPage() {
           {isAdmin && (
             <>
               <Button size="sm" onClick={() => navigate('/policies/network/new')}>+ New Policy</Button>
-              <Button size="sm" variant="outline" onClick={() => navigate('/policies/network/from-traffic')}>+ From Traffic</Button>
+              <Button size="sm" variant="outline" disabled={!kinds.cilium}
+                onClick={() => navigate('/policies/network/from-traffic')}>
+                + From Traffic{kinds.cilium ? '' : ' (Cilium not installed)'}
+              </Button>
               <Button size="sm" variant="outline" onClick={() => navigate('/policies/network/new?mode=yaml')}>+ New YAML</Button>
             </>
           )}

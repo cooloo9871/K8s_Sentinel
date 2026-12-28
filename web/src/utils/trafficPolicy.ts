@@ -31,8 +31,12 @@ export function defaultSelection(rows: TrafficRow[], kind: NetworkPolicyKind): S
  * - blocked: it got through, and would not.
  * - denied: it was being denied already, and nothing here lets it through.
  * - unknown: there is no saying. A rule allows it, but it was being denied by
- *   something, or a policy that can deny it has changed since it was last
- *   seen getting through.
+ *   something, or a policy that can stop it was written since it was last seen
+ *   getting through; or a ticked rule is wide enough that it may reach it.
+ *
+ * A connection is judged against every ticked rule, not its own row's alone:
+ * a rule for every port of a peer, or for every peer on a port, lets through
+ * rows that are not ticked.
  *
  * A direction with no ticked row is left out of the policy and stays as it
  * is: nothing in it is blocked by this policy, ticked or not.
@@ -45,21 +49,69 @@ export interface Preview {
   count: Record<Outcome, number>
 }
 
+type Cover = 0 | 1 | 2 // no, there is no saying, yes
+
+/** What a row's peer is: its own rule, of this kind or else of the other. */
+function identity(row: TrafficRow, kind: NetworkPolicyKind): TrafficRule[] {
+  const own = rulesOf(row, kind)
+  return own.length > 0 ? own : (row.cilium ?? row.native ?? [])
+}
+
+const EVERYWHERE = new Set(['0.0.0.0/0', '::/0'])
+
+function coversPeer(rule: TrafficRule, self: TrafficRule[]): Cover {
+  if (rule.peerKind === 'any' || (rule.peerKind === 'entity' && rule.entity === 'all')) return 2
+  // No rule says what the row's peer is: a pod whose workload is gone, an
+  // address with no identity. A rule for one peer by name may or may not be it.
+  if (self.length === 0) return 1
+  const outside = (r: TrafficRule) => r.peerKind === 'cidr' || (r.peerKind === 'entity' && r.entity === 'world')
+  const one = (me: TrafficRule): Cover => {
+    switch (rule.peerKind) {
+      case 'entity':
+        if (rule.entity === 'cluster') return outside(me) ? 0 : 2
+        if (rule.entity === 'world') return outside(me) ? 2 : 0
+        return me.peerKind === 'entity' && me.entity === rule.entity ? 2 : 0
+      case 'cidr':
+        if (me.peerKind === 'cidr' && me.cidr === rule.cidr) return 2
+        if (!EVERYWHERE.has(rule.cidr ?? '')) return 0
+        // Every address is everything outside. Whether it is also the
+        // cluster's own pods and nodes depends on the CNI.
+        return outside(me) ? 2 : 1
+      case 'labels':
+        if (me.peerKind === 'any' || (me.peerKind === 'entity' && me.entity === 'cluster')) return 1
+        if (me.peerKind !== 'labels' || (me.namespace ?? '') !== (rule.namespace ?? '')) return 0
+        return Object.entries(rule.labels ?? {}).every(([k, v]) => me.labels?.[k] === v) ? 2 : 0
+    }
+    return 0
+  }
+  // A row written as several rules, a node as host and remote-node, is let
+  // through only by all of them.
+  return Math.min(...self.map(one)) as Cover
+}
+
+function coversPort(rule: TrafficRule, row: TrafficRow): Cover {
+  if (!rule.ports?.length) return 2
+  if (row.port === 'dynamic' || row.protocol.startsWith('ICMP')) return 0
+  const protocols = row.protocol.split('+')
+  const hit = protocols.filter(proto => rule.ports!.some(p => p.port === row.port && p.protocol === proto)).length
+  return hit === protocols.length ? 2 : hit > 0 ? 1 : 0
+}
+
 export function preview(rows: TrafficRow[], selected: Set<string>, kind: NetworkPolicyKind): Preview {
   const ticked = (r: TrafficRow) => selected.has(r.id) && writable(r, kind)
-  const restricted = {
-    ingress: rows.some(r => r.direction === 'ingress' && ticked(r)),
-    egress: rows.some(r => r.direction === 'egress' && ticked(r)),
-  }
+  const rules = { ingress: [] as TrafficRule[], egress: [] as TrafficRule[] }
+  for (const r of rows) if (ticked(r)) rules[r.direction].push(...rulesOf(r, kind))
   const out: Preview = { rows: [], count: { allowed: 0, blocked: 0, denied: 0, unknown: 0 } }
   for (const row of rows) {
     if (row.probe) continue
-    const untouched = !restricted[row.direction]
+    const untouched = rules[row.direction].length === 0
+    const self = identity(row, kind)
+    const cover = Math.max(0, ...rules[row.direction].map(r => Math.min(coversPeer(r, self), coversPort(r, row)))) as Cover
     let outcome: Outcome
-    if (row.blocked) outcome = ticked(row) ? 'unknown' : 'denied'
+    if (row.blocked) outcome = cover > 0 ? 'unknown' : 'denied'
     else if (untouched) outcome = row.doubtUntouched ? 'unknown' : 'allowed'
-    else if (ticked(row)) outcome = row.doubt ? 'unknown' : 'allowed'
-    else outcome = 'blocked'
+    else if (cover === 2) outcome = row.doubt ? 'unknown' : 'allowed'
+    else outcome = cover === 1 ? 'unknown' : 'blocked'
     out.rows.push({ row, outcome, untouched })
     out.count[outcome] += row.connections
   }

@@ -39,8 +39,11 @@ function KindBadge({ kind }: { kind: string }) {
   return <Badge variant="secondary" className="font-mono text-[10px]">{kind}</Badge>
 }
 
-function Peer({ row }: { row: TrafficRow }) {
-  const under = [row.peer.namespace, row.peer.detail].filter(Boolean).join(' · ')
+function Peer({ row, kind }: { row: TrafficRow; kind: NetworkPolicyKind }) {
+  // The address the rule is written with, where the peer's name does not say it.
+  const cidr = rulesOf(row, kind).find(r => r.peerKind === 'cidr')?.cidr
+  const written = cidr && cidr !== row.peer.name && cidr !== row.peer.detail ? cidr : ''
+  const under = [row.peer.namespace, row.peer.detail, written].filter(Boolean).join(' · ')
   return (
     <div className="flex min-w-0 items-start gap-2">
       <KindBadge kind={row.peer.kind} />
@@ -81,9 +84,13 @@ function Marks({ row, proposal, kind }: { row: TrafficRow; proposal: TrafficProp
   return (
     <div className="flex flex-wrap gap-1">
       {row.probe && <Badge variant="secondary" className="text-[10px]">Probe</Badge>}
-      {row.denied && <Mark color="red">{row.deniedBy ? `Denied by ${row.deniedBy}` : 'Denied'}</Mark>}
+      {row.blocked && <Mark color="red">{row.deniedBy ? `Denied by ${row.deniedBy}` : 'Denied'}</Mark>}
+      {row.denied && !row.blocked && (
+        <Mark color="amber">Denied {row.deniedAt ? <RelativeTime iso={row.deniedAt} /> : 'earlier'}</Mark>
+      )}
       {row.new && <Mark color="red">First seen <RelativeTime iso={row.firstSeen} /></Mark>}
       {row.note && <Mark color="amber">{row.note}</Mark>}
+      {row.alsoMatches && row.alsoMatches.length > 0 && <Mark color="amber">Also {row.alsoMatches.join(', ')}</Mark>}
       {ciliumOnly && (kind === 'cilium' || !row.note) && <Mark color="blue">Cilium only</Mark>}
       {row.rare && !row.new && !row.denied && !row.probe && (
         <Mark color="amber">{row.hoursSeen} of {proposal.hoursRecorded} hours</Mark>
@@ -117,7 +124,7 @@ function HourGrid({ proposal }: { proposal: TrafficProposal }) {
     const share = Math.log1p(flows) / Math.log1p(max)
     return share > 0.75 ? 'bg-blue-700' : share > 0.5 ? 'bg-blue-500' : share > 0.25 ? 'bg-blue-400' : 'bg-blue-300'
   }
-  const full = proposal.hours.some(h => h.state === 'full')
+  const full = proposal.hours.some(h => h.state === 'part')
   return (
     <div className="flex flex-col gap-3">
       <div className="overflow-x-auto">
@@ -132,8 +139,8 @@ function HourGrid({ proposal }: { proposal: TrafficProposal }) {
               {hours.map((h, i) => (
                 <span key={i} data-state={h?.state}
                   className={`h-4 rounded-[3px] ${!h ? '' : h.state === 'traffic' ? shade(h.flows)
-                    : h.state === 'quiet' ? 'bg-blue-100' : h.state === 'full' ? 'bg-amber-200' : 'bg-muted'}`}
-                  style={h && (h.state === 'missing' || h.state === 'full') ? { backgroundImage: HATCH } : undefined} />
+                    : h.state === 'quiet' ? 'bg-blue-100' : h.state === 'part' ? 'bg-amber-200' : 'bg-muted'}`}
+                  style={h && (h.state === 'missing' || h.state === 'part') ? { backgroundImage: HATCH } : undefined} />
               ))}
             </div>
           ))}
@@ -162,6 +169,9 @@ function Summary({ proposal, children }: { proposal: TrafficProposal; children?:
       <CardContent className="flex flex-wrap items-center gap-x-3 gap-y-1.5 text-sm">
         <KindBadge kind={proposal.kind} />
         <span className="font-medium">{proposal.namespace} / {proposal.name}</span>
+        {proposal.alsoSelects.length > 0 && (
+          <Mark color="amber">Also selects {proposal.alsoSelects.map(w => w.name).join(', ')}</Mark>
+        )}
         <span className="text-muted-foreground">{formatTWShort(proposal.from)} – {formatTWShort(proposal.to)}</span>
         <span className={proposal.hoursRecorded < 24 ? 'text-amber-600' : 'text-muted-foreground'}>
           {proposal.hoursRecorded} / {proposal.hoursTotal} hours
@@ -206,7 +216,9 @@ export function TrafficPolicyPage() {
     setWorkloads([])
     if (!namespace) return
     let stale = false
-    trafficPolicyApi.workloads(namespace).then(w => { if (!stale) setWorkloads(w) }).catch(() => {})
+    trafficPolicyApi.workloads(namespace).then(w => { if (!stale) setWorkloads(w) }).catch(e => {
+      if (!stale) setError((e as { response?: { data?: { error?: string } } })?.response?.data?.error || '')
+    })
     return () => { stale = true }
   }, [namespace])
 
@@ -356,6 +368,24 @@ export function TrafficPolicyPage() {
                 </CardContent>
               </Card>
 
+              {proposal.alsoSelects.length > 0 && (
+                <Card className="mb-4 gap-0 border-amber-500/50 py-0">
+                  <div className="flex flex-wrap items-center gap-2 border-b px-4 py-3">
+                    <span className="text-sm font-medium">Also Selected</span>
+                    <span className="font-mono text-xs text-muted-foreground">
+                      {Object.entries(proposal.selector).map(([k, v]) => `${k}=${v}`).join(', ')}
+                    </span>
+                  </div>
+                  <CardContent className="flex flex-wrap gap-x-5 gap-y-2 p-4 text-sm">
+                    {proposal.alsoSelects.map(w => (
+                      <span key={`${w.kind}/${w.name}`} className="flex items-center gap-2">
+                        <KindBadge kind={w.kind} /><span className="font-medium">{w.name}</span>
+                      </span>
+                    ))}
+                  </CardContent>
+                </Card>
+              )}
+
               <Card className="gap-0 py-0">
                 <div className="border-b px-4 py-3 text-sm font-medium">Policies on This Workload</div>
                 <Table>
@@ -454,7 +484,7 @@ export function TrafficPolicyPage() {
                             <Checkbox checked={on} disabled={!can} aria-label={`${r.peer.name} ${portLabel(r)}`}
                               onCheckedChange={v => toggle(r.id, v === true)} />
                           </TableCell>
-                          <TableCell><Peer row={r} /></TableCell>
+                          <TableCell><Peer row={r} kind={kind} /></TableCell>
                           <TableCell className="font-mono text-xs">{portLabel(r)}</TableCell>
                           <TableCell className="text-right tabular-nums">{formatCount(r.flows)}</TableCell>
                           <TableCell><Spread values={r.spread} /></TableCell>
@@ -518,7 +548,7 @@ export function TrafficPolicyPage() {
                     ) : rows.map(({ row: r, untouched }) => (
                       <TableRow key={r.id}>
                         <TableCell><DirectionBadge direction={r.direction} /></TableCell>
-                        <TableCell><Peer row={r} /></TableCell>
+                        <TableCell><Peer row={r} kind={kind} /></TableCell>
                         <TableCell className="font-mono text-xs">{portLabel(r)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatCount(r.connections)}</TableCell>
                         <TableCell className="text-right tabular-nums">{formatCount(r.flows)}</TableCell>
