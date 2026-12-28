@@ -90,6 +90,9 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 	t.Cleanup(answers.Close)
 
 	events, admissions := security.NewStore(at("security.json")), admission.NewStore(at("admission.json"))
+	// A write of the admission store that is still landing would race with the
+	// removal of the test's directory.
+	t.Cleanup(admissions.WaitForFlush)
 	alerts, syslogs, registries := alert.NewStore(at("alerts.json")), rsyslog.NewStore(at("rsyslog.json")), registry.NewStore(at("registries.json"))
 	space := &audit.Space{Free: 10 << 30, Total: 20 << 30}
 	s := &auditServer{

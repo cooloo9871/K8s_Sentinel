@@ -71,17 +71,45 @@ func timeDiffSecs(t1, t2 string) float64 {
 
 type eventFile struct {
 	Events    []Event          `json:"events"`
-	Retention *RetentionConfig `json:"retention,omitempty"`
+	Retention *storedRetention `json:"retention,omitempty"`
 }
 
 // RetentionConfig holds configurable retention for admission events.
 type RetentionConfig struct {
-	MaxEvents int `json:"maxEvents"`
-	TTLDays   int `json:"ttlDays"`
+	MaxWarnings  int `json:"maxWarnings"`
+	MaxCriticals int `json:"maxCriticals"`
+	TTLDays      int `json:"ttlDays"`
 }
 
+// MaxPerSeverity is the most events of one severity that can be asked for.
+const MaxPerSeverity = 5000
+
 func DefaultRetentionConfig() RetentionConfig {
-	return RetentionConfig{MaxEvents: 500, TTLDays: 30}
+	return RetentionConfig{MaxWarnings: 500, MaxCriticals: 500, TTLDays: 30}
+}
+
+// storedRetention is the retention on file. Up to v0.98.0 there was one number
+// for both severities, maxEvents, and nothing else is read by those versions.
+type storedRetention struct {
+	RetentionConfig
+	MaxEvents int `json:"maxEvents"`
+}
+
+// stored is the config as it is written. maxEvents is room for every event
+// kept: a version with one number cuts the list to it when it starts.
+func stored(cfg RetentionConfig) *storedRetention {
+	return &storedRetention{RetentionConfig: cfg, MaxEvents: cfg.MaxWarnings + cfg.MaxCriticals}
+}
+
+// config is the config a file holds. A file with the single number gives it to
+// each severity, so that whatever it kept under that number is still kept.
+func (r storedRetention) config() RetentionConfig {
+	cfg := r.RetentionConfig
+	if cfg.MaxWarnings == 0 && cfg.MaxCriticals == 0 {
+		cfg.MaxWarnings = min(r.MaxEvents, MaxPerSeverity)
+		cfg.MaxCriticals = cfg.MaxWarnings
+	}
+	return cfg
 }
 
 // Store holds VAP violation events in a ring buffer with file persistence.
@@ -94,12 +122,14 @@ type Store struct {
 	cfg    RetentionConfig
 	// A write to disk is under way, and the list has changed since it began.
 	flushing, flushAgain bool
+	// Flushes still in flight, for a test to wait for.
+	flushWG sync.WaitGroup
 }
 
 func NewStore(path string) *Store {
 	cfg := DefaultRetentionConfig()
 	s := &Store{
-		events: make([]Event, 0, cfg.MaxEvents),
+		events: make([]Event, 0, cfg.MaxWarnings+cfg.MaxCriticals),
 		seen:   make(map[string]struct{}),
 		subs:   make(map[chan Event]struct{}),
 		path:   path,
@@ -135,7 +165,7 @@ func (s *Store) load() {
 		return
 	}
 	if f.Retention != nil {
-		s.cfg = *f.Retention
+		s.cfg = f.Retention.config()
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
 	for _, e := range f.Events {
@@ -149,13 +179,8 @@ func (s *Store) load() {
 		s.seen[e.ID] = struct{}{}
 		s.events = append(s.events, e)
 	}
-	if len(s.events) > s.cfg.MaxEvents {
-		for _, old := range s.events[s.cfg.MaxEvents:] {
-			delete(s.seen, old.ID)
-		}
-		s.events = s.events[:s.cfg.MaxEvents]
-	}
 	sortEventsDesc(s.events)
+	s.capBySeverityLocked()
 }
 
 // sortEventsDesc sorts events newest-first in place using Go sort.
@@ -210,6 +235,7 @@ func (s *Store) flushLocked() {
 		return
 	}
 	s.flushing = true
+	s.flushWG.Add(1)
 	go s.writeUntilCurrent()
 }
 
@@ -217,6 +243,7 @@ func (s *Store) flushLocked() {
 var flushPause = time.Second
 
 func (s *Store) writeUntilCurrent() {
+	defer s.flushWG.Done()
 	for {
 		s.mu.RLock()
 		snapshot := make([]Event, len(s.events))
@@ -224,7 +251,7 @@ func (s *Store) writeUntilCurrent() {
 		cfgSnap := s.cfg
 		s.mu.RUnlock()
 
-		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap}); err != nil {
+		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: stored(cfgSnap)}); err != nil {
 			log.Printf("admission-store: flush marshal error: %v", err)
 		} else if err := os.WriteFile(s.path+".tmp", data, 0600); err != nil {
 			log.Printf("admission-store: flush write error: %v", err)
@@ -411,7 +438,7 @@ func (s *Store) Add(e Event) {
 	s.broadcast(e)
 }
 
-// applyRetentionLocked applies TTL and MaxEvents caps. Caller must hold s.mu.Lock().
+// applyRetentionLocked applies TTL and the caps of each severity. Caller must hold s.mu.Lock().
 func (s *Store) applyRetentionLocked() {
 	// TTL eviction first, then count cap
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
@@ -424,12 +451,28 @@ func (s *Store) applyRetentionLocked() {
 		kept = append(kept, e)
 	}
 	s.events = kept
-	if len(s.events) > s.cfg.MaxEvents {
-		for _, old := range s.events[s.cfg.MaxEvents:] {
-			delete(s.seen, old.ID)
+	s.capBySeverityLocked()
+}
+
+// capBySeverityLocked keeps the newest of each severity, up to its number, so
+// that neither can push the other out. "warning" is a warning and everything
+// else is counted as critical: no event is outside both numbers.
+func (s *Store) capBySeverityLocked() {
+	warnSlots, critSlots := s.cfg.MaxWarnings, s.cfg.MaxCriticals
+	kept := s.events[:0]
+	for _, e := range s.events {
+		slots := &critSlots
+		if e.Severity == "warning" {
+			slots = &warnSlots
 		}
-		s.events = s.events[:s.cfg.MaxEvents]
+		if *slots == 0 {
+			delete(s.seen, e.ID)
+			continue
+		}
+		*slots--
+		kept = append(kept, e)
 	}
+	s.events = kept
 }
 
 // List returns all stored events (newest first).
@@ -455,4 +498,9 @@ func ParseVAPMessage(msg string) (policy, binding, violation string) {
 		violation = msg
 	}
 	return
+}
+
+// WaitForFlush blocks until every flush started so far has finished. Test-only.
+func (s *Store) WaitForFlush() {
+	s.flushWG.Wait()
 }

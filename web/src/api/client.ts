@@ -513,7 +513,8 @@ export const securityRetentionApi = {
 }
 
 export interface AdmissionRetention {
-  maxEvents: number
+  maxWarnings: number
+  maxCriticals: number
   ttlDays: number
 }
 
