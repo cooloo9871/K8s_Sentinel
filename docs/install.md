@@ -263,7 +263,7 @@ oc -n sentinel-system create route edge sentinel --service=sentinel
 
 ### Clusters without Cilium
 
-Sentinel reads network flows from Hubble where the cluster runs Cilium. Anywhere else the installers apply `deploy/flow-agent.yaml`, and a cluster with Cilium never gets it. Tested on OpenShift 4.22 with OVN-Kubernetes, and on kind with OVN-Kubernetes, Calico 3.30 (IP-in-IP and VXLAN), kindnet and Flannel, the last three with kube-proxy in iptables mode. What each of them can and cannot tell is below.
+Sentinel reads network flows from Hubble where the cluster runs Cilium. Anywhere else the installers apply `deploy/flow-agent.yaml`, and a cluster with Cilium never gets it. Tested on OpenShift 4.22 with OVN-Kubernetes, and on kind with OVN-Kubernetes, Calico 3.30 (IP-in-IP and VXLAN), kindnet and Flannel, the last three with kube-proxy in iptables mode and kindnet also in nftables mode. What each of them can and cannot tell is below.
 
 What it adds, all in `sentinel-system`:
 
