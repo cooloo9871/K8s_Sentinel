@@ -308,6 +308,22 @@ func TestANameThatIsTwoEntriesIsNobody(t *testing.T) {
 	}
 }
 
+// Sentinel addresses an account by its name, in which a slash would be read
+// as the end of it: such an account could not be changed or removed.
+func TestANameWithASlashIsNoAccount(t *testing.T) {
+	d, f := newTestLDAP(t, ldapConfig())
+	dn := "cn=slash," + ldapPeople
+	f.entries[dn] = map[string][]string{"objectClass": {"person"}, "uid": {"team/amy"}}
+	f.passwords[dn] = "slash-pw"
+	f.entries[group("admins")]["uniqueMember"] = []string{dn}
+	if _, err := d.Authenticate("team/amy", "slash-pw"); !errors.Is(err, ErrDirectoryCredentials) {
+		t.Errorf("err = %v, want no such account", err)
+	}
+	if _, found, err := d.Lookup(d.store.Get(), "team/amy"); found || err != nil {
+		t.Errorf("found = %v, %v; want not found", found, err)
+	}
+}
+
 func TestWhatDoesNotMatchTheUserFilterIsNoAccount(t *testing.T) {
 	cfg := ldapConfig()
 	cfg.UserFilter = "(&(objectClass=inetOrgPerson)(employeeType=staff))"

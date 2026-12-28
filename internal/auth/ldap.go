@@ -17,7 +17,7 @@ var errTooManyGroups = errors.New("the account is in more groups than are read (
 
 // findLDAP looks an account up by the user name attribute and reads the
 // groups it is in. A name that is two entries' is nobody's, and so is an
-// entry with several names.
+// entry with several names, or with a name Sentinel cannot use.
 func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser, bool, error) {
 	name := strings.TrimSpace(username)
 	if name == "" {
@@ -38,7 +38,9 @@ func findLDAP(conn ldapConn, c DirectoryConfig, username string) (DirectoryUser,
 	}
 	e := res.Entries[0]
 	names := e.GetAttributeValues(c.UserAttribute)
-	if len(names) != 1 || names[0] == "" {
+	// Nor is a name with a slash in it: the account could be let in and then
+	// neither changed nor removed, its name being part of an address.
+	if len(names) != 1 || names[0] == "" || strings.Contains(names[0], "/") {
 		return DirectoryUser{}, false, nil
 	}
 	u := DirectoryUser{
