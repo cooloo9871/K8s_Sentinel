@@ -220,11 +220,11 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
               {presented?.error && <p role="alert" className="text-sm text-destructive">{presented.error}</p>}
               {presented?.cert && (
                 <div role="group" aria-label="Certificate of the server" className="mt-1 rounded-md border p-3 text-sm">
-                  <dl className="grid max-h-72 grid-cols-[auto_1fr] gap-x-4 gap-y-1 overflow-y-auto">
+                  <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-1">
                     <dt className="text-xs text-muted-foreground">Names</dt>
-                    <dd className="break-all font-mono text-xs">{presented.cert.names.join(', ') || presented.cert.subject}</dd>
+                    <dd className="max-h-20 overflow-y-auto break-all font-mono text-xs">{presented.cert.names.join(', ') || presented.cert.subject}</dd>
                     <dt className="text-xs text-muted-foreground">Issuer</dt>
-                    <dd className="break-all font-mono text-xs">{presented.cert.issuer}</dd>
+                    <dd className="max-h-20 overflow-y-auto break-all font-mono text-xs">{presented.cert.issuer}</dd>
                     <dt className="text-xs text-muted-foreground">Expires</dt>
                     <dd className="font-mono text-xs">{formatTWTime(presented.cert.notAfter)}</dd>
                     <dt className="text-xs text-muted-foreground">SHA-256</dt>
