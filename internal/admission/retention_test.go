@@ -39,7 +39,13 @@ func init() { flushPause = time.Millisecond }
 
 // newStore is an empty store on a file of the test's own.
 func newStore(t *testing.T) *Store {
-	s := NewStore(filepath.Join(t.TempDir(), "admission.json"))
+	return openStore(t, filepath.Join(t.TempDir(), "admission.json"))
+}
+
+// openStore is a store on the file given. A write still landing when the test
+// ends would race with the removal of its directory.
+func openStore(t *testing.T, path string) *Store {
+	s := NewStore(path)
 	t.Cleanup(s.WaitForFlush)
 	return s
 }
@@ -113,7 +119,7 @@ func TestTheSingleNumberOfAnOlderVersionIsEachSeveritys(t *testing.T) {
 		}
 		events = append(events, Event{ID: fmt.Sprint(i), Count: 1, Time: now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339), Name: fmt.Sprint(i), Severity: severity, Source: "audit"})
 	}
-	s := NewStore(oldFile(t, 8, events))
+	s := openStore(t, oldFile(t, 8, events))
 	if got, want := s.GetRetention(), (RetentionConfig{MaxWarnings: 8, MaxCriticals: 8, TTLDays: 45}); got != want {
 		t.Errorf("retention %+v, want %+v", got, want)
 	}
@@ -123,7 +129,7 @@ func TestTheSingleNumberOfAnOlderVersionIsEachSeveritys(t *testing.T) {
 
 	// More than a severity may be given is what an older version was left by
 	// this one: the two numbers together.
-	if got := NewStore(oldFile(t, 10000, nil)).GetRetention(); got.MaxWarnings != 5000 || got.MaxCriticals != 5000 {
+	if got := openStore(t, oldFile(t, 10000, nil)).GetRetention(); got.MaxWarnings != 5000 || got.MaxCriticals != 5000 {
 		t.Errorf("retention %+v, want 5000 of each", got)
 	}
 }
@@ -162,7 +168,7 @@ func TestAnOlderVersionKeepsEveryEventOfTheFile(t *testing.T) {
 	}
 
 	// And this version reads its own file as it wrote it.
-	again := NewStore(path)
+	again := openStore(t, path)
 	if got, want := again.GetRetention(), (RetentionConfig{MaxWarnings: 4, MaxCriticals: 3, TTLDays: 60}); got != want {
 		t.Errorf("after a restart retention is %+v, want %+v", got, want)
 	}
@@ -179,7 +185,7 @@ func TestAnEventOfNoKnownSeverityCountsAsCritical(t *testing.T) {
 	for i := 0; i < 4; i++ {
 		events = append(events, Event{ID: fmt.Sprint(i), Count: 1, Time: now.Add(-time.Duration(i) * time.Minute).Format(time.RFC3339), Name: fmt.Sprint(i), Source: "k8s-event"})
 	}
-	s := NewStore(oldFile(t, 4, events))
+	s := openStore(t, oldFile(t, 4, events))
 	if got := s.List(); len(got) != 4 {
 		t.Fatalf("%d events kept, want all 4", len(got))
 	}
