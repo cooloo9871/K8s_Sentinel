@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AuditEntry } from '../api/client'
-import { auditParams, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText } from './audit'
+import { auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText } from './audit'
 
 // As v0.95 recorded them.
 const old: AuditEntry = {
@@ -64,5 +64,27 @@ describe('what is shown of the log', () => {
     expect(lowSpace({ bytes: 0, free: 9, total: 100 })).toBe(true)
     expect(lowSpace({ bytes: 0, free: 10, total: 100 })).toBe(false)
     expect(lowSpace({ bytes: 0, free: 0, total: 0 })).toBe(false)
+  })
+})
+
+describe('a time in what an entry changed', () => {
+  const at = { path: 'quarantinedAt', before: '2026-12-24T02:24:44Z', after: '2026-12-24T18:00:01+08:00' }
+  it('is shown as the row shows its own, in Taipei time, before and after', () => {
+    expect(changeValue('Pod', at, 'before')).toBe('2026/12/24 10:24:44')
+    expect(changeValue('Pod', at, 'after')).toBe('2026/12/24 18:00:01')
+  })
+  it('is left as stored when it is not a time', () => {
+    for (const stored of ['yesterday', '2026-12-24', '1', '2026-13-45T99:00:00Z', '']) {
+      expect(changeValue('Pod', { path: 'quarantinedAt', after: stored }, 'after')).toBe(stored)
+    }
+    expect(changeValue('Pod', { path: 'quarantinedAt', after: 'x' }, 'before')).toBeUndefined()
+  })
+  it('is only read in a field that holds one', () => {
+    const typed = '2026-12-24T02:24:44Z'
+    expect(changeValue('Pod', { path: 'quarantinedBy', after: typed }, 'after')).toBe(typed)
+    expect(changeValue('Network policy', { path: 'quarantinedAt', after: typed }, 'after')).toBe(typed)
+    expect(changeValue('Network policy', { path: 'metadata.annotations.sentinel.io/quarantined-at', after: typed }, 'after')).toBe(typed)
+    expect(changeValue('User', { path: 'username', after: typed }, 'after')).toBe(typed)
+    expect(changeValue(undefined, { path: 'quarantinedAt', after: typed }, 'after')).toBe(typed)
   })
 })
