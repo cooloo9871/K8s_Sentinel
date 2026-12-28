@@ -11,7 +11,7 @@ import { auditApi, namespaceApi, type AuditChange, type AuditEntry, type AuditLi
 import { FilterPopover } from '../components/FilterPopover'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { CELL_WRAP } from '../components/SettingsLayout'
-import { formatTWTime } from '../utils/time'
+import { formatTWTime, parseTWTime } from '../utils/time'
 import {
   auditParams, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, type AuditFilter,
 } from '../utils/audit'
@@ -23,6 +23,11 @@ function StatusBadge({ status }: { status: number }) {
     </Badge>
   )
 }
+
+// The range is typed, not picked: a date field of the browser's own is drawn in
+// the browser's language.
+const RANGE_FORMAT = 'YYYY/MM/DD HH:mm'
+const notATime = (text: string) => text.trim() !== '' && isNaN(parseTWTime(text))
 
 const mono = { wordBreak: 'break-all', overflowWrap: 'break-word', whiteSpace: 'pre-wrap' } as const
 
@@ -282,14 +287,14 @@ export function AuditLogPage() {
         ]} />
         <div className="flex items-center gap-1.5">
           <Input
-            type="datetime-local" aria-label="From" className="h-8 w-44 text-sm"
-            value={filter.from} max={filter.to || undefined}
+            aria-label="From" className="h-8 w-44 text-sm" placeholder={RANGE_FORMAT}
+            value={filter.from} aria-invalid={notATime(filter.from)}
             onChange={e => set('from')(e.target.value)}
           />
           <span className="text-muted-foreground">–</span>
           <Input
-            type="datetime-local" aria-label="To" className="h-8 w-44 text-sm"
-            value={filter.to} min={filter.from || undefined}
+            aria-label="To" className="h-8 w-44 text-sm" placeholder={RANGE_FORMAT}
+            value={filter.to} aria-invalid={notATime(filter.to)}
             onChange={e => set('to')(e.target.value)}
           />
         </div>

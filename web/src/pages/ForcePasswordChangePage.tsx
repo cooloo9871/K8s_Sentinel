@@ -56,7 +56,7 @@ export function ForcePasswordChangePage({ username, onDone }: Props) {
             Set a new password for <span className="font-medium text-foreground">{username}</span> before continuing.
             It must be at least {MIN_PASSWORD_LENGTH} characters.
           </p>
-          <form onSubmit={handleSubmit} className="flex flex-col gap-4">
+          <form noValidate onSubmit={handleSubmit} className="flex flex-col gap-4">
             <div className="flex flex-col gap-1.5">
               <Label htmlFor="new">New password</Label>
               <Input

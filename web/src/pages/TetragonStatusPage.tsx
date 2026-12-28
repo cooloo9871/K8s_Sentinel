@@ -3,7 +3,7 @@ import { IconRefresh, IconServer } from '@tabler/icons-react'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { formatTWTime } from '../utils/time'
+import { formatCount, formatTWTime } from '../utils/time'
 import { isLosing, isNotDetected, missingNodesMessage, type RelayNodes } from '../utils/ingestion'
 import { vulnApi, type VulnOverview } from '../api/client'
 import { scannerState } from '../utils/vulnerabilities'
@@ -43,7 +43,7 @@ function LostRows({ lost, lastLostAt, noun }: { lost?: number; lastLostAt?: stri
     <>
       <div className="flex justify-between">
         <span className="text-muted-foreground">{noun} lost</span>
-        <span className="text-amber-600 font-medium">{lost.toLocaleString()}</span>
+        <span className="text-amber-600 font-medium">{formatCount(lost)}</span>
       </div>
       {lastLostAt && (
         <div className="flex justify-between">
