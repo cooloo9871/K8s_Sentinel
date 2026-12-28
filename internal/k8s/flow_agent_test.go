@@ -8,7 +8,11 @@ import (
 	"testing"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	dynfake "k8s.io/client-go/dynamic/fake"
 	k8sfake "k8s.io/client-go/kubernetes/fake"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/pbflow"
@@ -25,6 +29,7 @@ func tcpRecord(flags uint32) *pbflow.Record {
 		Transport: &pbflow.Transport{SrcPort: 41000, DstPort: 80, Protocol: 6},
 		AgentIp:   v4(10, 0, 0, 5),
 		Flags:     flags,
+		Packets:   1,
 	}
 }
 
@@ -63,9 +68,13 @@ func TestDropCountsOnlyByTheReportingNodesNumbering(t *testing.T) {
 	tr.setCauses("10.0.0.5", map[string]uint32{"OVS_DROP_EXPLICIT": 0x20003, "SKB_DROP_REASON_TCP_FLAGS": 24})
 	tr.setCauses("10.0.0.6", map[string]uint32{"OVS_DROP_EXPLICIT": 0x30003, "SKB_DROP_REASON_TCP_FLAGS": 29})
 
+	port := uint32(41000)
 	dropped := func(agent *pbflow.IP, cause uint32) CiliumFlow {
 		r := tcpRecord(tcpSYN | tcpACK)
 		r.AgentIp, r.PktDropPackets, r.PktDropLatestDropCause = agent, 1, cause
+		// Each a connection of its own, with packets the agent saw.
+		port++
+		r.Packets, r.Transport.SrcPort = 3, port
 		f, _ := tr.translate(r, testIPs, testNodes, time.Now())
 		return f
 	}
@@ -368,13 +377,14 @@ func TestTheAgentsHandshakeAnswerIsMarked(t *testing.T) {
 	}
 }
 
-// The same connection between pods on two nodes comes from the agent of each.
-// Counted from both it is twice what happened, so the node of the pod that
-// opened it is the one believed, for the request and for the answer alike.
+// The same connection between two nodes comes from the agent of each. Counted
+// from both it is twice what happened, so the first node to report it is the
+// one believed, for the request and for the answer alike.
 func TestAConnectionAcrossNodesIsCountedOnce(t *testing.T) {
 	ips := map[string]IPInfo{
-		"10.1.0.7": {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod", Node: "w1"},
-		"10.1.1.9": {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod", Node: "w2"},
+		"10.1.0.7":  {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod", Node: "w1"},
+		"10.1.1.9":  {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod", Node: "w2"},
+		"10.96.0.8": {IP: "10.96.0.8", Name: "web", Namespace: "demo", Kind: "service"},
 	}
 	from := func(agent *pbflow.IP, reply bool) *pbflow.Record {
 		r := tcpRecord(tcpACK)
@@ -389,8 +399,6 @@ func TestAConnectionAcrossNodesIsCountedOnce(t *testing.T) {
 	now := time.Now()
 
 	tr := newFlowTranslator()
-	tr.setCauses("10.0.0.5", nil)
-	tr.setCauses("10.0.0.6", nil)
 	for _, c := range []struct {
 		name  string
 		agent *pbflow.IP
@@ -401,25 +409,256 @@ func TestAConnectionAcrossNodesIsCountedOnce(t *testing.T) {
 		{"request seen where it arrived", w2, false, false},
 		{"answer seen where the connection was opened", w1, true, true},
 		{"answer seen where it was sent", w2, true, false},
+		{"request seen where it was opened, again", w1, false, true},
 	} {
 		if _, ok := tr.translate(from(c.agent, c.reply), ips, testNodes, now); ok != c.keep {
 			t.Errorf("%s: kept = %v, want %v", c.name, ok, c.keep)
 		}
 	}
 
-	// A drop is reported where it happened and nowhere else.
+	// A node that stops reporting a connection leaves it to the other.
+	if _, ok := tr.translate(from(w2, false), ips, testNodes, now.Add(2*time.Minute)); !ok {
+		t.Error("a connection its first node went quiet about was left unreported")
+	}
+
+	// A drop is reported where it happened, whoever reports what got through.
 	tr.setCauses("10.0.0.6", map[string]uint32{"OVS_DROP_EXPLICIT": 8})
 	drop := from(w2, false)
 	drop.PktDropPackets, drop.PktDropLatestDropCause = 1, 8
 	if f, ok := tr.translate(drop, ips, testNodes, now); !ok || f.Verdict != "dropped" {
 		t.Errorf("a drop on the far node = %+v, %v, want it kept", f, ok)
 	}
+}
 
-	// With no agent on the opener's node, the other node's word is all there is.
-	alone := newFlowTranslator()
-	alone.setCauses("10.0.0.6", nil)
-	if _, ok := alone.translate(from(w2, false), ips, testNodes, now); !ok {
-		t.Error("the only report of a connection was dropped")
+// Through a Service, the node a connection was opened on may see nothing of it
+// but the Service's address: with kube-proxy and an IP-in-IP tunnel (Calico's
+// default) the translated packet leaves through a device the agent cannot
+// read. The node it arrives on is then the only one to report it with the
+// pod's address, and is believed.
+func TestAConnectionThroughAServiceToAnotherNodeIsRecorded(t *testing.T) {
+	ips := map[string]IPInfo{
+		"10.1.0.7":  {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod", Node: "w1"},
+		"10.1.1.9":  {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod", Node: "w2"},
+		"10.96.0.8": {IP: "10.96.0.8", Name: "web", Namespace: "demo", Kind: "service"},
+	}
+	tr, now := newFlowTranslator(), time.Now()
+	tr.setCauses("10.0.0.5", nil)
+	tr.setCauses("10.0.0.6", nil)
+
+	// Where it was opened: to the Service's address and port.
+	opened := tcpRecord(tcpSYN | tcpACK)
+	opened.Network.DstAddr = v4(10, 96, 0, 8)
+	if f, ok := tr.translate(opened, ips, testNodes, now); ok {
+		t.Errorf("the record to the Service's address was kept: %+v", f)
+	}
+	// Where it arrived: to the pod, on the port the pod listens on.
+	arrived := tcpRecord(tcpSYN | tcpACK)
+	arrived.AgentIp = v4(10, 0, 0, 6)
+	arrived.Transport.DstPort = 8080
+	f, ok := tr.translate(arrived, ips, testNodes, now)
+	if !ok {
+		t.Fatal("the only record of the connection with the pod's address was dropped")
+	}
+	if f.SrcPod != "client" || f.DstPod != "web" || f.DstPort != 8080 || f.Verdict != "allowed" || f.IsReply {
+		t.Errorf("flow = %+v, want client to web:8080, allowed", f)
+	}
+}
+
+// What a node dropped without the agent seeing it on any interface is not
+// traffic: a connection closing, a packet for a socket that is gone. On a node
+// that shares its kernel with others (kind's do) it is not even the node's own.
+func TestADropAndNothingElseIsNoTraffic(t *testing.T) {
+	tr, now := newFlowTranslator(), time.Now()
+	tr.setCauses("10.0.0.5", map[string]uint32{"SKB_DROP_REASON_NETFILTER_DROP": 11, "SKB_DROP_REASON_QUEUE_PURGE": 88})
+	r := tcpRecord(0)
+	r.Packets, r.PktDropPackets, r.PktDropLatestDropCause, r.PktDropLatestFlags = 0, 1, 88, 0x200
+	if f, ok := tr.translate(r, testIPs, testNodes, now); ok {
+		t.Errorf("a record of nothing but a dropped packet was kept as %+v", f)
+	}
+}
+
+// The agent also reports an address translation by itself, of a connection
+// whose packets it saw on no interface. An opening nobody answered, sent on
+// under the node's address, looked like traffic that way.
+func TestATranslationAndNothingElseIsNoTraffic(t *testing.T) {
+	tr, r := newFlowTranslator(), tcpRecord(0)
+	r.Packets = 0
+	r.Xlat = &pbflow.Xlat{SrcAddr: v4(10, 0, 0, 5), DstAddr: r.Network.DstAddr, SrcPort: 40000, DstPort: 8080}
+	if f, ok := tr.translate(r, testIPs, testNodes, time.Now()); ok {
+		t.Errorf("a record of nothing but a translation was kept as %+v", f)
+	}
+}
+
+// Calico, kindnet and every other network that enforces policy with the
+// kernel's packet filter drop with one cause, which the kernel also gives for
+// whatever else a filter rule drops. It is a denial where the packet dropped
+// is the one that opens a connection, and nothing of the connection got past.
+func TestAPacketFilterDropOfAnOpeningIsADenial(t *testing.T) {
+	now := time.Now()
+	causes := map[string]uint32{"SKB_DROP_REASON_NETFILTER_DROP": 11}
+	rec := func(packets uint64, flags, dropped uint32) *pbflow.Record {
+		r := tcpRecord(flags)
+		r.Packets, r.PktDropPackets, r.PktDropLatestDropCause, r.PktDropLatestFlags = packets, 1, 11, dropped
+		return r
+	}
+	for _, c := range []struct {
+		name string
+		r    *pbflow.Record
+	}{
+		{"the SYN, seen on the pod's interface and dropped", rec(1, tcpSYN, tcpSYN)},
+		{"the SYN, dropped after the Service's translation and seen nowhere", rec(0, 0, tcpSYN)},
+	} {
+		tr := newFlowTranslator()
+		tr.setCauses("10.0.0.5", causes)
+		if f, ok := tr.translate(c.r, testIPs, testNodes, now); !ok || !f.IsPolicyDenial() {
+			t.Errorf("%s = %+v %v, want a policy denial", c.name, f, ok)
+		}
+	}
+
+	// A packet of a connection that is open, dropped by a rule: not a denial of
+	// the connection.
+	tr := newFlowTranslator()
+	tr.setCauses("10.0.0.5", causes)
+	if f, ok := tr.translate(rec(9, tcpSYN|tcpACK, tcpACK), testIPs, testNodes, now); !ok || f.Verdict != "allowed" {
+		t.Errorf("an open connection that lost a packet = %+v %v, want it allowed", f, ok)
+	}
+	// And of one the agent saw nothing of: nothing to say.
+	if f, ok := tr.translate(rec(0, 0, tcpACK), testIPs, testNodes, now); ok {
+		t.Errorf("a stray dropped packet was kept as %+v", f)
+	}
+
+	// UDP opens nothing. It is denied where every packet of the record was dropped.
+	udp := func(packets, dropped uint64) *pbflow.Record {
+		r := tcpRecord(0)
+		r.Transport.Protocol = 17
+		r.Packets, r.PktDropPackets, r.PktDropLatestDropCause = packets, dropped, 11
+		return r
+	}
+	if f, ok := tr.translate(udp(2, 2), testIPs, testNodes, now); !ok || !f.IsPolicyDenial() {
+		t.Errorf("UDP dropped whole = %+v %v, want a policy denial", f, ok)
+	}
+	if f, ok := tr.translate(udp(40, 1), testIPs, testNodes, now); !ok || f.Verdict != "allowed" {
+		t.Errorf("UDP that lost one packet of many = %+v %v, want it allowed", f, ok)
+	}
+}
+
+// kind's nodes share one kernel, and the agent of each reports every drop of
+// all of them.
+func TestADenialReportedByTwoNodesIsCountedOnce(t *testing.T) {
+	tr, now := newFlowTranslator(), time.Now()
+	kept := 0
+	for _, agent := range []*pbflow.IP{v4(10, 0, 0, 5), v4(10, 0, 0, 6), v4(10, 0, 0, 5)} {
+		tr.setCauses(pbAddr(agent), map[string]uint32{"SKB_DROP_REASON_NETFILTER_DROP": 11})
+		r := tcpRecord(0)
+		r.AgentIp, r.PktDropPackets, r.PktDropLatestDropCause, r.PktDropLatestFlags = agent, 1, 11, tcpSYN
+		if _, ok := tr.translate(r, testIPs, testNodes, now); ok {
+			kept++
+		}
+	}
+	if kept != 2 {
+		t.Errorf("kept %d of three reports, want the two of the node that reported first", kept)
+	}
+}
+
+// The API server and every other Service of pods on the host network end at a
+// node's address. Nothing sees such a connection with the pod that opened it
+// and the node it reached together, except the agent that watched the
+// Service's address being translated, and says so in the same record.
+func TestAServiceThatEndsAtANodeIsRecordedByItsTranslation(t *testing.T) {
+	ips := map[string]IPInfo{
+		"10.1.0.7":  {IP: "10.1.0.7", Name: "client", Namespace: "demo", Kind: "pod", Node: "w1"},
+		"10.1.1.9":  {IP: "10.1.1.9", Name: "web", Namespace: "demo", Kind: "pod", Node: "w2"},
+		"10.96.0.1": {IP: "10.96.0.1", Name: "kubernetes", Namespace: "default", Kind: "service"},
+		"10.96.0.8": {IP: "10.96.0.8", Name: "web", Namespace: "demo", Kind: "service"},
+	}
+	toService := func(service, backend *pbflow.IP, port uint32) *pbflow.Record {
+		r := tcpRecord(tcpSYN | tcpACK)
+		r.Packets = 6
+		r.Network.DstAddr, r.Transport.DstPort = service, 443
+		// The source as the node rewrote it on the way out, which is not the
+		// pod's and is not used.
+		r.Xlat = &pbflow.Xlat{SrcAddr: v4(10, 0, 0, 5), SrcPort: 14448, DstAddr: backend, DstPort: port}
+		return r
+	}
+	tr, now := newFlowTranslator(), time.Now()
+
+	f, ok := tr.translate(toService(v4(10, 96, 0, 1), v4(10, 0, 0, 6), 6443), ips, testNodes, now)
+	if !ok {
+		t.Fatal("a connection to the API server through its Service was not recorded")
+	}
+	if f.SrcPod != "client" || f.DstIP != "10.0.0.6" || f.DstPort != 6443 || f.Verdict != "allowed" || f.IsReply {
+		t.Errorf("flow = %+v, want client to 10.0.0.6:6443, allowed", f)
+	}
+
+	// Where the network does not rewrite the source, the same agent has the
+	// connection once more as it left the node. It is one connection.
+	left := tcpRecord(tcpSYN | tcpACK)
+	left.Network.DstAddr, left.Transport.DstPort = v4(10, 0, 0, 6), 6443
+	if f, ok := tr.translate(left, ips, testNodes, now); ok {
+		t.Errorf("the same connection was recorded again as %+v", f)
+	}
+	// Its answer is not counted, and is the proof that it was answered.
+	answer := tcpRecord(tcpSYNACK | tcpACK)
+	answer.Network.SrcAddr, answer.Network.DstAddr = v4(10, 0, 0, 6), v4(10, 1, 0, 7)
+	answer.Transport.SrcPort, answer.Transport.DstPort = 6443, 41000
+	if f, ok := tr.translate(answer, ips, testNodes, now); !ok || !f.IsReply || !f.Answered {
+		t.Errorf("the answer = %+v %v, want a reply marked answered", f, ok)
+	}
+
+	// A Service of pods is recorded where the pod's own address is seen, as
+	// it always was.
+	if f, ok := tr.translate(toService(v4(10, 96, 0, 8), v4(10, 1, 1, 9), 8080), ips, testNodes, now); ok {
+		t.Errorf("the record to a Service of pods was kept: %+v", f)
+	}
+	// A translation the agent watched for a connection it saw no packet of,
+	// which is another node's on a kernel that is shared.
+	none := toService(v4(10, 96, 0, 1), v4(10, 0, 0, 6), 6443)
+	none.Packets, none.Transport.SrcPort = 0, 41001
+	if f, ok := tr.translate(none, ips, testNodes, now); ok {
+		t.Errorf("a translation and no packet was kept as %+v", f)
+	}
+}
+
+// Calico gives pods addresses out of blocks of its own, which are in no
+// node's pod range. A pod made a moment ago is known for one all the same, by
+// the range of the whole cluster.
+func TestThePodNetworkIsTheClustersWhereNodesHaveNoRangeOfTheirOwn(t *testing.T) {
+	typed := k8sfake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}, Spec: corev1.NodeSpec{PodCIDR: "10.244.1.0/24"}},
+		&corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: "kube-controller-manager-cp", Namespace: "kube-system", Labels: map[string]string{"component": "kube-controller-manager"}},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Command: []string{"kube-controller-manager", "--cluster-cidr=10.244.0.0/16"}}}},
+		},
+	)
+	s := &Store{typed: typed, client: dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
+		ciliumNodeGVR: "CiliumNodeList", serviceCIDRGVR: "ServiceCIDRList",
+	})}
+	s.flowSource.Store("agent")
+	nodes := s.ListNodeIPMap(context.Background())
+	if !IPInCIDRs("10.244.216.196", nodes.PodCIDRs) {
+		t.Fatalf("an address of one of Calico's blocks is not in the pod network: %v", nodes.PodCIDRs)
+	}
+	r := tcpRecord(tcpSYN)
+	r.Network.SrcAddr = v4(10, 244, 216, 196)
+	if !newFlowTranslator().dueForNames(&pbflow.Records{Entries: []*pbflow.Record{r}}, testIPs, nodes, time.Now()) {
+		t.Error("a new pod's address did not ask for the map to be read again")
+	}
+}
+
+func TestCalicoNodeAddresses(t *testing.T) {
+	m := NodeIPMap{IPToName: map[string]string{}}
+	calicoNodeAddresses(&m, "w1", map[string]string{
+		"projectcalico.org/IPv4Address":         "10.0.0.5/24",
+		"projectcalico.org/IPv4IPIPTunnelAddr":  "10.244.134.128",
+		"projectcalico.org/IPv4VXLANTunnelAddr": "10.244.134.129",
+	})
+	if m.IPToName["10.244.134.128"] != "w1" || m.IPToName["10.244.134.129"] != "w1" || len(m.IPToName) != 2 {
+		t.Errorf("the node's tunnel addresses are not the node's: %v", m.IPToName)
+	}
+	m = NodeIPMap{IPToName: map[string]string{}}
+	calicoNodeAddresses(&m, "w2", map[string]string{"k8s.ovn.org/node-id": "5"})
+	if len(m.IPToName) != 0 {
+		t.Errorf("a node that is not Calico's got addresses: %v", m.IPToName)
 	}
 }
 

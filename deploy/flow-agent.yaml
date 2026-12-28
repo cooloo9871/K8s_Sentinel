@@ -140,6 +140,14 @@ spec:
                   fieldPath: status.hostIP
             - name: ENABLE_PKT_DROPS
               value: "true"
+            # What a Service's address was translated to, said in the record of
+            # the connection to that address. A connection to the API server,
+            # or to any Service of pods on the host network, is seen nowhere
+            # else with the pod that opened it. Read from the kernel's own
+            # address translation, which kube-proxy (iptables and nftables) and
+            # OVN-Kubernetes use.
+            - name: ENABLE_PKT_TRANSLATION
+              value: "true"
             - name: ENABLE_DNS_TRACKING
               value: "true"
             # A DNS Service on port 53 is often served by pods on 5353

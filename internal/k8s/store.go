@@ -138,6 +138,9 @@ type Store struct {
 	nodeIPMu     sync.RWMutex
 	nodeIPData   *NodeIPMap
 	nodeIPExpiry time.Time
+	// The pod range of the whole cluster, read once: it is set when the
+	// cluster is made.
+	clusterPodCIDRs []string
 
 	// Vulnerability overview cache — see VulnerabilityOverview.
 	vulnMu      sync.RWMutex
@@ -1041,6 +1044,7 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 			}
 			result.PodCIDRs = append(result.PodCIDRs, node.Spec.PodCIDRs...)
 			ovnNodeAddresses(&result, node.Name, node.Annotations)
+			calicoNodeAddresses(&result, node.Name, node.Annotations)
 		}
 	}
 	if pods, err := s.typed.CoreV1().Pods("").List(ctx, fromCache); err == nil {
@@ -1061,6 +1065,18 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 	// node.Spec.PodCIDR. The authoritative per-node pod CIDRs and the
 	// cilium_host (CiliumInternalIP) addresses live in the CiliumNode CR.
 	if s.client != nil {
+		// Calico gives out addresses in blocks of its own and leaves each
+		// node the range Kubernetes numbered for it, which no pod is in. The
+		// cluster's range holds them all. Not asked for on Cilium, whose own
+		// say is below.
+		if s.FlowSource() == "agent" {
+			s.nodeIPMu.Lock()
+			if len(s.clusterPodCIDRs) == 0 {
+				s.clusterPodCIDRs = s.GetClusterCIDR(ctx).PodCIDRs
+			}
+			result.PodCIDRs = append(result.PodCIDRs, s.clusterPodCIDRs...)
+			s.nodeIPMu.Unlock()
+		}
 		cnList, cnErr := s.client.Resource(ciliumNodeGVR).List(ctx, fromCache)
 		if cnErr == nil {
 			for _, cn := range cnList.Items {
@@ -1093,6 +1109,18 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 		}
 	}
 	return result
+}
+
+// calicoNodeAddresses adds the addresses Calico gives a node on its tunnels.
+// What the node itself sends to a pod on another node carries one of them as
+// its source: a connection from a pod on the host network, and one that came
+// in by a NodePort. They are inside the pod network and are no pod's.
+func calicoNodeAddresses(result *NodeIPMap, node string, annotations map[string]string) {
+	for _, key := range []string{"IPv4IPIPTunnelAddr", "IPv4VXLANTunnelAddr", "IPv6VXLANTunnelAddr", "IPv4WireguardInterfaceAddr"} {
+		if ip := net.ParseIP(annotations["projectcalico.org/"+key]); ip != nil {
+			result.IPToName[ip.String()] = node
+		}
+	}
 }
 
 // ovnNodeAddresses adds what OVN-Kubernetes says of a node, which like Cilium

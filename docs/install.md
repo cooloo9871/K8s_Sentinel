@@ -263,12 +263,12 @@ oc -n sentinel-system create route edge sentinel --service=sentinel
 
 ### Clusters without Cilium
 
-Sentinel reads network flows from Hubble where the cluster runs Cilium. Anywhere else the installers apply `deploy/flow-agent.yaml`, and a cluster with Cilium never gets it. Tested on OpenShift 4.22 with OVN-Kubernetes; other CNIs are not tested yet.
+Sentinel reads network flows from Hubble where the cluster runs Cilium. Anywhere else the installers apply `deploy/flow-agent.yaml`, and a cluster with Cilium never gets it. Tested on OpenShift 4.22 with OVN-Kubernetes, and on kind with OVN-Kubernetes, Calico 3.30 (IP-in-IP and VXLAN), kindnet and Flannel, the last three with kube-proxy in iptables mode. What each of them can and cannot tell is below.
 
 What it adds, all in `sentinel-system`:
 
 - **A DaemonSet, `sentinel-flow-agent`**, one pod on every node with two containers:
-  - `agent` is the [NetObserv eBPF agent](https://github.com/netobserv/netobserv-ebpf-agent), the one underneath Red Hat's Network Observability Operator. It watches the node's packets and reports connections, DNS lookups and dropped packets. It observes and blocks nothing. It is privileged and on the host network, as every agent of this kind is.
+  - `agent` is the [NetObserv eBPF agent](https://github.com/netobserv/netobserv-ebpf-agent), the one underneath Red Hat's Network Observability Operator. It watches the node's packets and reports connections, DNS lookups, dropped packets and what a Service's address was translated to. It observes and blocks nothing. It is privileged and on the host network, as every agent of this kind is. It reads the translations from the kernel's own address translation (`nf_nat`), which every node has where kube-proxy or OVN-Kubernetes runs; on a node without it the agent does not start.
   - `drop-causes` is Sentinel's own image, unprivileged. The agent reports why a packet was dropped as a number, and each kernel numbers its causes as it was built: the same cause is one number on one node and another on the next, even between two patch releases of one kernel. This container reads the node's own numbering from `/sys/kernel/btf` and tells Sentinel, so that a connection a network policy dropped can be told from one that merely closed.
 - **A Service, `sentinel-flows`**, port 9443, where the agents send. Sentinel opens the port only when it finds the DaemonSet and no Cilium.
 - **Two Secrets**, made by Sentinel on first use. The port takes a caller only with a certificate signed by an authority Sentinel makes for itself: `sentinel-flow-tls` holds the authority and the port's certificate, and `sentinel-flow-agent-tls` holds the certificate the agents present, which is the one they mount. An agent on the host network cannot be singled out by a NetworkPolicy, so without this any pod in the cluster could send flows that never happened. The certificates last ten years and are not rotated. Delete both Secrets and restart Sentinel to have new ones made; the agents pick theirs up within five minutes.
@@ -277,12 +277,26 @@ What it adds, all in `sentinel-system`:
 
 What the Network Topology shows there, and what it does not:
 
-- **Connections, external destinations, and connections a network policy dropped**, in red with the policy named, and a Security Event for each. Only a drop the kernel reports as a policy's counts: on OVN-Kubernetes that is `OVS_DROP_EXPLICIT`. The packets a kernel drops for its own reasons are not drawn as denials.
+- **Connections, external destinations, and connections a network policy dropped**, in red with the policy named, and a Security Event for each. Only a drop the kernel reports as a policy's counts. On OVN-Kubernetes that is `OVS_DROP_EXPLICIT`. On Calico, and any other network whose policy drops packets in iptables or nftables, it is the packet filter's drop (`NETFILTER_DROP`) of the packet that opens a connection, or of every packet of a UDP exchange. The packets a kernel drops for its own reasons are not drawn as denials.
+- **A drop the kernel gives no reason for cannot be told from silence.** A TCP connection nobody answered is not drawn, whatever the reason. UDP has no answer to wait for, so UDP that a policy dropped out of the agent's sight is drawn as allowed traffic. Measured:
+
+  | Network | TCP a policy dropped | UDP a policy dropped |
+  |---|---|---|
+  | OVN-Kubernetes | denied | denied from the second packet on; a first packet alone is **drawn as allowed** |
+  | Calico, VXLAN | denied | denied |
+  | Calico, IP-in-IP, dropped on the node it was opened on | denied | denied |
+  | Calico, IP-in-IP, dropped on the node that received it | not drawn | **drawn as allowed** |
+  | kindnet | not drawn | **drawn as allowed** |
+
+  Open vSwitch decides on the first packet of a flow outside the kernel, which reports no drop for it, and drops the ones that follow in the kernel, which does. kindnet hands packets to its own program to decide, and the kernel reports no drop for the ones it refuses. Flannel enforces no policy. Do not read a UDP connection in those rows as proof that a policy lets it through.
+- **A connection through a Service is the connection to the pod behind it**, on the pod's own port, whichever node the pod is on. One to the API server, or to any Service of pods on the host network, is the connection to the node it ended at. With kube-proxy in IPVS mode those last two are not recorded.
+- **A NodePort is two connections**: the client's to the node and port it called, and the node's to the pod.
+- **Where nodes reach each other through an IP-in-IP tunnel** (Calico's default), an agent cannot read what its node receives through the tunnel, so it does not see a policy drop a connection that came from another node. Such a TCP connection is not drawn at all, as one nobody answered; UDP dropped that way is drawn as allowed, since from the sending node it is the same as UDP nobody answers. A connection dropped on the node it was opened on, by the sender's own egress policy or an AdminNetworkPolicy, is drawn as the denial it is. With VXLAN or no encapsulation both ends are seen.
 - **DNS lookups**, with the result code. The name asked for is reported for some lookups and not others, and on some kernels not at all (it was missing on RHEL CoreOS 9.4 and on Ubuntu 6.8).
 - **No HTTP detail.** Cilium sees requests because traffic passes its proxy. Nothing does here.
 - **Which side dropped a connection is not known.** The policies of the destination's ingress and of the source's egress are both named.
 - **Nothing for about 20 seconds after Sentinel starts.** Until every node has said how it numbers its drop causes, a dropped connection would look like an allowed one, so no flows are taken.
-- On OVN-Kubernetes, a node's own addresses on the pod network are named after the node. One of them comes from OVN's join network, 100.64.0.0/16 unless the cluster changed it; where it was changed, those addresses appear as plain external addresses.
+- On OVN-Kubernetes and Calico, a node's own addresses on the pod network are named after the node. One of them comes from OVN's join network, 100.64.0.0/16 unless the cluster changed it; where it was changed, those addresses appear as plain external addresses.
 
 A cluster that already runs the Network Observability Operator has its own copy of the same agent. The two together were not tested.
 

@@ -1,0 +1,355 @@
+svc-web-w	client-w	http://web-w.ft/hostname	10.244.134.130	44968	10.96.203.227	80	200	0
+svc-web-w	client-w	http://web-w.ft/hostname	10.244.134.130	44976	10.96.203.227	80	200	0
+svc-web-w	client-w	http://web-w.ft/hostname	10.244.134.130	44984	10.96.203.227	80	200	0
+svc-web-w	client-w	http://web-w.ft/hostname	10.244.134.130	44990	10.96.203.227	80	200	0
+svc-web-w	client-w	http://web-w.ft/hostname	10.244.134.130	45004	10.96.203.227	80	200	0
+svc-web-c	client-w	http://web-c.ft/hostname	10.244.134.130	52456	10.96.244.142	80	200	0
+svc-web-c	client-w	http://web-c.ft/hostname	10.244.134.130	52464	10.96.244.142	80	200	0
+svc-web-c	client-w	http://web-c.ft/hostname	10.244.134.130	52474	10.96.244.142	80	200	0
+svc-web-c	client-w	http://web-c.ft/hostname	10.244.134.130	52486	10.96.244.142	80	200	0
+svc-web-c	client-w	http://web-c.ft/hostname	10.244.134.130	52490	10.96.244.142	80	200	0
+pod-web-w	client-w	http://10.244.134.129:8080/hostname	10.244.134.130	45888	10.244.134.129	8080	200	0
+pod-web-w	client-w	http://10.244.134.129:8080/hostname	10.244.134.130	45902	10.244.134.129	8080	200	0
+pod-web-w	client-w	http://10.244.134.129:8080/hostname	10.244.134.130	45910	10.244.134.129	8080	200	0
+pod-web-w	client-w	http://10.244.134.129:8080/hostname	10.244.134.130	45918	10.244.134.129	8080	200	0
+pod-web-w	client-w	http://10.244.134.129:8080/hostname	10.244.134.130	45920	10.244.134.129	8080	200	0
+pod-web-c	client-w	http://10.244.112.198:8080/hostname	10.244.134.130	60458	10.244.112.198	8080	200	0
+pod-web-c	client-w	http://10.244.112.198:8080/hostname	10.244.134.130	60468	10.244.112.198	8080	200	0
+pod-web-c	client-w	http://10.244.112.198:8080/hostname	10.244.134.130	60470	10.244.112.198	8080	200	0
+pod-web-c	client-w	http://10.244.112.198:8080/hostname	10.244.134.130	60478	10.244.112.198	8080	200	0
+pod-web-c	client-w	http://10.244.112.198:8080/hostname	10.244.134.130	60492	10.244.112.198	8080	200	0
+headless-web-w	client-w	http://web-w-hl.ft:8080/hostname	10.244.134.130	45926	10.244.134.129	8080	200	0
+headless-web-w	client-w	http://web-w-hl.ft:8080/hostname	10.244.134.130	45934	10.244.134.129	8080	200	0
+headless-web-w	client-w	http://web-w-hl.ft:8080/hostname	10.244.134.130	45950	10.244.134.129	8080	200	0
+headless-web-w	client-w	http://web-w-hl.ft:8080/hostname	10.244.134.130	45960	10.244.134.129	8080	200	0
+headless-web-w	client-w	http://web-w-hl.ft:8080/hostname	10.244.134.130	45972	10.244.134.129	8080	200	0
+headless-web-c	client-w	http://web-c-hl.ft:8080/hostname	10.244.134.130	60494	10.244.112.198	8080	200	0
+headless-web-c	client-w	http://web-c-hl.ft:8080/hostname	10.244.134.130	60500	10.244.112.198	8080	200	0
+headless-web-c	client-w	http://web-c-hl.ft:8080/hostname	10.244.134.130	60506	10.244.112.198	8080	200	0
+headless-web-c	client-w	http://web-c-hl.ft:8080/hostname	10.244.134.130	60518	10.244.112.198	8080	200	0
+headless-web-c	client-w	http://web-c-hl.ft:8080/hostname	10.244.134.130	60524	10.244.112.198	8080	200	0
+nodeport-via-c	client-w	http://10.89.0.70:30180/hostname	10.244.134.130	47096	10.89.0.70	30180	200	0
+nodeport-via-c	client-w	http://10.89.0.70:30180/hostname	10.244.134.130	47110	10.89.0.70	30180	200	0
+nodeport-via-c	client-w	http://10.89.0.70:30180/hostname	10.244.134.130	47114	10.89.0.70	30180	200	0
+nodeport-via-c	client-w	http://10.89.0.70:30180/hostname	10.244.134.130	47116	10.89.0.70	30180	200	0
+nodeport-via-c	client-w	http://10.89.0.70:30180/hostname	10.244.134.130	47122	10.89.0.70	30180	200	0
+nodeport-via-w	client-w	http://10.89.0.71:30180/hostname	10.244.134.130	40284	10.89.0.71	30180	200	0
+nodeport-via-w	client-w	http://10.89.0.71:30180/hostname	10.244.134.130	40296	10.89.0.71	30180	200	0
+nodeport-via-w	client-w	http://10.89.0.71:30180/hostname	10.244.134.130	40312	10.89.0.71	30180	200	0
+nodeport-via-w	client-w	http://10.89.0.71:30180/hostname	10.244.134.130	40318	10.89.0.71	30180	200	0
+nodeport-via-w	client-w	http://10.89.0.71:30180/hostname	10.244.134.130	40334	10.89.0.71	30180	200	0
+svc-hostnet	client-w	http://host-c.ft/hostname	10.244.134.130	53450	10.96.156.163	80	200	0
+svc-hostnet	client-w	http://host-c.ft/hostname	10.244.134.130	53466	10.96.156.163	80	200	0
+svc-hostnet	client-w	http://host-c.ft/hostname	10.244.134.130	53472	10.96.156.163	80	200	0
+svc-hostnet	client-w	http://host-c.ft/hostname	10.244.134.130	53478	10.96.156.163	80	200	0
+svc-hostnet	client-w	http://host-c.ft/hostname	10.244.134.130	53492	10.96.156.163	80	200	0
+node-hostnet	client-w	http://10.89.0.70:18080/hostname	10.244.134.130	57290	10.89.0.70	18080	200	0
+node-hostnet	client-w	http://10.89.0.70:18080/hostname	10.244.134.130	57304	10.89.0.70	18080	200	0
+node-hostnet	client-w	http://10.89.0.70:18080/hostname	10.244.134.130	57312	10.89.0.70	18080	200	0
+node-hostnet	client-w	http://10.89.0.70:18080/hostname	10.244.134.130	57314	10.89.0.70	18080	200	0
+node-hostnet	client-w	http://10.89.0.70:18080/hostname	10.244.134.130	57326	10.89.0.70	18080	200	0
+apiserver	client-w	https://kubernetes.default.svc/version	10.244.134.130	47532	10.96.0.1	443	200	0
+apiserver	client-w	https://kubernetes.default.svc/version	10.244.134.130	47548	10.96.0.1	443	200	0
+apiserver	client-w	https://kubernetes.default.svc/version	10.244.134.130	47556	10.96.0.1	443	200	0
+apiserver	client-w	https://kubernetes.default.svc/version	10.244.134.130	47558	10.96.0.1	443	200	0
+apiserver	client-w	https://kubernetes.default.svc/version	10.244.134.130	47562	10.96.0.1	443	200	0
+denied-svc-w	client-w	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-w	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-w	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-w	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-w	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-c	client-w	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-w	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-w	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-w	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-w	http://locked-c.ft/hostname		0		0	000	28
+denied-pod-w	client-w	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-w	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-w	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-w	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-w	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-c	client-w	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-w	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-w	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-w	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-w	http://10.244.112.199:8080/hostname		0		0	000	28
+refused-web-w	client-w	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-w	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-w	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-w	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-w	http://10.244.134.129:9/		0		0	000	7
+refused-web-c	client-w	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-w	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-w	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-w	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-w	http://10.244.112.198:9/		0		0	000	7
+nobody-there	client-w	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-w	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-w	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-w	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-w	http://10.244.250.250:80/		0		0	000	28
+empty-svc	client-w	http://empty.ft/		0		0	000	7
+empty-svc	client-w	http://empty.ft/		0		0	000	7
+empty-svc	client-w	http://empty.ft/		0		0	000	7
+empty-svc	client-w	http://empty.ft/		0		0	000	7
+empty-svc	client-w	http://empty.ft/		0		0	000	7
+external	client-w	https://1.1.1.1/	10.244.134.130	35734	1.1.1.1	443	301	0
+external	client-w	https://1.1.1.1/	10.244.134.130	35738	1.1.1.1	443	301	0
+external	client-w	https://1.1.1.1/	10.244.134.130	35740	1.1.1.1	443	301	0
+external	client-w	https://1.1.1.1/	10.244.134.130	35750	1.1.1.1	443	301	0
+external	client-w	https://1.1.1.1/	10.244.134.130	35760	1.1.1.1	443	301	0
+udp-svc-web-w	client-w	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-w	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-w	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-w	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-w	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-w	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-w	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-w	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-w	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-w	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-w	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-w	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-w	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-w	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-w	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-w	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-w	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-w	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-w	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-w	udp://10.244.112.199:8081						0
+svc-web-w	client-c	http://web-w.ft/hostname	10.244.112.197	35404	10.96.203.227	80	200	0
+svc-web-w	client-c	http://web-w.ft/hostname	10.244.112.197	35410	10.96.203.227	80	200	0
+svc-web-w	client-c	http://web-w.ft/hostname	10.244.112.197	35412	10.96.203.227	80	200	0
+svc-web-w	client-c	http://web-w.ft/hostname	10.244.112.197	35420	10.96.203.227	80	200	0
+svc-web-w	client-c	http://web-w.ft/hostname	10.244.112.197	35422	10.96.203.227	80	200	0
+svc-web-c	client-c	http://web-c.ft/hostname	10.244.112.197	53496	10.96.244.142	80	200	0
+svc-web-c	client-c	http://web-c.ft/hostname	10.244.112.197	53504	10.96.244.142	80	200	0
+svc-web-c	client-c	http://web-c.ft/hostname	10.244.112.197	53510	10.96.244.142	80	200	0
+svc-web-c	client-c	http://web-c.ft/hostname	10.244.112.197	53520	10.96.244.142	80	200	0
+svc-web-c	client-c	http://web-c.ft/hostname	10.244.112.197	53526	10.96.244.142	80	200	0
+pod-web-w	client-c	http://10.244.134.129:8080/hostname	10.244.112.197	48134	10.244.134.129	8080	200	0
+pod-web-w	client-c	http://10.244.134.129:8080/hostname	10.244.112.197	48148	10.244.134.129	8080	200	0
+pod-web-w	client-c	http://10.244.134.129:8080/hostname	10.244.112.197	48164	10.244.134.129	8080	200	0
+pod-web-w	client-c	http://10.244.134.129:8080/hostname	10.244.112.197	48180	10.244.134.129	8080	200	0
+pod-web-w	client-c	http://10.244.134.129:8080/hostname	10.244.112.197	48194	10.244.134.129	8080	200	0
+pod-web-c	client-c	http://10.244.112.198:8080/hostname	10.244.112.197	55794	10.244.112.198	8080	200	0
+pod-web-c	client-c	http://10.244.112.198:8080/hostname	10.244.112.197	55802	10.244.112.198	8080	200	0
+pod-web-c	client-c	http://10.244.112.198:8080/hostname	10.244.112.197	55816	10.244.112.198	8080	200	0
+pod-web-c	client-c	http://10.244.112.198:8080/hostname	10.244.112.197	55824	10.244.112.198	8080	200	0
+pod-web-c	client-c	http://10.244.112.198:8080/hostname	10.244.112.197	55828	10.244.112.198	8080	200	0
+headless-web-w	client-c	http://web-w-hl.ft:8080/hostname	10.244.112.197	48198	10.244.134.129	8080	200	0
+headless-web-w	client-c	http://web-w-hl.ft:8080/hostname	10.244.112.197	48212	10.244.134.129	8080	200	0
+headless-web-w	client-c	http://web-w-hl.ft:8080/hostname	10.244.112.197	48220	10.244.134.129	8080	200	0
+headless-web-w	client-c	http://web-w-hl.ft:8080/hostname	10.244.112.197	48230	10.244.134.129	8080	200	0
+headless-web-w	client-c	http://web-w-hl.ft:8080/hostname	10.244.112.197	48246	10.244.134.129	8080	200	0
+headless-web-c	client-c	http://web-c-hl.ft:8080/hostname	10.244.112.197	55838	10.244.112.198	8080	200	0
+headless-web-c	client-c	http://web-c-hl.ft:8080/hostname	10.244.112.197	55852	10.244.112.198	8080	200	0
+headless-web-c	client-c	http://web-c-hl.ft:8080/hostname	10.244.112.197	55864	10.244.112.198	8080	200	0
+headless-web-c	client-c	http://web-c-hl.ft:8080/hostname	10.244.112.197	55880	10.244.112.198	8080	200	0
+headless-web-c	client-c	http://web-c-hl.ft:8080/hostname	10.244.112.197	55888	10.244.112.198	8080	200	0
+nodeport-via-c	client-c	http://10.89.0.70:30180/hostname	10.244.112.197	46826	10.89.0.70	30180	200	0
+nodeport-via-c	client-c	http://10.89.0.70:30180/hostname	10.244.112.197	46842	10.89.0.70	30180	200	0
+nodeport-via-c	client-c	http://10.89.0.70:30180/hostname	10.244.112.197	46848	10.89.0.70	30180	200	0
+nodeport-via-c	client-c	http://10.89.0.70:30180/hostname	10.244.112.197	46860	10.89.0.70	30180	200	0
+nodeport-via-c	client-c	http://10.89.0.70:30180/hostname	10.244.112.197	46876	10.89.0.70	30180	200	0
+nodeport-via-w	client-c	http://10.89.0.71:30180/hostname	10.244.112.197	56360	10.89.0.71	30180	200	0
+nodeport-via-w	client-c	http://10.89.0.71:30180/hostname	10.244.112.197	56362	10.89.0.71	30180	200	0
+nodeport-via-w	client-c	http://10.89.0.71:30180/hostname	10.244.112.197	56378	10.89.0.71	30180	200	0
+nodeport-via-w	client-c	http://10.89.0.71:30180/hostname	10.244.112.197	56386	10.89.0.71	30180	200	0
+nodeport-via-w	client-c	http://10.89.0.71:30180/hostname	10.244.112.197	56400	10.89.0.71	30180	200	0
+svc-hostnet	client-c	http://host-c.ft/hostname	10.244.112.197	40984	10.96.156.163	80	200	0
+svc-hostnet	client-c	http://host-c.ft/hostname	10.244.112.197	40996	10.96.156.163	80	200	0
+svc-hostnet	client-c	http://host-c.ft/hostname	10.244.112.197	40998	10.96.156.163	80	200	0
+svc-hostnet	client-c	http://host-c.ft/hostname	10.244.112.197	41012	10.96.156.163	80	200	0
+svc-hostnet	client-c	http://host-c.ft/hostname	10.244.112.197	41018	10.96.156.163	80	200	0
+node-hostnet	client-c	http://10.89.0.70:18080/hostname	10.244.112.197	47624	10.89.0.70	18080	200	0
+node-hostnet	client-c	http://10.89.0.70:18080/hostname	10.244.112.197	47634	10.89.0.70	18080	200	0
+node-hostnet	client-c	http://10.89.0.70:18080/hostname	10.244.112.197	47650	10.89.0.70	18080	200	0
+node-hostnet	client-c	http://10.89.0.70:18080/hostname	10.244.112.197	47662	10.89.0.70	18080	200	0
+node-hostnet	client-c	http://10.89.0.70:18080/hostname	10.244.112.197	47676	10.89.0.70	18080	200	0
+apiserver	client-c	https://kubernetes.default.svc/version	10.244.112.197	50976	10.96.0.1	443	200	0
+apiserver	client-c	https://kubernetes.default.svc/version	10.244.112.197	50988	10.96.0.1	443	200	0
+apiserver	client-c	https://kubernetes.default.svc/version	10.244.112.197	50992	10.96.0.1	443	200	0
+apiserver	client-c	https://kubernetes.default.svc/version	10.244.112.197	51008	10.96.0.1	443	200	0
+apiserver	client-c	https://kubernetes.default.svc/version	10.244.112.197	51020	10.96.0.1	443	200	0
+denied-svc-w	client-c	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-c	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-c	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-c	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-w	client-c	http://locked-w.ft/hostname		0		0	000	28
+denied-svc-c	client-c	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-c	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-c	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-c	http://locked-c.ft/hostname		0		0	000	28
+denied-svc-c	client-c	http://locked-c.ft/hostname		0		0	000	28
+denied-pod-w	client-c	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-c	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-c	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-c	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-w	client-c	http://10.244.134.131:8080/hostname		0		0	000	28
+denied-pod-c	client-c	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-c	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-c	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-c	http://10.244.112.199:8080/hostname		0		0	000	28
+denied-pod-c	client-c	http://10.244.112.199:8080/hostname		0		0	000	28
+refused-web-w	client-c	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-c	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-c	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-c	http://10.244.134.129:9/		0		0	000	7
+refused-web-w	client-c	http://10.244.134.129:9/		0		0	000	7
+refused-web-c	client-c	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-c	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-c	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-c	http://10.244.112.198:9/		0		0	000	7
+refused-web-c	client-c	http://10.244.112.198:9/		0		0	000	7
+nobody-there	client-c	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-c	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-c	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-c	http://10.244.250.250:80/		0		0	000	28
+nobody-there	client-c	http://10.244.250.250:80/		0		0	000	28
+empty-svc	client-c	http://empty.ft/		0		0	000	7
+empty-svc	client-c	http://empty.ft/		0		0	000	7
+empty-svc	client-c	http://empty.ft/		0		0	000	7
+empty-svc	client-c	http://empty.ft/		0		0	000	7
+empty-svc	client-c	http://empty.ft/		0		0	000	7
+external	client-c	https://1.1.1.1/	10.244.112.197	46942	1.1.1.1	443	301	0
+external	client-c	https://1.1.1.1/	10.244.112.197	46956	1.1.1.1	443	301	0
+external	client-c	https://1.1.1.1/	10.244.112.197	46958	1.1.1.1	443	301	0
+external	client-c	https://1.1.1.1/	10.244.112.197	46966	1.1.1.1	443	301	0
+external	client-c	https://1.1.1.1/	10.244.112.197	46968	1.1.1.1	443	301	0
+udp-svc-web-w	client-c	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-c	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-c	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-c	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-c	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-c	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-c	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-c	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-c	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-c	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-c	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-c	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-c	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-c	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-c	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-c	udp://10.244.112.199:8081						0
+udp-svc-web-w	client-c	udp://web-w.ft:81					{"responses":["web-w"]}	0
+udp-svc-web-c	client-c	udp://web-c.ft:81					{"responses":["web-c"]}	0
+udp-denied-locked-w	client-c	udp://10.244.134.131:8081						0
+udp-denied-locked-c	client-c	udp://10.244.112.199:8081						0
+egress-denied-svc-w	boxed-w	http://web-w.ft/hostname		0		0	000	28
+egress-denied-svc-w	boxed-w	http://web-w.ft/hostname		0		0	000	28
+egress-denied-svc-w	boxed-w	http://web-w.ft/hostname		0		0	000	28
+egress-denied-svc-w	boxed-w	http://web-w.ft/hostname		0		0	000	28
+egress-denied-svc-w	boxed-w	http://web-w.ft/hostname		0		0	000	28
+egress-denied-svc-c	boxed-w	http://web-c.ft/hostname		0		0	000	28
+egress-denied-svc-c	boxed-w	http://web-c.ft/hostname		0		0	000	28
+egress-denied-svc-c	boxed-w	http://web-c.ft/hostname		0		0	000	28
+egress-denied-svc-c	boxed-w	http://web-c.ft/hostname		0		0	000	28
+egress-denied-svc-c	boxed-w	http://web-c.ft/hostname		0		0	000	28
+egress-denied-pod-w	boxed-w	http://10.244.134.129:8080/hostname		0		0	000	28
+egress-denied-pod-w	boxed-w	http://10.244.134.129:8080/hostname		0		0	000	28
+egress-denied-pod-w	boxed-w	http://10.244.134.129:8080/hostname		0		0	000	28
+egress-denied-pod-w	boxed-w	http://10.244.134.129:8080/hostname		0		0	000	28
+egress-denied-pod-w	boxed-w	http://10.244.134.129:8080/hostname		0		0	000	28
+egress-denied-pod-c	boxed-w	http://10.244.112.198:8080/hostname		0		0	000	28
+egress-denied-pod-c	boxed-w	http://10.244.112.198:8080/hostname		0		0	000	28
+egress-denied-pod-c	boxed-w	http://10.244.112.198:8080/hostname		0		0	000	28
+egress-denied-pod-c	boxed-w	http://10.244.112.198:8080/hostname		0		0	000	28
+egress-denied-pod-c	boxed-w	http://10.244.112.198:8080/hostname		0		0	000	28
+anp-denied-svc-w	fenced-w	http://web-w.ft/hostname		0		0	000	28
+anp-denied-svc-w	fenced-w	http://web-w.ft/hostname		0		0	000	28
+anp-denied-svc-w	fenced-w	http://web-w.ft/hostname		0		0	000	28
+anp-denied-svc-w	fenced-w	http://web-w.ft/hostname		0		0	000	28
+anp-denied-svc-w	fenced-w	http://web-w.ft/hostname		0		0	000	28
+anp-denied-svc-c	fenced-w	http://web-c.ft/hostname		0		0	000	28
+anp-denied-svc-c	fenced-w	http://web-c.ft/hostname		0		0	000	28
+anp-denied-svc-c	fenced-w	http://web-c.ft/hostname		0		0	000	28
+anp-denied-svc-c	fenced-w	http://web-c.ft/hostname		0		0	000	28
+anp-denied-svc-c	fenced-w	http://web-c.ft/hostname		0		0	000	28
+anp-denied-pod-c	fenced-w	http://10.244.112.198:8080/hostname		0		0	000	28
+anp-denied-pod-c	fenced-w	http://10.244.112.198:8080/hostname		0		0	000	28
+anp-denied-pod-c	fenced-w	http://10.244.112.198:8080/hostname		0		0	000	28
+anp-denied-pod-c	fenced-w	http://10.244.112.198:8080/hostname		0		0	000	28
+anp-denied-pod-c	fenced-w	http://10.244.112.198:8080/hostname		0		0	000	28
+udp-anp-denied-web-w	fenced-w	udp://web-w.ft:81						0
+udp-anp-denied-web-c	fenced-w	udp://web-c.ft:81						0
+udp-anp-denied-web-w	fenced-w	udp://web-w.ft:81						0
+udp-anp-denied-web-c	fenced-w	udp://web-c.ft:81						0
+udp-anp-denied-web-w	fenced-w	udp://web-w.ft:81						0
+udp-anp-denied-web-c	fenced-w	udp://web-c.ft:81						0
+udp-anp-denied-web-w	fenced-w	udp://web-w.ft:81						0
+udp-anp-denied-web-c	fenced-w	udp://web-c.ft:81						0
+udp-anp-denied-web-w	fenced-w	udp://web-w.ft:81						0
+udp-anp-denied-web-c	fenced-w	udp://web-c.ft:81						0
+hostnet-to-svc-web-w	host-w	http://web-w.ft/hostname	10.89.0.71	37280	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-w	http://web-w.ft/hostname	10.89.0.71	37294	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-w	http://web-w.ft/hostname	10.89.0.71	37302	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-w	http://web-w.ft/hostname	10.89.0.71	37310	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-w	http://web-w.ft/hostname	10.89.0.71	37316	10.96.203.227	80	200	0
+hostnet-to-svc-web-c	host-w	http://web-c.ft/hostname	10.89.0.71	60530	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-w	http://web-c.ft/hostname	10.89.0.71	60532	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-w	http://web-c.ft/hostname	10.89.0.71	60538	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-w	http://web-c.ft/hostname	10.89.0.71	60552	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-w	http://web-c.ft/hostname	10.89.0.71	60562	10.96.244.142	80	200	0
+hostnet-to-pod-web-w	host-w	http://10.244.134.129:8080/hostname	10.244.134.128	37060	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-w	http://10.244.134.129:8080/hostname	10.244.134.128	37062	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-w	http://10.244.134.129:8080/hostname	10.244.134.128	37074	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-w	http://10.244.134.129:8080/hostname	10.244.134.128	37088	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-w	http://10.244.134.129:8080/hostname	10.244.134.128	37100	10.244.134.129	8080	200	0
+hostnet-to-pod-web-c	host-w	http://10.244.112.198:8080/hostname	10.244.134.128	51346	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-w	http://10.244.112.198:8080/hostname	10.244.134.128	51350	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-w	http://10.244.112.198:8080/hostname	10.244.134.128	51358	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-w	http://10.244.112.198:8080/hostname	10.244.134.128	51362	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-w	http://10.244.112.198:8080/hostname	10.244.134.128	51366	10.244.112.198	8080	200	0
+hostnet-denied-svc-w	host-w	http://locked-w.ft/hostname	10.89.0.71	36076	10.96.173.149	80	200	0
+hostnet-denied-svc-w	host-w	http://locked-w.ft/hostname	10.89.0.71	36092	10.96.173.149	80	200	0
+hostnet-denied-svc-w	host-w	http://locked-w.ft/hostname	10.89.0.71	36102	10.96.173.149	80	200	0
+hostnet-denied-svc-w	host-w	http://locked-w.ft/hostname	10.89.0.71	36112	10.96.173.149	80	200	0
+hostnet-denied-svc-w	host-w	http://locked-w.ft/hostname	10.89.0.71	36114	10.96.173.149	80	200	0
+hostnet-denied-svc-c	host-w	http://locked-c.ft/hostname		0		0	000	28
+hostnet-denied-svc-c	host-w	http://locked-c.ft/hostname		0		0	000	28
+hostnet-denied-svc-c	host-w	http://locked-c.ft/hostname		0		0	000	28
+hostnet-denied-svc-c	host-w	http://locked-c.ft/hostname		0		0	000	28
+hostnet-denied-svc-c	host-w	http://locked-c.ft/hostname		0		0	000	28
+hostnet-to-svc-web-w	host-c	http://web-w.ft/hostname	10.89.0.70	50230	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-c	http://web-w.ft/hostname	10.89.0.70	50240	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-c	http://web-w.ft/hostname	10.89.0.70	50256	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-c	http://web-w.ft/hostname	10.89.0.70	50268	10.96.203.227	80	200	0
+hostnet-to-svc-web-w	host-c	http://web-w.ft/hostname	10.89.0.70	50272	10.96.203.227	80	200	0
+hostnet-to-svc-web-c	host-c	http://web-c.ft/hostname	10.89.0.70	45248	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-c	http://web-c.ft/hostname	10.89.0.70	45264	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-c	http://web-c.ft/hostname	10.89.0.70	45274	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-c	http://web-c.ft/hostname	10.89.0.70	45278	10.96.244.142	80	200	0
+hostnet-to-svc-web-c	host-c	http://web-c.ft/hostname	10.89.0.70	45288	10.96.244.142	80	200	0
+hostnet-to-pod-web-w	host-c	http://10.244.134.129:8080/hostname	10.244.112.192	53026	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-c	http://10.244.134.129:8080/hostname	10.244.112.192	53040	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-c	http://10.244.134.129:8080/hostname	10.244.112.192	53052	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-c	http://10.244.134.129:8080/hostname	10.244.112.192	53062	10.244.134.129	8080	200	0
+hostnet-to-pod-web-w	host-c	http://10.244.134.129:8080/hostname	10.244.112.192	53068	10.244.134.129	8080	200	0
+hostnet-to-pod-web-c	host-c	http://10.244.112.198:8080/hostname	10.244.112.192	58530	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-c	http://10.244.112.198:8080/hostname	10.244.112.192	58544	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-c	http://10.244.112.198:8080/hostname	10.244.112.192	58554	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-c	http://10.244.112.198:8080/hostname	10.244.112.192	58560	10.244.112.198	8080	200	0
+hostnet-to-pod-web-c	host-c	http://10.244.112.198:8080/hostname	10.244.112.192	58576	10.244.112.198	8080	200	0
+hostnet-denied-svc-w	host-c	http://locked-w.ft/hostname		0		0	000	28
+hostnet-denied-svc-w	host-c	http://locked-w.ft/hostname		0		0	000	28
+hostnet-denied-svc-w	host-c	http://locked-w.ft/hostname		0		0	000	28
+hostnet-denied-svc-w	host-c	http://locked-w.ft/hostname		0		0	000	28
+hostnet-denied-svc-w	host-c	http://locked-w.ft/hostname		0		0	000	28
+hostnet-denied-svc-c	host-c	http://locked-c.ft/hostname	10.89.0.70	37330	10.96.81.238	80	200	0
+hostnet-denied-svc-c	host-c	http://locked-c.ft/hostname	10.89.0.70	37346	10.96.81.238	80	200	0
+hostnet-denied-svc-c	host-c	http://locked-c.ft/hostname	10.89.0.70	37348	10.96.81.238	80	200	0
+hostnet-denied-svc-c	host-c	http://locked-c.ft/hostname	10.89.0.70	37362	10.96.81.238	80	200	0
+hostnet-denied-svc-c	host-c	http://locked-c.ft/hostname	10.89.0.70	37378	10.96.81.238	80	200	0
+outside-nodeport-via-c	outside	http://10.89.0.70:30180/hostname	10.89.0.1	54592	10.89.0.70	30180	200	0
+outside-nodeport-via-c	outside	http://10.89.0.70:30180/hostname	10.89.0.1	54598	10.89.0.70	30180	200	0
+outside-nodeport-via-c	outside	http://10.89.0.70:30180/hostname	10.89.0.1	54602	10.89.0.70	30180	200	0
+outside-nodeport-via-c	outside	http://10.89.0.70:30180/hostname	10.89.0.1	54614	10.89.0.70	30180	200	0
+outside-nodeport-via-c	outside	http://10.89.0.70:30180/hostname	10.89.0.1	54628	10.89.0.70	30180	200	0
+outside-nodeport-via-w	outside	http://10.89.0.71:30180/hostname	10.89.0.1	46734	10.89.0.71	30180	200	0
+outside-nodeport-via-w	outside	http://10.89.0.71:30180/hostname	10.89.0.1	46746	10.89.0.71	30180	200	0
+outside-nodeport-via-w	outside	http://10.89.0.71:30180/hostname	10.89.0.1	46762	10.89.0.71	30180	200	0
+outside-nodeport-via-w	outside	http://10.89.0.71:30180/hostname	10.89.0.1	46774	10.89.0.71	30180	200	0
+outside-nodeport-via-w	outside	http://10.89.0.71:30180/hostname	10.89.0.1	46788	10.89.0.71	30180	200	0

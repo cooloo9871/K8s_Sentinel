@@ -1,0 +1,16 @@
+apiVersion: policy.networking.k8s.io/v1alpha1
+kind: AdminNetworkPolicy
+metadata: {name: fenced-no-web}
+spec:
+  priority: 10
+  subject:
+    pods:
+      namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ft}}
+      podSelector: {matchLabels: {app: fenced}}
+  egress:
+  - name: no-web
+    action: Deny
+    to:
+    - pods:
+        namespaceSelector: {matchLabels: {kubernetes.io/metadata.name: ft}}
+        podSelector: {matchExpressions: [{key: app, operator: In, values: [web-w, web-c]}]}

@@ -1,0 +1,75 @@
+(source rewritten)	ft/web-c	node plane > ft/web-c:8080 allowed x5; node worker > ft/web-c:8080 allowed x5
+(source rewritten)	ft/web-w	node plane > ft/web-w:8080 allowed x20; node worker > ft/web-w:8080 allowed x20
+anp-denied-pod-c	fenced-w	ft/fenced-w > ft/web-c:8080 dropped x10
+anp-denied-svc-c	fenced-w	ft/fenced-w > ft/web-c:8080 dropped x10
+anp-denied-svc-w	fenced-w	ft/fenced-w > ft/web-w:8080 dropped x5
+apiserver	client-c	ft/client-c > node plane:6443 allowed x5
+apiserver	client-w	ft/client-w > node plane:6443 allowed x5
+denied-pod-c	client-c	ft/client-c > ft/locked-c:8080 dropped x10
+denied-pod-c	client-w	nothing
+denied-pod-w	client-c	nothing
+denied-pod-w	client-w	ft/client-w > ft/locked-w:8080 dropped x10
+denied-svc-c	client-c	ft/client-c > ft/locked-c:8080 dropped x10
+denied-svc-c	client-w	nothing
+denied-svc-w	client-c	nothing
+denied-svc-w	client-w	ft/client-w > ft/locked-w:8080 dropped x10
+dns-on-plane	client-c	ft/client-c > the DNS pod:53 allowed, answered
+dns-on-plane	client-w	ft/client-w > the DNS pod:53 allowed, answered
+egress-denied-pod-c	boxed-w	ft/boxed-w > ft/web-c:8080 dropped x10
+egress-denied-pod-w	boxed-w	ft/boxed-w > ft/web-w:8080 dropped x10
+egress-denied-svc-c	boxed-w	ft/boxed-w > ft/web-c:8080 dropped x10
+egress-denied-svc-w	boxed-w	ft/boxed-w > ft/web-w:8080 dropped x10
+empty-svc	client-c	nothing
+empty-svc	client-w	nothing
+external	client-c	ft/client-c > outside:443 allowed x5
+external	client-w	ft/client-w > outside:443 allowed x5
+headless-web-c	client-c	ft/client-c > ft/web-c:8080 allowed x5
+headless-web-c	client-w	ft/client-w > ft/web-c:8080 allowed x5
+headless-web-w	client-c	ft/client-c > ft/web-w:8080 allowed x5
+headless-web-w	client-w	ft/client-w > ft/web-w:8080 allowed x5
+hostnet-denied-svc-c	host-c	node plane > ft/locked-c:8080 allowed x5
+hostnet-denied-svc-c	host-w	nothing
+hostnet-denied-svc-w	host-c	nothing
+hostnet-denied-svc-w	host-w	node worker > ft/locked-w:8080 allowed x5
+hostnet-to-pod-web-c	host-c	node plane > ft/web-c:8080 allowed x5
+hostnet-to-pod-web-c	host-w	node worker > ft/web-c:8080 allowed x5
+hostnet-to-pod-web-w	host-c	node plane > ft/web-w:8080 allowed x5
+hostnet-to-pod-web-w	host-w	node worker > ft/web-w:8080 allowed x5
+hostnet-to-svc-web-c	host-c	nothing
+hostnet-to-svc-web-c	host-w	nothing
+hostnet-to-svc-web-w	host-c	nothing
+hostnet-to-svc-web-w	host-w	nothing
+nobody-there	client-c	nothing
+nobody-there	client-w	nothing
+node-hostnet	client-c	ft/client-c > node plane:18080 allowed x5
+node-hostnet	client-w	ft/client-w > node plane:18080 allowed x5
+nodeport-via-c	client-c	ft/client-c > node plane:30180 allowed x5
+nodeport-via-c	client-w	ft/client-w > node plane:30180 allowed x5
+nodeport-via-w	client-c	ft/client-c > node worker:30180 allowed x5
+nodeport-via-w	client-w	ft/client-w > node worker:30180 allowed x5
+outside-nodeport-via-c	outside	outside > node plane:30180 allowed x5
+outside-nodeport-via-w	outside	outside > node plane:6443 allowed x1; outside > node worker:30180 allowed x5
+pod-web-c	client-c	ft/client-c > ft/web-c:8080 allowed x5
+pod-web-c	client-w	ft/client-w > ft/web-c:8080 allowed x5
+pod-web-w	client-c	ft/client-c > ft/web-w:8080 allowed x5
+pod-web-w	client-w	ft/client-w > ft/web-w:8080 allowed x5
+refused-web-c	client-c	nothing
+refused-web-c	client-w	nothing
+refused-web-w	client-c	nothing
+refused-web-w	client-w	nothing
+svc-hostnet	client-c	ft/client-c > node plane:18080 allowed x5
+svc-hostnet	client-w	ft/client-w > node plane:18080 allowed x5
+svc-web-c	client-c	ft/client-c > ft/web-c:8080 allowed x5
+svc-web-c	client-w	ft/client-w > ft/web-c:8080 allowed x5
+svc-web-w	client-c	ft/client-c > ft/web-w:8080 allowed x5
+svc-web-w	client-w	ft/client-w > ft/web-w:8080 allowed x5
+udp-anp-denied-web-c	fenced-w	ft/fenced-w > ft/web-c:8081 dropped x5
+udp-anp-denied-web-w	fenced-w	ft/fenced-w > ft/web-w:8081 dropped x5
+udp-denied-locked-c	client-c	ft/client-c > ft/locked-c:8081 dropped x5
+udp-denied-locked-c	client-w	ft/client-w > ft/locked-c:8081 allowed x5
+udp-denied-locked-w	client-c	ft/client-c > ft/locked-w:8081 allowed x5
+udp-denied-locked-w	client-w	ft/client-w > ft/locked-w:8081 dropped x5
+udp-svc-web-c	client-c	ft/client-c > ft/web-c:8081 allowed x5
+udp-svc-web-c	client-w	ft/client-w > ft/web-c:8081 allowed x5
+udp-svc-web-w	client-c	ft/client-c > ft/web-w:8081 allowed x5
+udp-svc-web-w	client-w	ft/client-w > ft/web-w:8081 allowed x5
