@@ -13,7 +13,7 @@ import { ScopeFilter } from '../components/ScopeFilter'
 import { CELL_WRAP } from '../components/SettingsLayout'
 import { formatTWTime, parseTWTime } from '../utils/time'
 import {
-  auditParams, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, type AuditFilter,
+  auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, type AuditFilter,
 } from '../utils/audit'
 
 function StatusBadge({ status }: { status: number }) {
@@ -33,8 +33,8 @@ const mono = { wordBreak: 'break-all', overflowWrap: 'break-word', whiteSpace: '
 
 // One side of a change. A secret is never here to show: only what happened to
 // it, beside whatever of it is not secret (the host of a webhook URL).
-function Side({ c, side }: { c: AuditChange; side: 'before' | 'after' }) {
-  const value = c[side]
+function Side({ kind, c, side }: { kind?: string; c: AuditChange; side: 'before' | 'after' }) {
+  const value = changeValue(kind, c, side)
   return (
     <TableCell className="py-1.5 align-top font-mono text-xs" style={mono}>
       {value ?? (c.secret && side === 'after' ? '' : '—')}
@@ -95,8 +95,8 @@ function Detail({ row }: { row: AuditEntry }) {
                 {changes.map((c, i) => (
                   <TableRow key={i} className="hover:bg-transparent">
                     <TableCell className="py-1.5 align-top font-mono text-xs" style={mono}>{c.path}</TableCell>
-                    <Side c={c} side="before" />
-                    <Side c={c} side="after" />
+                    <Side kind={e.kind} c={c} side="before" />
+                    <Side kind={e.kind} c={c} side="after" />
                   </TableRow>
                 ))}
               </TableBody>

@@ -1,5 +1,5 @@
-import type { AuditEntry, AuditUsage } from '../api/client'
-import { parseTWTime } from './time'
+import type { AuditChange, AuditEntry, AuditUsage } from '../api/client'
+import { formatTWTime, parseTWTime } from './time'
 
 // A failed action is worth spotting: an attempt that was rejected still says
 // what someone tried to do. Shown as words rather than the HTTP code.
@@ -28,6 +28,24 @@ export function entryName(e: AuditEntry): string {
 export function entryIP(e: AuditEntry): string {
   if (e.ip) return e.ip
   return e.path === '/api/auth/login' ? e.target ?? '' : ''
+}
+
+// The fields of a change that hold a time Sentinel wrote, by the entry's kind.
+// Nothing else is read as a time, however much it looks like one: a name or a
+// label that someone typed is shown as it was stored.
+const timeFields: Record<string, string[]> = {
+  Pod: ['quarantinedAt'],
+}
+const RFC3339 = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/
+
+/**
+ * One side of a change as the detail shows it: a time in the console's format,
+ * anything else, and a time that is not one, as it was stored.
+ */
+export function changeValue(kind: string | undefined, c: AuditChange, side: 'before' | 'after'): string | undefined {
+  const value = c[side]
+  if (!value || !kind || !timeFields[kind]?.includes(c.path) || !RFC3339.test(value)) return value
+  return formatTWTime(value)
 }
 
 export interface AuditFilter {
