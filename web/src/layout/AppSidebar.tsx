@@ -67,6 +67,7 @@ const GROUPS: NavGroup[] = [
       { to: '/settings/users', label: 'Users', area: 'system', clusterOnly: true },
       { to: '/settings/roles', label: 'Roles', area: 'system', clusterOnly: true },
       { to: '/settings/directory', label: 'Active Directory', area: 'system', clusterOnly: true },
+      { to: '/settings/ldap', label: 'LDAP', area: 'system', clusterOnly: true },
       { to: '/settings/audit', label: 'Audit Log', area: 'system', clusterOnly: true },
       { to: '/security/alerts', label: 'Alerts', area: 'notifications', clusterOnly: true, first: true },
       { to: '/security/rsyslog', label: 'Syslog', area: 'notifications', clusterOnly: true },

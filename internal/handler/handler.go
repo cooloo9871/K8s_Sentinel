@@ -47,6 +47,9 @@ type Config struct {
 	// one that is switched off.
 	Directory         Directory
 	DirectorySettings *auth.DirectoryStore
+	// An LDAP directory, likewise.
+	LDAP         Directory
+	LDAPSettings *auth.DirectoryStore
 	// Shared secret for the kube-apiserver audit webhook. When set, the webhook
 	// requires it as a bearer token; when empty, the endpoint stays open — the
 	// route predates the token and existing apiserver configs carry none.
@@ -66,6 +69,16 @@ func New(cfg Config) http.Handler {
 	if cfg.Directory == nil {
 		cfg.Directory = auth.NewDirectory(cfg.DirectorySettings)
 	}
+	if cfg.LDAPSettings == nil {
+		cfg.LDAPSettings = auth.NewLDAPStore("")
+	}
+	if cfg.LDAP == nil {
+		cfg.LDAP = auth.NewDirectory(cfg.LDAPSettings)
+	}
+	directories := origins{
+		{auth.SourceDirectory, "Active Directory", cfg.Directory, cfg.DirectorySettings},
+		{auth.SourceLDAP, "LDAP", cfg.LDAP, cfg.LDAPSettings},
+	}
 	// Five failed logins per source IP a minute, then a brief block; slows brute
 	// force without letting an attacker lock a real user out.
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
@@ -84,7 +97,7 @@ func New(cfg Config) http.Handler {
 	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
 
 	// Public auth
-	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, cfg.Directory, cfg.Secret, loginLimiter, cfg.Audit))
+	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, directories, cfg.Secret, loginLimiter, cfg.Audit))
 	r.Post("/api/auth/logout", logoutHandler(cfg.Users, cfg.Secret, cfg.Audit))
 
 	// The routes with logGate among their checks; filled in once they are all
@@ -278,15 +291,16 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/settings/session-ttl", getSessionTTLHandler(cfg.Users))
 			r.Get("/api/settings/internal-networks", getInternalNetworks(cfg.Store))
 			r.Get("/api/settings/directory", getDirectorySettings(cfg.DirectorySettings))
+			r.Get("/api/settings/ldap", getDirectorySettings(cfg.LDAPSettings))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaSystem, manage), logGate)
-				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles, cfg.DirectorySettings, cfg.Directory))
+				r.Post("/api/users", createUserHandler(cfg.Users, cfg.Roles, directories))
 				r.Put("/api/users/{username}/namespaces", setUserNamespacesHandler(cfg.Users))
 				r.Put("/api/users/{username}/role", setUserRoleHandler(cfg.Users, cfg.Roles))
 				r.Delete("/api/users/{username}", deleteUserHandler(cfg.Users))
 				r.Post("/api/roles", createRoleHandler(cfg.Roles))
 				r.Put("/api/roles/{name}", updateRoleHandler(cfg.Roles, cfg.Users))
-				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users, cfg.DirectorySettings))
+				r.Delete("/api/roles/{name}", deleteRoleHandler(cfg.Roles, cfg.Users, directories))
 				r.Put("/api/settings/session-ttl", setSessionTTLHandler(cfg.Users))
 				r.Put("/api/security-events/retention", setSecurityRetention(cfg.Security))
 				r.Put("/api/admission-events/retention", setAdmissionRetention(cfg.Admission))
@@ -295,6 +309,8 @@ func New(cfg Config) http.Handler {
 				r.Put("/api/settings/internal-networks", setInternalNetworks(cfg.Store))
 				r.Put("/api/settings/directory", setDirectorySettings(cfg.DirectorySettings, cfg.Roles, cfg.Users))
 				r.Post("/api/settings/directory/test", testDirectorySettings(cfg.DirectorySettings, cfg.Directory))
+				r.Put("/api/settings/ldap", setDirectorySettings(cfg.LDAPSettings, cfg.Roles, cfg.Users))
+				r.Post("/api/settings/ldap/test", testDirectorySettings(cfg.LDAPSettings, cfg.LDAP))
 			})
 		})
 	})

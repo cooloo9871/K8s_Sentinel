@@ -25,6 +25,7 @@ const (
 	kindRetention  = "Event retention"
 	kindNetworks   = "Internal networks"
 	kindDirectory  = "Active Directory"
+	kindLDAP       = "LDAP"
 )
 
 // What an entry says was done.
@@ -111,6 +112,8 @@ var auditRoutes = map[string]auditSpec{
 	"PUT /api/settings/internal-networks": {kindNetworks, verbChange, "Set internal networks"},
 	"PUT /api/settings/directory":         {kindDirectory, verbChange, "Set Active Directory settings"},
 	"POST /api/settings/directory/test":   {kindDirectory, verbTest, "Test Active Directory settings"},
+	"PUT /api/settings/ldap":              {kindLDAP, verbChange, "Set LDAP settings"},
+	"POST /api/settings/ldap/test":        {kindLDAP, verbTest, "Test LDAP settings"},
 }
 
 // unauditedWrites is every route that is not a GET and changes nothing, with
@@ -194,16 +197,21 @@ var auditKinds = map[string]audit.Schema{
 		"maxEvents": {Class: plain}, "days": {Class: plain},
 	},
 	// k8s.InternalNetwork, as a list
-	kindNetworks: {"networks.name": {Class: plain}, "networks.cidr": {Class: plain}},
-	// auth.DirectoryConfig
-	kindDirectory: {
-		"enabled": {Class: plain}, "url": {Class: plain}, "tlsServerName": {Class: plain},
-		"caCert": {Class: plain}, "bindDN": {Class: plain}, "bindPassword": {Class: secret},
-		"baseDN": {Class: plain}, "mappings.group": {Class: plain}, "mappings.role": {Class: plain},
-		"mappings.namespaces": {Class: plain},
-		// A test names the account it looked up.
-		"username": {Class: plain},
-	},
+	kindNetworks:  {"networks.name": {Class: plain}, "networks.cidr": {Class: plain}},
+	kindDirectory: directoryFields,
+	kindLDAP:      directoryFields,
+}
+
+// auth.DirectoryConfig, of Active Directory or of LDAP.
+var directoryFields = audit.Schema{
+	"enabled": {Class: plain}, "url": {Class: plain}, "tlsServerName": {Class: plain},
+	"caCert": {Class: plain}, "bindDN": {Class: plain}, "bindPassword": {Class: secret},
+	"baseDN": {Class: plain}, "mappings.group": {Class: plain}, "mappings.role": {Class: plain},
+	"mappings.namespaces": {Class: plain},
+	// What an LDAP directory adds.
+	"userAttribute": {Class: plain}, "userFilter": {Class: plain}, "groups": {Class: plain},
+	// A test names the account it looked up.
+	"username": {Class: plain},
 }
 
 // auth.User. The hash is not the password, and is no more to be read here.

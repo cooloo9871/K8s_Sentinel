@@ -21,11 +21,13 @@ type fakeDirectory struct {
 	err      error                         // answered to everything when set
 	asked    []string
 	tested   []auth.DirectoryConfig
+	off      bool
+	looked   []string
 }
 
 const adPassword = "ad-password"
 
-func (f *fakeDirectory) Enabled() bool { return true }
+func (f *fakeDirectory) Enabled() bool { return !f.off }
 
 func (f *fakeDirectory) Authenticate(username, password string) (auth.DirectoryUser, error) {
 	f.asked = append(f.asked, username)
@@ -41,10 +43,14 @@ func (f *fakeDirectory) Authenticate(username, password string) (auth.DirectoryU
 
 func (f *fakeDirectory) Lookup(c auth.DirectoryConfig, username string) (auth.DirectoryUser, bool, error) {
 	f.tested = append(f.tested, c)
+	f.looked = append(f.looked, username)
 	if f.err != nil {
 		return auth.DirectoryUser{}, false, f.err
 	}
-	u, ok := f.accounts[strings.ToLower(username)]
+	u, ok := f.accounts[username]
+	if !ok {
+		u, ok = f.accounts[strings.ToLower(username)]
+	}
 	return u, ok, nil
 }
 

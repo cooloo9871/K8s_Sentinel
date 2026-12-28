@@ -60,6 +60,11 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 				http.Error(w, "unauthorized", http.StatusUnauthorized)
 				return
 			}
+			// The name is now an account from somewhere else: another person's.
+			if claims.From != u.Source {
+				http.Error(w, "unauthorized", http.StatusUnauthorized)
+				return
+			}
 			claims.Role = u.Role
 			claims.Namespaces = u.Namespaces
 			claims.Source = u.Source
@@ -92,7 +97,7 @@ func authMiddleware(secret []byte, users *auth.UserStore, roles *auth.RoleStore)
 	}
 }
 
-func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directory Directory, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
+func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directories origins, secret []byte, limiter *auth.LoginLimiter, auditStore *audit.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ip := clientIP(r)
 		// The rate-limit check comes first, and a blocked attempt is NOT audited:
@@ -135,13 +140,25 @@ func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directory Direct
 		u, ok := users.Authenticate(body.Username, body.Password)
 		checked()
 		// A name that is a local account's is that account's alone: it is not
-		// tried against Active Directory, where another could answer to it.
-		if local, exists := users.Get(body.Username); !ok && directory.Enabled() && !(exists && local.Source == "") {
-			action, source = "Sign in (Active Directory)", auth.SourceDirectory
-			var status int
-			var refusal string
-			if u, status, refusal = directorySignIn(users, directory, body.Username, body.Password, detail); status != http.StatusOK {
-				recordLogin(auditStore, action, source, body.Username, ip, status, refusal, detail)
+		// tried against a directory, where another could answer to it.
+		if local, exists := users.Get(body.Username); !ok && !(exists && local.Source == "") {
+			o, status, why := directories.choose(users, body.Username)
+			refusal := "invalid credentials"
+			switch {
+			case o == nil:
+			case status == http.StatusOK:
+				action, source = "Sign in ("+o.name+")", o.source
+				u, status, refusal = directorySignIn(users, o, body.Username, body.Password, detail)
+			default:
+				// Whose name it is could not be settled, so the attempt is
+				// not recorded as an account of that directory's.
+				refusal = o.unreachable()
+			}
+			if status != http.StatusOK {
+				if why == "" {
+					why = refusal
+				}
+				recordLogin(auditStore, action, source, body.Username, ip, status, why, detail)
 				http.Error(w, refusal, status)
 				return
 			}
@@ -184,7 +201,7 @@ func loginHandler(users *auth.UserStore, roles *auth.RoleStore, directory Direct
 
 // recordLogin logs a sign-in attempt: the account it was for, the source IP as
 // the target, and the outcome as the status (200 ok, 401 wrong credentials, and
-// through Active Directory 403 in no mapped group, 503 not reachable). Failed attempts are the point — the log answers "who tried to
+// through a directory 403 in no mapped group, 503 not reachable). Failed attempts are the point — the log answers "who tried to
 // sign in as whom, from where". The password is never recorded. A sign-in
 // through Active Directory can change the account, by what its groups give it
 // now: detail has it as it was and as it is.
@@ -399,8 +416,9 @@ func listUsersHandler(users *auth.UserStore) http.HandlerFunc {
 			Role       auth.Role `json:"role"`
 			Namespaces []string  `json:"namespaces"`
 			CreatedAt  string    `json:"createdAt"`
-			// "ad" for an account from Active Directory. Assigned: its role
-			// was given to it by name; unset, by one of its groups.
+			// "ad" for an account from Active Directory, "ldap" for one from
+			// LDAP. Assigned: its role was given to it by name; unset, by one
+			// of its groups.
 			Source   string `json:"source"`
 			Assigned bool   `json:"assigned"`
 		}
@@ -481,21 +499,27 @@ func auditUser(r *http.Request, users *auth.UserStore, username string, side fun
 	}
 }
 
-func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *auth.DirectoryStore, directory Directory) http.HandlerFunc {
+func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, directories origins) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Username   string    `json:"username"`
 			Password   string    `json:"password"`
 			Role       auth.Role `json:"role"`
 			Namespaces []string  `json:"namespaces"`
-			// "ad": an account from Active Directory, which has no password here.
+			// "ad" or "ldap": an account from that directory, which has no
+			// password here.
 			Source string `json:"source"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "bad request", http.StatusBadRequest)
 			return
 		}
-		fromDirectory := body.Source == auth.SourceDirectory
+		from := directories.of(body.Source)
+		if body.Source != "" && from == nil {
+			http.Error(w, fmt.Sprintf("there is no directory called %q", body.Source), http.StatusBadRequest)
+			return
+		}
+		fromDirectory := from != nil
 		if body.Username == "" || (body.Password == "" && !fromDirectory) {
 			http.Error(w, "username and password required", http.StatusBadRequest)
 			return
@@ -513,7 +537,7 @@ func createUserHandler(users *auth.UserStore, roles *auth.RoleStore, settings *a
 			return
 		}
 		if fromDirectory {
-			addDirectoryUser(w, r, users, roles, settings, directory, body.Username, body.Role, namespaces)
+			addDirectoryUser(w, r, users, roles, from, body.Username, body.Role, namespaces)
 			return
 		}
 		auditOf(r).target("", body.Username)

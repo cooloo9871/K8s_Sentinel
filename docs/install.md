@@ -628,6 +628,22 @@ One server URL is used, and one domain is searched: the one the base DN names. S
 
 Keep a local account with the Admin role: it is how you sign in when the domain controller cannot be reached. The settings are in `directory.json` under the data directory, so on an `emptyDir` they are gone after a Pod restart, as the accounts are. To remove the saved bind password, switch sign-in with Active Directory off, clear the bind account and save: a bind account that is cleared takes its password with it.
 
+## Sign-in with LDAP
+
+Optional as well, under **Settings → LDAP**, for a general LDAP directory (OpenLDAP, 389 Directory Server, FreeIPA); see [features.md](features.md#settings). It can be switched on beside Active Directory. What it needs from outside the cluster:
+
+| From | What |
+|---|---|
+| The network | The Sentinel pod reaches the LDAP server on **TCP 636** (LDAPS) or **TCP 389** (StartTLS). Nothing is sent unencrypted on either |
+| The directory's administrator | An account for Sentinel to read the directory with, by its DN (it needs to read and search the people and the groups, not their passwords), and the base DN both are under |
+| The directory's administrator | The certificate of the CA that issued the server's certificate, as PEM |
+
+Most directories need nothing else set: accounts are found by `uid` among entries of class `person`, and groups by the DNs they list in `member` or `uniqueMember`. That suits OpenLDAP with `groupOfNames` or `groupOfUniqueNames`, 389 Directory Server and FreeIPA (base DN `cn=accounts,dc=...`, or the whole suffix). For `posixGroup` groups choose **Members by name**. The certificate's name and the server URL work as for Active Directory, and so do the single server URL, the local account to keep, and the bind password, which is kept in `ldap.json`.
+
+When Active Directory and LDAP are both switched on and one of them cannot be reached, people who have signed in before are not affected unless theirs is the one that is down; a name Sentinel has not seen yet waits until both answer.
+
+An upgrade from a version without LDAP needs nothing done: `directory.json` is read as before. A session of an Active Directory account that was open during the upgrade is ended once, and the person signs in again.
+
 ## Persistent storage
 
 K8s Sentinel stores the following under `/data/sentinel/` (override with the `DATA_DIR` environment variable).
@@ -638,6 +654,7 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 |---|---|
 | `users.json` | Accounts and session settings |
 | `directory.json` | The **Settings → Active Directory** settings, with the bind account's password. Readable by Sentinel's user only |
+| `ldap.json` | The **Settings → LDAP** settings, likewise |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
 | `internal-networks.json` | The internal networks of **Settings → Internal Networks** |

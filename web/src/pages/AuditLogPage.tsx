@@ -7,7 +7,7 @@ import {
   Table, TableBody, TableCell, TableHead, TableHeader, TableRow,
 } from '@/components/ui/table'
 import { IconChevronDown, IconChevronRight, IconDownload, IconRefresh } from '@tabler/icons-react'
-import { auditApi, namespaceApi, type AuditChange, type AuditEntry, type AuditList } from '../api/client'
+import { auditApi, directoryBadge, namespaceApi, type AuditChange, type AuditEntry, type AuditList } from '../api/client'
 import { FilterPopover } from '../components/FilterPopover'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { CELL_WRAP } from '../components/SettingsLayout'
@@ -339,7 +339,7 @@ export function AuditLogPage() {
                       <TableCell className="text-xs text-muted-foreground">{formatTWTime(e.time)}</TableCell>
                       <TableCell className={`text-sm font-medium ${CELL_WRAP}`}>
                         {e.user || '—'}
-                        {e.source === 'ad' && <Badge variant="outline" className="ml-2 text-[10px]">AD</Badge>}
+                        {directoryBadge(e.source) && <Badge variant="outline" className="ml-2 text-[10px]">{directoryBadge(e.source)}</Badge>}
                       </TableCell>
                       <TableCell className="text-sm">
                         {e.action}

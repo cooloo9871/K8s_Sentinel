@@ -483,7 +483,7 @@ func TestClearingTheBindAccountForgetsItsPassword(t *testing.T) {
 
 func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	if !users.PutDirectoryUser("alice", RoleViewer, []string{"team-a"}) {
+	if !users.PutDirectoryUser(SourceDirectory, "alice", RoleViewer, []string{"team-a"}) {
 		t.Fatal("not stored")
 	}
 	u, ok := users.Get("alice")
@@ -496,7 +496,7 @@ func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 		}
 	}
 	// The next sign-in brings what its groups give it now.
-	users.PutDirectoryUser("alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
 	if u, _ := users.Get("alice"); u.Role != RoleAdmin || len(u.Namespaces) != 0 {
 		t.Errorf("after the second sign-in: %+v", u)
 	}
@@ -504,10 +504,10 @@ func TestADirectoryAccountIsStoredWithoutAPassword(t *testing.T) {
 
 func TestADirectoryAccountNeverReplacesALocalOne(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	if users.PutDirectoryUser("admin", RoleAdmin, nil) {
+	if users.PutDirectoryUser(SourceDirectory, "admin", RoleAdmin, nil) {
 		t.Error("the local admin was replaced by a sign-in")
 	}
-	if err := users.AddDirectoryUser("admin", RoleAdmin, nil); err == nil {
+	if err := users.AddDirectoryUser(SourceDirectory, "admin", RoleAdmin, nil); err == nil {
 		t.Error("the local admin was replaced by an assignment")
 	}
 	if u, _ := users.Get("admin"); u.Source != "" || u.PassHash == "" {
@@ -519,10 +519,10 @@ func TestADirectoryAccountNeverReplacesALocalOne(t *testing.T) {
 // changed here: what its groups would give it does not replace it.
 func TestARoleGivenByNameOutlastsWhatTheGroupsSay(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	if err := users.AddDirectoryUser("nora", RoleViewer, []string{"team-a"}); err != nil {
+	if err := users.AddDirectoryUser(SourceDirectory, "nora", RoleViewer, []string{"team-a"}); err != nil {
 		t.Fatal(err)
 	}
-	if !users.PutDirectoryUser("nora", RoleAdmin, nil) {
+	if !users.PutDirectoryUser(SourceDirectory, "nora", RoleAdmin, nil) {
 		t.Fatal("the sign-in was refused")
 	}
 	u, _ := users.Get("nora")
@@ -535,13 +535,13 @@ func TestARoleGivenByNameOutlastsWhatTheGroupsSay(t *testing.T) {
 // the account's own, or the next sign-in would undo it.
 func TestChangingAnADAccountsAccessMakesItItsOwn(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	users.PutDirectoryUser("alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
 	users.SetRole("alice", RoleViewer)
-	users.PutDirectoryUser("alice", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
 	if u, _ := users.Get("alice"); !u.Assigned || u.Role != RoleViewer {
 		t.Errorf("got %+v, want the viewer role it was given here", u)
 	}
-	users.PutDirectoryUser("nina", RoleAdmin, nil)
+	users.PutDirectoryUser(SourceDirectory, "nina", RoleAdmin, nil)
 	users.SetNamespaces("nina", []string{"team-a"})
 	if u, _ := users.Get("nina"); !u.Assigned {
 		t.Errorf("got %+v, want assigned", u)
@@ -557,12 +557,12 @@ func TestChangingAnADAccountsAccessMakesItItsOwn(t *testing.T) {
 // that came in by a group go, the others have to sign in again.
 func TestEndingDirectorySessionsKeepsAssignments(t *testing.T) {
 	users := NewUserStore(filepath.Join(t.TempDir(), "users.json"))
-	users.PutDirectoryUser("alice", RoleAdmin, nil)
-	if err := users.AddDirectoryUser("nora", RoleViewer, nil); err != nil {
+	users.PutDirectoryUser(SourceDirectory, "alice", RoleAdmin, nil)
+	if err := users.AddDirectoryUser(SourceDirectory, "nora", RoleViewer, nil); err != nil {
 		t.Fatal(err)
 	}
 	before := time.Now().Unix()
-	users.EndDirectorySessions()
+	users.EndDirectorySessions(SourceDirectory)
 	if _, ok := users.Get("alice"); ok {
 		t.Error("the account that came in by a group is still there")
 	}

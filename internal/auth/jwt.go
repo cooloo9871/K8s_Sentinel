@@ -17,6 +17,9 @@ type Claims struct {
 	Namespaces []string `json:"-"`
 	// Where the account signs in, read from the account too.
 	Source string `json:"-"`
+	// Where the account signed in for this session. A session is that
+	// account's alone: one of the same name from elsewhere does not inherit it.
+	From string `json:"src,omitempty"`
 	// What the account's role grants, resolved on every request too.
 	Perms Permissions `json:"-"`
 	jwt.RegisteredClaims
@@ -74,6 +77,7 @@ func SignToken(secret []byte, u User, expiry time.Duration) (string, error) {
 	claims := Claims{
 		Username: u.Username,
 		Role:     u.Role,
+		From:     u.Source,
 		RegisteredClaims: jwt.RegisteredClaims{
 			ID:        fmt.Sprintf("%x", jti),
 			ExpiresAt: jwt.NewNumericDate(time.Now().Add(expiry)),
