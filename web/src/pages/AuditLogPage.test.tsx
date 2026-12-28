@@ -15,7 +15,8 @@ const full: AuditEntry = {
   ],
 }
 
-vi.mock('../api/client', () => ({
+vi.mock('../api/client', async importOriginal => ({
+  ...await importOriginal<typeof import('../api/client')>(),
   auditApi: {
     list: async () => ({ entries: [row], accounts: [], kinds: [], verbs: [], usage: { bytes: 0, free: 1, total: 1 } }),
     get: async () => full,
