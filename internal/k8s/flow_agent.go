@@ -448,11 +448,26 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 		conn.a, conn.b = conn.b, conn.a
 	}
 
+	// A NodePort kube-proxy refuses: nothing sent there got anywhere, and the
+	// drop the kernel reports of it reads like a policy's. The record of the
+	// packet and the record of its drop do not always come as one, so both
+	// are left out here.
+	if nodes.refuses(dst, f.Protocol, f.DstPort, srcInfo.Kind == "" && !ofCluster(src, nodes)) {
+		return CiliumFlow{}, false
+	}
+
 	if r.GetPktDropPackets() > 0 {
 		t.mu.Lock()
 		name, policy := t.causes[agent][r.GetPktDropLatestDropCause()]
 		t.mu.Unlock()
-		if policy && (name != packetFilterDrop || deniedOpening(r)) {
+		denied := policy && (name != packetFilterDrop || deniedOpening(r))
+		// The packet filter is kube-proxy's as well, and whoever else wrote
+		// a rule. A policy governs pods: with a pod at neither end it was no
+		// policy. The opening did not get through either way.
+		if denied && name == packetFilterDrop && len(ips) > 0 && srcInfo.Kind != "pod" && dstInfo.Kind != "pod" {
+			return CiliumFlow{}, false
+		}
+		if denied {
 			f.Verdict = "dropped"
 			// The wording IsPolicyDenial looks for, then the kernel's own name.
 			f.DropReason = "POLICY_DENIED (" + strings.TrimPrefix(name, "SKB_DROP_REASON_") + ")"

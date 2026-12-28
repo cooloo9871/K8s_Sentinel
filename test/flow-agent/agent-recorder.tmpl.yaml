@@ -1,5 +1,6 @@
 # The agent container of deploy/flow-agent.yaml, sending to the recorder on the
-# host instead of to Sentinel. Same image, same settings; no certificate.
+# host instead of to Sentinel. Same image, same settings; no certificate, and
+# address translation asked for outright (the nodes recorded on have nf_nat).
 apiVersion: v1
 kind: Namespace
 metadata: {name: sentinel-system}
@@ -29,6 +30,7 @@ spec:
         - {name: ENABLE_DNS_TRACKING, value: "true"}
         - {name: DNS_TRACKING_PORT, value: "53,5353"}
         - {name: ENABLE_PKT_TRANSLATION, value: "true"}
+        - {name: CACHE_MAX_FLOWS, value: "30000"}
         resources: {requests: {cpu: 100m, memory: 64Mi}, limits: {memory: 800Mi}}
         volumeMounts:
         - {name: kernel-debug, mountPath: /sys/kernel/debug, mountPropagation: Bidirectional}

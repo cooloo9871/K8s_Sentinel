@@ -5,10 +5,12 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"net"
+	"reflect"
 	"testing"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -474,6 +476,96 @@ func TestADropAndNothingElseIsNoTraffic(t *testing.T) {
 	r.Packets, r.PktDropPackets, r.PktDropLatestDropCause, r.PktDropLatestFlags = 0, 1, 88, 0x200
 	if f, ok := tr.translate(r, testIPs, testNodes, now); ok {
 		t.Errorf("a record of nothing but a dropped packet was kept as %+v", f)
+	}
+}
+
+// kube-proxy refuses in the same packet filter a policy is enforced in, and
+// the kernel gives the one cause for both: a NodePort with no pod behind it,
+// one that keeps to its own node's pods and has none there. No policy governs
+// a connection with no pod at either end, and none decides one to a port
+// kube-proxy refuses whatever the policy says. Neither is a denial, and
+// neither got through.
+func TestAFilterDropThatIsNoPolicysIsNotRecorded(t *testing.T) {
+	nodes := NodeIPMap{
+		IPToName:     map[string]string{"10.0.0.5": "w1", "10.0.0.6": "w2"},
+		refusedPorts: map[string]bool{"TCP/30182": true, "UDP/30183": true, "w1/UDP/30186": true},
+	}
+	drop := func(src, dst *pbflow.IP, proto, port uint32) *pbflow.Record {
+		r := tcpRecord(tcpSYN)
+		r.Network.SrcAddr, r.Network.DstAddr = src, dst
+		r.Transport.Protocol, r.Transport.DstPort = proto, port
+		r.PktDropPackets, r.PktDropLatestDropCause, r.PktDropLatestFlags = 1, 11, tcpSYN
+		if proto == 17 {
+			r.Flags, r.PktDropLatestFlags = 0, 0
+		}
+		return r
+	}
+	sent := func(src, dst *pbflow.IP, port uint32) *pbflow.Record {
+		r := drop(src, dst, 17, port)
+		r.PktDropPackets, r.PktDropLatestDropCause = 0, 0
+		return r
+	}
+	for _, c := range []struct {
+		name   string
+		r      *pbflow.Record
+		denial bool
+	}{
+		{"from outside to a NodePort with no pod behind it", drop(v4(172, 20, 0, 8), v4(10, 0, 0, 5), 6, 30182), false},
+		{"from a node to another node's port", drop(v4(10, 0, 0, 6), v4(10, 0, 0, 5), 6, 30184), false},
+		{"from a pod to a NodePort with no pod behind it", drop(v4(10, 1, 0, 7), v4(10, 0, 0, 5), 6, 30182), false},
+		{"the same over UDP", drop(v4(10, 1, 0, 7), v4(10, 0, 0, 5), 17, 30183), false},
+		{"the same over UDP, the drop reported apart", sent(v4(10, 1, 0, 7), v4(10, 0, 0, 5), 30183), false},
+		{"from outside over UDP to a NodePort that keeps to its node's pods, where there are none", sent(v4(172, 20, 0, 8), v4(10, 0, 0, 5), 30186), false},
+		{"from a pod to a port of a node that is no such NodePort", drop(v4(10, 1, 0, 7), v4(10, 0, 0, 5), 6, 6443), true},
+		{"from outside to a pod", drop(v4(172, 20, 0, 8), v4(10, 1, 1, 9), 6, 8080), true},
+	} {
+		tr := newFlowTranslator()
+		tr.setCauses("10.0.0.5", map[string]uint32{"SKB_DROP_REASON_NETFILTER_DROP": 11})
+		f, ok := tr.translate(c.r, testIPs, nodes, time.Now())
+		if c.denial && (!ok || !f.IsPolicyDenial()) {
+			t.Errorf("%s = %+v %v, want a policy denial", c.name, f, ok)
+		}
+		if !c.denial && ok {
+			t.Errorf("%s was recorded as %s (%s), want nothing", c.name, f.Verdict, f.DropReason)
+		}
+	}
+	// The pods of the node itself reach that NodePort through any pod of the
+	// Service, wherever it is.
+	r := sent(v4(10, 1, 0, 7), v4(10, 0, 0, 5), 30186)
+	if f, ok := newFlowTranslator().translate(r, testIPs, nodes, time.Now()); !ok || f.Verdict != "allowed" {
+		t.Errorf("a pod's UDP to a NodePort that keeps to its node's pods = %+v %v, want it recorded", f, ok)
+	}
+}
+
+// A NodePort is refused where the Service has no pod that is ready, and one
+// that keeps to its own node's pods on each node that has none.
+func TestRefusedPortsAreTheNodePortsWithNoPodBehindThem(t *testing.T) {
+	ready, notReady := true, false
+	svc := func(name string, port int32, proto corev1.Protocol) *corev1.Service {
+		return &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "demo"},
+			Spec: corev1.ServiceSpec{Type: corev1.ServiceTypeNodePort, Ports: []corev1.ServicePort{{Port: 80, NodePort: port, Protocol: proto}}}}
+	}
+	w2 := "w2"
+	slice := func(name string, isReady *bool) *discoveryv1.EndpointSlice {
+		return &discoveryv1.EndpointSlice{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-x", Namespace: "demo", Labels: map[string]string{discoveryv1.LabelServiceName: name}},
+			Endpoints:  []discoveryv1.Endpoint{{Addresses: []string{"10.1.1.9"}, NodeName: &w2, Conditions: discoveryv1.EndpointConditions{Ready: isReady}}},
+		}
+	}
+	local := svc("local", 30186, corev1.ProtocolUDP)
+	local.Spec.ExternalTrafficPolicy = corev1.ServiceExternalTrafficPolicyLocal
+	s := &Store{typed: k8sfake.NewSimpleClientset(
+		&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w1"}}, &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: "w2"}},
+		local, slice("local", &ready),
+		svc("empty", 30182, corev1.ProtocolTCP), svc("empty-udp", 30183, corev1.ProtocolUDP),
+		svc("web", 30180, corev1.ProtocolTCP), slice("web", &ready),
+		svc("starting", 30185, ""), slice("starting", &notReady),
+		&corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: "inside", Namespace: "demo"}, Spec: corev1.ServiceSpec{Ports: []corev1.ServicePort{{Port: 80}}}},
+	)}
+	got := s.ListNodeIPMap(context.Background()).refusedPorts
+	want := map[string]bool{"TCP/30182": true, "UDP/30183": true, "TCP/30185": true, "w1/UDP/30186": true}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("refused ports = %v, want %v", got, want)
 	}
 }
 

@@ -256,6 +256,21 @@ nothing but a SYN seen of the connection) or, for UDP and the rest, where every
 packet of the record was dropped. `AttributeFlowDenial` still has to find a
 policy that governs either end before a Security Event is made of it.
 
+**The packet filter is not only policy's.** kube-proxy refuses there too: a
+NodePort of a Service with no ready pod (`REJECT`), and one with
+`externalTrafficPolicy: Local` on a node with none of its pods (`DROP`). Both
+are the opening packet dropped with `NETFILTER_DROP`, the same as a denial, and
+for UDP the record of the packet and the record of its drop do not always come
+as one, so the packet alone reads as allowed. `ListNodeIPMap` lists both kinds
+(`refusedPorts`) from the Services and their EndpointSlices, and `translate`
+leaves out every record to a node's address on such a port: to the first kind
+whatever the source, to the second where the source is outside the cluster,
+which is what that setting is about under every way kube-proxy can be run. For
+the rest of the filter (a host firewall, a source range) one rule holds without
+asking which rule it was: a policy governs pods, so a drop with a pod at
+neither end is no policy's and is left out. What is left is a pod's connection
+to a node that some other rule drops, which is still taken for a denial.
+
 **A record of no packet is not traffic.** The agent's drop hook is the kernel's
 `kfree_skb`, and it reports a drop whether or not any of its interface hooks saw
 the connection: the last packet of one that closed, a packet for a socket that
@@ -286,7 +301,10 @@ reported again with the pod's), as are multicast, broadcast and IPv6 link-local.
 the host network, is translated to a node's address. Past the translation the
 connection is to the node from the node (the pod's address rewritten on the way
 out), or stays inside the node where no interface carries it, so nothing reports
-it with the pod that opened it. The agents run with `ENABLE_PKT_TRANSLATION`,
+it with the pod that opened it. The agents run with `ENABLE_PKT_TRANSLATION`
+where `/proc/kallsyms` has `nf_nat_manip_pkt` (asked for where it is missing,
+the agent fails to attach and does not start, so the container's command looks
+first and says in the log when it runs without),
 which hooks the kernel's `nf_nat_manip_pkt` and adds to the record of the
 connection to the Service's address what that address was translated to
 (`xlat`). Where that is no pod's address, `translate` takes the record for the

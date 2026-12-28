@@ -947,6 +947,23 @@ type NodeIPMap struct {
 	// "namespace/name" of the pods that ran to an end and are still there: a
 	// Job's, mostly. Neither running nor deleted.
 	FinishedPods map[string]bool
+	// The NodePorts kube-proxy refuses. "protocol/port" is refused on every
+	// node, to everyone: the Service has no pod that is ready. "node/protocol/
+	// port" is refused on that node to what comes from outside the cluster:
+	// the Service keeps to the pods of the node (externalTrafficPolicy Local)
+	// and the node has none.
+	refusedPorts map[string]bool
+}
+
+// refuses says whether the address is a node's and the port one kube-proxy
+// refuses there, to a client outside the cluster or to any.
+func (m NodeIPMap) refuses(addr, protocol string, port uint32, outside bool) bool {
+	name, node := m.IPToName[addr]
+	if !node {
+		return false
+	}
+	p := protocol + "/" + strconv.FormatUint(uint64(port), 10)
+	return m.refusedPorts[p] || (outside && m.refusedPorts[name+"/"+p])
 }
 
 func hostListenerKey(node, protocol, port string) string {
@@ -1061,6 +1078,10 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 		}
 	}
 
+	if err == nil {
+		result.refusedPorts = s.refusedNodePorts(ctx, nodes.Items)
+	}
+
 	// Cilium uses cluster-pool IPAM by default and does NOT populate
 	// node.Spec.PodCIDR. The authoritative per-node pod CIDRs and the
 	// cilium_host (CiliumInternalIP) addresses live in the CiliumNode CR.
@@ -1109,6 +1130,54 @@ func (s *Store) ListNodeIPMap(ctx context.Context) NodeIPMap {
 		}
 	}
 	return result
+}
+
+// refusedNodePorts lists the NodePorts kube-proxy refuses: of a Service with no
+// ready pod behind it, and of one that keeps to its own node's pods on each
+// node that has none. It refuses in the packet filter, where a network policy
+// drops too, and the kernel gives one cause for both.
+func (s *Store) refusedNodePorts(ctx context.Context, nodes []corev1.Node) map[string]bool {
+	svcs, err := s.typed.CoreV1().Services("").List(ctx, fromCache)
+	if err != nil {
+		return nil
+	}
+	slices, err := s.typed.DiscoveryV1().EndpointSlices("").List(ctx, fromCache)
+	if err != nil {
+		return nil
+	}
+	backed := map[string]bool{} // "namespace/service", and the same with "/node"
+	for _, slice := range slices.Items {
+		svc := slice.Namespace + "/" + slice.Labels[discoveryv1.LabelServiceName]
+		for _, ep := range slice.Endpoints {
+			if ep.Conditions.Ready != nil && !*ep.Conditions.Ready {
+				continue
+			}
+			backed[svc] = true
+			if ep.NodeName != nil {
+				backed[svc+"/"+*ep.NodeName] = true
+			}
+		}
+	}
+	refused := map[string]bool{}
+	for _, svc := range svcs.Items {
+		key := svc.Namespace + "/" + svc.Name
+		for _, p := range svc.Spec.Ports {
+			if p.NodePort == 0 {
+				continue
+			}
+			port := portProtocol(p) + "/" + strconv.Itoa(int(p.NodePort))
+			if !backed[key] {
+				refused[port] = true
+			} else if svc.Spec.ExternalTrafficPolicy == corev1.ServiceExternalTrafficPolicyLocal {
+				for _, n := range nodes {
+					if !backed[key+"/"+n.Name] {
+						refused[n.Name+"/"+port] = true
+					}
+				}
+			}
+		}
+	}
+	return refused
 }
 
 // calicoNodeAddresses adds the addresses Calico gives a node on its tunnels.
