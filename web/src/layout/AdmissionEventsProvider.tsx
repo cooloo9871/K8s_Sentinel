@@ -6,15 +6,13 @@ import { withBase } from '../utils/base'
 interface AdmissionEventsContextValue {
   events: AdmissionEvent[]
   connected: boolean
-  maxEvents: number
   reconnect: () => void
-  applyRetention: (maxEvents: number, ttlDays: number) => void
+  applyRetention: (maxWarnings: number, maxCriticals: number) => void
 }
 
 const AdmissionEventsContext = createContext<AdmissionEventsContextValue>({
   events: [],
   connected: false,
-  maxEvents: 500,
   reconnect: () => {},
   applyRetention: () => {},
 })
@@ -23,12 +21,20 @@ export function useAdmissionEvents() {
   return useContext(AdmissionEventsContext)
 }
 
+interface Caps { maxWarnings: number; maxCriticals: number }
+
+// The newest of each severity, up to its number, as the server keeps them:
+// a warning is a warning and everything else counts as critical.
+export function capBySeverity(events: AdmissionEvent[], { maxWarnings, maxCriticals }: Caps) {
+  let warn = 0, crit = 0
+  return events.filter(e => e.severity === 'warning' ? warn++ < maxWarnings : crit++ < maxCriticals)
+}
+
 export function AdmissionEventsProvider({ children }: { children: React.ReactNode }) {
   const [events, setEvents] = useState<AdmissionEvent[]>([])
   const [connected, setConnected] = useState(false)
-  const [maxEvents, setMaxEvents] = useState(500)
   const esRef = useRef<EventSource | null>(null)
-  const capRef = useRef(500)
+  const capRef = useRef<Caps>({ maxWarnings: 500, maxCriticals: 500 })
 
   const startSSE = useCallback(() => {
     esRef.current?.close()
@@ -45,7 +51,7 @@ export function AdmissionEventsProvider({ children }: { children: React.ReactNod
           // A repeat of a known event carries its new count and time, and
           // keeps its place.
           if (prev.some(x => x.id === evt.id)) return prev.map(x => x.id === evt.id ? evt : x)
-          return [evt, ...prev].slice(0, capRef.current)
+          return capBySeverity([evt, ...prev], capRef.current)
         })
       } catch { /* ignore */ }
     }
@@ -57,27 +63,26 @@ export function AdmissionEventsProvider({ children }: { children: React.ReactNod
 
   const reconnect = useCallback(() => {
     admissionRetentionApi.get()
-      .then(r => { capRef.current = r.maxEvents; setMaxEvents(r.maxEvents) })
+      .then(r => { capRef.current = { maxWarnings: r.maxWarnings, maxCriticals: r.maxCriticals } })
       .catch(() => {})
       .finally(() => startSSE())
   }, [startSSE])
 
-  const applyRetention = useCallback((newMax: number, _ttlDays: number) => {
-    capRef.current = newMax
-    setMaxEvents(newMax)
-    setEvents(prev => prev.length > newMax ? prev.slice(0, newMax) : prev)
+  const applyRetention = useCallback((maxWarnings: number, maxCriticals: number) => {
+    capRef.current = { maxWarnings, maxCriticals }
+    setEvents(prev => capBySeverity(prev, capRef.current))
   }, [])
 
   useEffect(() => {
     admissionRetentionApi.get()
-      .then(r => { capRef.current = r.maxEvents; setMaxEvents(r.maxEvents) })
+      .then(r => { capRef.current = { maxWarnings: r.maxWarnings, maxCriticals: r.maxCriticals } })
       .catch(() => {})
       .finally(() => startSSE())
     return () => esRef.current?.close()
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
 
   return (
-    <AdmissionEventsContext.Provider value={{ events, connected, maxEvents, reconnect, applyRetention }}>
+    <AdmissionEventsContext.Provider value={{ events, connected, reconnect, applyRetention }}>
       {children}
     </AdmissionEventsContext.Provider>
   )

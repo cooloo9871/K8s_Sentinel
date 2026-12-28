@@ -671,7 +671,7 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | `rsyslog.json` | Syslog forwarding settings |
 | `audit/` | The Audit Log, one file a day, with the retention period in `retention`. Kept for ever unless **Settings → Event Retention → Audit Log** says otherwise |
 | `audit-forward.json` | For each syslog destination that takes the Audit Log, the place in the log it has been sent up to |
-| `admission-events.json` | Admission events (default 500, 30-day TTL) |
+| `admission-events.json` | Admission events (default 500 warnings and 500 criticals, 30-day TTL) |
 | `security-events.json` | Security events (default 800, 7-day TTL) |
 | `registries.json` | Registries to scan, including their credentials |
 | `registry-scans/` | Registry scan results, a directory per registry |

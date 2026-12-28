@@ -134,7 +134,7 @@ export function SecurityRetentionPage() {
       } else if (o.name === ADMISSION) {
         const v = o.saved as AdmissionRetention
         setSaved(s => ({ ...s, admission: v }))
-        if (kept) { setAdmission(v); applyAdmissionRetention(v.maxEvents, v.ttlDays) }
+        if (kept) { setAdmission(v); applyAdmissionRetention(v.maxWarnings, v.maxCriticals) }
       } else if (o.name === TOPOLOGY) {
         const v = o.saved as TopologyRetention
         setSaved(s => ({ ...s, topology: v }))
@@ -184,8 +184,10 @@ export function SecurityRetentionPage() {
           {admission && (<>
             <NumberField label="Keep for (1–365 days)" min={1} max={365} disabled={locked}
               value={admission.ttlDays} onChange={ttlDays => setAdmission({ ...admission, ttlDays })} />
-            <NumberField label="Max events (1–5000)" min={1} max={5000} disabled={locked}
-              value={admission.maxEvents} onChange={maxEvents => setAdmission({ ...admission, maxEvents })} />
+            <NumberField label="Max warning events (1–5000)" min={1} max={5000} disabled={locked}
+              value={admission.maxWarnings} onChange={maxWarnings => setAdmission({ ...admission, maxWarnings })} />
+            <NumberField label="Max critical events (1–5000)" min={1} max={5000} disabled={locked}
+              value={admission.maxCriticals} onChange={maxCriticals => setAdmission({ ...admission, maxCriticals })} />
           </>)}
         </Section>
 

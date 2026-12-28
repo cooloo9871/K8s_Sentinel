@@ -51,13 +51,25 @@ func getAdmissionRetention(store *admission.Store) http.HandlerFunc {
 
 func setAdmissionRetention(store *admission.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		var cfg admission.RetentionConfig
-		if err := json.NewDecoder(r.Body).Decode(&cfg); err != nil {
+		var body struct {
+			admission.RetentionConfig
+			MaxEvents int `json:"maxEvents"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			http.Error(w, "invalid JSON", http.StatusBadRequest)
 			return
 		}
-		if cfg.MaxEvents < 1 || cfg.MaxEvents > 5000 {
-			writeError(w, http.StatusBadRequest, "maxEvents must be 1–5000")
+		cfg := body.RetentionConfig
+		// Up to v0.98.0 there was one number, maxEvents: it is each severity's.
+		if cfg.MaxWarnings == 0 && cfg.MaxCriticals == 0 {
+			cfg.MaxWarnings, cfg.MaxCriticals = body.MaxEvents, body.MaxEvents
+		}
+		if cfg.MaxWarnings < 1 || cfg.MaxWarnings > admission.MaxPerSeverity {
+			writeError(w, http.StatusBadRequest, "maxWarnings must be 1–5000")
+			return
+		}
+		if cfg.MaxCriticals < 1 || cfg.MaxCriticals > admission.MaxPerSeverity {
+			writeError(w, http.StatusBadRequest, "maxCriticals must be 1–5000")
 			return
 		}
 		if cfg.TTLDays < 1 || cfg.TTLDays > 365 {

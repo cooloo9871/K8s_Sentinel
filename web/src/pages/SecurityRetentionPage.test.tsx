@@ -4,7 +4,7 @@ import { act, fireEvent, render, screen, waitFor, within } from '@testing-librar
 // The server: what it holds for each of the three settings, and how the next
 // requests to it go. Every request is counted.
 type Kind = 'security' | 'admission' | 'topology' | 'audit'
-const START = { security: { ttlDays: 7, maxWarnings: 500, maxCriticals: 200 }, admission: { ttlDays: 31, maxEvents: 1000 }, topology: { days: 5 }, audit: { days: 0 } }
+const START = { security: { ttlDays: 7, maxWarnings: 500, maxCriticals: 200 }, admission: { ttlDays: 31, maxWarnings: 1000, maxCriticals: 400 }, topology: { days: 5 }, audit: { days: 0 } }
 const server = vi.hoisted(() => ({
   holds: {} as Record<string, unknown>,
   calls: [] as string[],
@@ -60,7 +60,8 @@ describe('Event Retention', () => {
   it('shows what the server holds, with nothing to save', async () => {
     await open()
     expect(field('Security Events', /Keep for/).value).toBe('7')
-    expect(field('Admission Events', /Max events/).value).toBe('1000')
+    expect(field('Admission Events', /Max warning events/).value).toBe('1000')
+    expect(field('Admission Events', /Max critical events/).value).toBe('400')
     expect(field('Network Topology', /Keep for/).value).toBe('5')
     expect(saveButton()).toBeDisabled()
   })
@@ -69,9 +70,24 @@ describe('Event Retention', () => {
     await open()
     type('Admission Events', /Keep for/, '40')
     await save()
-    expect(puts()).toEqual(['PUT admission {"ttlDays":40,"maxEvents":1000}'])
+    expect(puts()).toEqual(['PUT admission {"ttlDays":40,"maxWarnings":1000,"maxCriticals":400}'])
     expect(toast.success).toHaveBeenCalledWith('Retention updated.')
     expect(saveButton()).toBeDisabled()
+  })
+
+  it('sets Admission Events like Security Events: days, warnings, criticals, and nothing else', async () => {
+    await open()
+    const labels = (title: string) => Array.from(card(title).querySelectorAll('label')).map(l => l.textContent)
+    expect(labels('Security Events')).toEqual(['Keep for (1–90 days)', 'Max warning events (1–5000)', 'Max critical events (1–2000)'])
+    expect(labels('Admission Events')).toEqual(['Keep for (1–365 days)', 'Max warning events (1–5000)', 'Max critical events (1–5000)'])
+    expect(card('Admission Events').querySelectorAll('p')).toHaveLength(0)
+  })
+
+  it('sends each severity of Admission Events as its own number', async () => {
+    await open()
+    type('Admission Events', /Max critical events/, '250')
+    await save()
+    expect(puts()).toEqual(['PUT admission {"ttlDays":31,"maxWarnings":1000,"maxCriticals":250}'])
   })
 
   it('keeps the Audit Log for ever until a number of days is given', async () => {
@@ -176,7 +192,7 @@ describe('Event Retention', () => {
       await open()
       type('Admission Events', /Keep for/, '60')
       await save()
-      expect(server.calls.slice(-2)).toEqual(['PUT admission {"ttlDays":60,"maxEvents":1000}', 'GET admission'])
+      expect(server.calls.slice(-2)).toEqual(['PUT admission {"ttlDays":60,"maxWarnings":1000,"maxCriticals":400}', 'GET admission'])
       expect(toast.success).toHaveBeenCalledWith('Retention updated.')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(field('Admission Events', /Keep for/).value).toBe('60')
@@ -196,7 +212,7 @@ describe('Event Retention', () => {
 
     it('measures the form against what the reload found, not against what the page first loaded', async () => {
       // Someone else set 50 meanwhile. Typing the first value back is then a change, and Save must stay.
-      server.onSet = kind => { server.holds[kind] = { ttlDays: 50, maxEvents: 1000 }; return refuse('Network Error') }
+      server.onSet = kind => { server.holds[kind] = { ttlDays: 50, maxWarnings: 1000, maxCriticals: 400 }; return refuse('Network Error') }
       await open()
       type('Admission Events', /Keep for/, '70')
       await save()
@@ -224,7 +240,7 @@ describe('Event Retention', () => {
       server.onGet = () => undefined
       server.calls = []
       await save()
-      expect(puts()).toEqual(['PUT admission {"ttlDays":31,"maxEvents":1000}'])
+      expect(puts()).toEqual(['PUT admission {"ttlDays":31,"maxWarnings":1000,"maxCriticals":400}'])
       expect(toast.success).toHaveBeenLastCalledWith('Retention updated.')
       expect(screen.queryByRole('alert')).not.toBeInTheDocument()
       expect(saveButton()).toBeDisabled()
