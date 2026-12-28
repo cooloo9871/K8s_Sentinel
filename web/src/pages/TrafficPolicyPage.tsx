@@ -20,7 +20,7 @@ import { NamespaceSelect } from '../components/NamespaceSelect'
 import { RelativeTime } from '../components/RelativeTime'
 import { TrafficSteps } from '../components/TrafficSteps'
 import { formatCount, formatTWDate, formatTWShort } from '../utils/time'
-import { defaultSelection, preview, rulesOf, toForm, writable, type Outcome } from '../utils/trafficPolicy'
+import { defaultSelection, preview, rulesOf, toForm, whyNotKnown, writable, type Outcome } from '../utils/trafficPolicy'
 
 const RANGES: { value: TrafficRange; label: string }[] = [
   { value: '24h', label: 'Last 24 hours' },
@@ -428,7 +428,9 @@ export function TrafficPolicyPage() {
                       <TableRow key={`${p.kind}/${p.scope}/${p.name}`}>
                         <TableCell className="font-medium">
                           {p.name}
-                          {p.maybe && <Badge className={`ml-2 text-[10px] ${tone.amber}`}>May apply</Badge>}
+                          {p.rejected
+                            ? <Badge className={`ml-2 text-[10px] whitespace-normal ${tone.red}`}>Rejected by Cilium: {p.rejected}</Badge>
+                            : p.maybe && <Badge className={`ml-2 text-[10px] ${tone.amber}`}>May apply</Badge>}
                         </TableCell>
                         <TableCell>
                           <Badge variant="outline" className="text-[10px]">
@@ -581,7 +583,7 @@ export function TrafficPolicyPage() {
                               </Badge>
                             )
                             : outcome === 'unknown' && !r.blocked
-                              ? <Mark color="amber">{untouched ? r.doubtUntouched : r.doubt}</Mark>
+                              ? <Mark color="amber">{whyNotKnown(r, untouched)}</Mark>
                               : <Marks row={r} proposal={proposal} kind={kind} />}
                         </TableCell>
                       </TableRow>

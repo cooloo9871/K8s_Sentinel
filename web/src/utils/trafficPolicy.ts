@@ -97,6 +97,17 @@ function coversPort(rule: TrafficRule, row: TrafficRow): Cover {
   return hit === protocols.length ? 2 : hit > 0 ? 1 : 0
 }
 
+/**
+ * Why a row is not known to stay allowed, in a few words: what the policies
+ * there are now say of it, else what marks the row out, else that a ticked
+ * rule may reach it. Never empty.
+ */
+export function whyNotKnown(row: TrafficRow, untouched: boolean): string {
+  const doubt = untouched ? row.doubtUntouched : row.doubt
+  if (doubt) return doubt.replace(/ is not valid$/, ' was rejected by Cilium')
+  return row.note || 'A ticked rule may allow it'
+}
+
 export function preview(rows: TrafficRow[], selected: Set<string>, kind: NetworkPolicyKind): Preview {
   const ticked = (r: TrafficRow) => selected.has(r.id) && writable(r, kind)
   const rules = { ingress: [] as TrafficRule[], egress: [] as TrafficRule[] }

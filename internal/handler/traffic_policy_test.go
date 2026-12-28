@@ -564,3 +564,50 @@ func TestProposalDoesNotCountAPolicyCiliumRejected(t *testing.T) {
 		t.Errorf("rejected: %q / %q", r.Doubt, r.DoubtUntouched)
 	}
 }
+
+// A policy changed into one Cilium rejects is listed with what Cilium said of
+// it. An account that may not read the policy is told neither its name nor
+// the message.
+func TestProposalShowsWhyCiliumRejectedAPolicy(t *testing.T) {
+	const message = "combining FromEndpoints and FromCIDR is not supported yet"
+	rejected := trafficPolicyObject("cilium.io/v2", "CiliumClusterwideNetworkPolicy", "", "platform-edit", map[string]interface{}{
+		"endpointSelector": map[string]interface{}{},
+	})
+	rejected.SetGeneration(2)
+	rejected.Object["status"] = map[string]interface{}{"conditions": []interface{}{map[string]interface{}{"type": "Valid", "status": "False", "message": message}}}
+	store := trafficStoreWith(t, []runtime.Object{ciliumDaemonSet}, []runtime.Object{rejected})
+
+	w, res := proposal(t, store, nil, checkoutQuery)
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	said := ""
+	for _, p := range res.Policies {
+		if p.Name == "platform-edit" {
+			said = p.Rejected
+		} else if p.Rejected != "" {
+			t.Errorf("%s is listed as rejected: %q", p.Name, p.Rejected)
+		}
+	}
+	if said != message {
+		t.Errorf("what Cilium said: %q", said)
+	}
+	for _, r := range res.Rows {
+		if r.Doubt != "platform-edit is not valid" {
+			t.Errorf("%s: %q", r.Peer.Name, r.Doubt)
+		}
+	}
+
+	w, res = proposal(t, store, []string{"shop"}, checkoutQuery)
+	if w.Code != http.StatusOK {
+		t.Fatalf("%d %s", w.Code, w.Body.String())
+	}
+	if body := w.Body.String(); strings.Contains(body, "platform-edit") || strings.Contains(body, "FromCIDR") {
+		t.Errorf("an account of one namespace is shown the cluster-wide policy: %s", body)
+	}
+	for _, r := range res.Rows {
+		if r.Doubt != "a policy is not valid" {
+			t.Errorf("%s, for an account of one namespace: %q", r.Peer.Name, r.Doubt)
+		}
+	}
+}

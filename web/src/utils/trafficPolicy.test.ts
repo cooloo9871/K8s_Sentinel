@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import yaml from 'js-yaml'
 import type { TrafficProposal, TrafficRow, TrafficRule } from '../api/client'
-import { defaultSelection, preview, toForm, writable } from './trafficPolicy'
+import { defaultSelection, preview, toForm, whyNotKnown, writable } from './trafficPolicy'
 import { cnpFormToYaml, tryParseCNPForm, validateCNPForm } from './cnpForm'
 import { npFormToYaml, tryParseNPForm, validateNPForm } from './npForm'
 
@@ -146,6 +146,53 @@ describe('preview', () => {
     const probe = row({ probe: true, selected: false })
     expect(preview([probe], ids(), 'cilium').rows).toEqual([])
     expect(defaultSelection([probe], 'cilium').size).toBe(0)
+  })
+})
+
+describe('whyNotKnown', () => {
+  // Every reason the API sends for a row, and every note.
+  const reasons = [
+    'web-egress denies it', 'web-egress may deny it', 'web-egress does not allow it', 'web-egress may not allow it',
+    'a policy denies it', 't2 is not checked yet', 'Peer not running', 'Peer not known', 'Too many pods to check',
+  ]
+  const notes = ['Owner unknown', 'Unknown identity', 'Any peer', 'Gone', 'No stable label', 'Any port', 'ICMP']
+
+  it('gives the reason the policies give, for the case the preview is in', () => {
+    for (const reason of reasons) {
+      expect(whyNotKnown(row({ doubt: reason, doubtUntouched: 'other' }), false)).toBe(reason)
+      expect(whyNotKnown(row({ doubt: 'other', doubtUntouched: reason }), true)).toBe(reason)
+    }
+  })
+
+  it('says of a policy Cilium rejected that it was, named or not', () => {
+    expect(whyNotKnown(row({ doubt: 't2 is not valid' }), false)).toBe('t2 was rejected by Cilium')
+    expect(whyNotKnown(row({ doubtUntouched: 'a policy is not valid' }), true)).toBe('a policy was rejected by Cilium')
+  })
+
+  it('falls back on what marks the row out, and is never empty', () => {
+    for (const note of notes) expect(whyNotKnown(row({ note }), false)).toBe(note)
+    expect(whyNotKnown(row({ note: 'Owner unknown', doubtUntouched: 'x denies it' }), false)).toBe('Owner unknown')
+    expect(whyNotKnown(row({}), false)).toBe('A ticked rule may allow it')
+    expect(whyNotKnown(row({}), true)).toBe('A ticked rule may allow it')
+  })
+
+  it('has words for every row the preview calls not known', () => {
+    const web = row({ direction: 'ingress', ...both({ app: 'web' }) })
+    const everywhere = row({ direction: 'ingress', cilium: [{ peerKind: 'cidr', cidr: '0.0.0.0/0' }] })
+    const rows = [
+      web, everywhere,
+      row({ direction: 'ingress', peer: { kind: 'Pod', namespace: 'shop', name: 'lone' }, note: 'Owner unknown' }),
+      row({ direction: 'ingress', peer: { kind: 'Address', name: '10.0.0.9' }, note: 'Unknown identity' }),
+      row({ direction: 'ingress', ...both({ app: 'b' }) }),
+      ...reasons.map(doubt => row({ direction: 'ingress', ...both({ app: 'c' }), doubt, doubtUntouched: doubt })),
+    ]
+    for (const selected of [ids(web), ids(web, everywhere), ids(...rows), ids()]) {
+      for (const r of preview(rows, selected, 'cilium').rows) {
+        if (r.outcome === 'unknown' && !r.row.blocked) expect(whyNotKnown(r.row, r.untouched)).not.toBe('')
+      }
+    }
+    const lone = preview(rows, ids(web), 'cilium').rows[2]
+    expect([lone.outcome, whyNotKnown(lone.row, lone.untouched)]).toEqual(['unknown', 'Owner unknown'])
   })
 })
 

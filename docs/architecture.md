@@ -496,7 +496,9 @@ in force, and the policy stands as a maybe against every pod it could select
 (its namespace, or the cluster), `is not valid`; a condition that is absent,
 or `True` from before a change made in the last minute, is `is not checked
 yet` in the same way, and at generation 1 the policy is read as written with
-every answer capped at maybe.
+every answer capped at maybe. The page words `is not valid` as
+"was rejected by Cilium", and step 1 lists the policy with the condition's
+message.
 
 *Nodes.* A cluster-wide policy with `nodeSelector` is a policy of the host
 firewall and is not read; where one exists, an end that is a node, the API

@@ -118,7 +118,7 @@ Labels come from the workload object, never from one pod, so `pod-template-hash`
 - **Stays Allowed** — a ticked rule allows it, and Sentinel can show that the policies and labels there are now let it through at both ends
 - **Would Be Blocked** — in a direction the new policy governs, with no ticked rule that reaches it. A direction with one rule becomes default deny for everything else, also where no policy governed it before
 - **Blocked Today, Stays Blocked** — a policy denies it now
-- **Not Known** — everything else, with the reason on the row: **`<policy>` denies it**, **`<policy>` does not allow it**, **may deny it** or **may not allow it** where Sentinel cannot work the policy out, **is not valid**, **is not checked yet**, **Peer not running**, **Peer not known**, **Too many pods to check**. Or a ticked rule may reach it and Sentinel cannot tell
+- **Not Known** — everything else, with the reason on the row: **`<policy>` denies it**, **`<policy>` does not allow it**, **may deny it** or **may not allow it** where Sentinel cannot work the policy out, **was rejected by Cilium**, **is not checked yet**, **Peer not running**, **Peer not known**, **Too many pods to check**. Or a ticked rule may reach it and Sentinel cannot tell
 
 **How Stays Allowed is decided.** Not from when a policy was changed: a policy written long ago starts to stop a connection the day a label is put on a pod or a namespace, and nothing dependable records when that was. Sentinel reads the cluster as it is and works out the answer itself, for each connection, at the selected pods and at the other end:
 
@@ -126,7 +126,7 @@ Labels come from the workload object, never from one pod, so `pod-template-hash`
 - the labels of the pods that run now and of the workload's template (so `kubectl label pod` counts, and so does a pod nothing owns), the labels of their namespaces, and their service accounts
 - selectors by labels, `matchExpressions`, `k8s:` and `any:` keys, the namespace, the namespace's labels and the service account; peers by labels, entity, address block and port
 
-A rule it does not work out counts as *maybe*, never as allowed: HTTP, DNS and other layer-7 rules, `toFQDNs`, `toServices`, `toGroups`, named ports, a label from another source than Kubernetes, node selectors, ICMP rules. A policy that selects the workload with such a selector is listed in step 1 with **May apply**. A peer with no pod running now cannot be judged and is **Peer not running**.
+A rule it does not work out counts as *maybe*, never as allowed: HTTP, DNS and other layer-7 rules, `toFQDNs`, `toServices`, `toGroups`, named ports, a label from another source than Kubernetes, node selectors, ICMP rules. A policy that selects the workload with such a selector is listed in step 1 with **May apply**. A policy Cilium rejected is listed there with **Rejected by Cilium** and Cilium's own message. A peer with no pod running now cannot be judged and is **Peer not running**.
 
 A Cilium policy counts only as far as Cilium has taken it, which Cilium says in the policy's `Valid` condition:
 
@@ -134,7 +134,7 @@ A Cilium policy counts only as far as Cilium has taken it, which Cilium says in 
 |---|---|
 | Valid | what it says |
 | Rejected, and never changed since it was made | nothing: Cilium did not load it, so its allow rules allow nothing and its deny rules deny nothing |
-| Rejected after a change | Cilium keeps the version before in force, and that cannot be read: every connection of every pod in its namespace (every pod, for a cluster-wide one) is Not Known, **`<policy>` is not valid** |
+| Rejected after a change | Cilium keeps the version before in force, and that cannot be read: every connection of every pod in its namespace (every pod, for a cluster-wide one) is Not Known, **`<policy>` was rejected by Cilium** |
 | Changed in the last minute and not marked since, or changed and never marked | the same, **`<policy>` is not checked yet** |
 | Just made and not marked yet | what it says, as *maybe* |
 

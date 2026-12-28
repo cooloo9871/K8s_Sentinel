@@ -59,6 +59,22 @@ type TrafficPolicyOn struct {
 	// Its selector goes by something that is not worked out here: it may
 	// apply.
 	Maybe bool `json:"maybe,omitempty"`
+	// What Cilium said when it rejected the policy as it is written now.
+	Rejected string `json:"rejected,omitempty"`
+}
+
+// rejection is the message of a policy's Valid condition where that is False.
+func rejection(item *unstructured.Unstructured) string {
+	conditions, _, _ := unstructured.NestedSlice(item.Object, "status", "conditions")
+	for _, c := range conditions {
+		if m, _ := c.(map[string]interface{}); m["type"] == "Valid" && m["status"] == "False" {
+			if message, _ := m["message"].(string); message != "" {
+				return message
+			}
+			return "no reason given"
+		}
+	}
+	return ""
 }
 
 // TrafficWorkload names a workload, or a pod that has none.
@@ -455,6 +471,7 @@ func (s *Store) ProposeNetworkPolicy(ctx context.Context, namespace, kind, name 
 						Kind: rec.Kind, Name: rec.Name, Scope: rec.Scope, Selector: rec.Selector,
 						IngressRules: rec.IngressRules, EgressRules: rec.EgressRules,
 						DefaultDeny: rec.DefaultDeny, CreatedBy: rec.CreatedBy, Maybe: true,
+						Rejected: rejection(&spec.policy.item),
 					})
 				}
 				listed[spec.policy] = i

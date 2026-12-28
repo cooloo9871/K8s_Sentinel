@@ -661,6 +661,7 @@ export interface TrafficPolicyOn {
   defaultDeny: '' | 'ingress' | 'egress' | 'both'
   createdBy: string
   maybe?: boolean
+  rejected?: string
 }
 
 export interface TrafficProposal {
