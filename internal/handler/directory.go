@@ -304,7 +304,7 @@ func sourceName(source string) string {
 func addDirectoryUser(w http.ResponseWriter, r *http.Request, users *auth.UserStore, roles *auth.RoleStore, o *origin, username string, role auth.Role, namespaces []string) {
 	c := o.settings.Get()
 	if !c.Enabled {
-		http.Error(w, fmt.Sprintf("%s is not set up; do that under Settings, %s first", o.name, o.name), http.StatusBadRequest)
+		http.Error(w, fmt.Sprintf("%s is not set up; do that under Settings, Active Directory / LDAP first", o.name), http.StatusBadRequest)
 		return
 	}
 	du, found, err := o.dir.Lookup(r.Context(), c, username)

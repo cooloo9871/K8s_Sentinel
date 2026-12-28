@@ -14,7 +14,7 @@ People sign in on the ordinary sign-in form with a name and password from a gene
 
 ## How to get to it (user POV)
 
-- Sidebar, **Settings**, **LDAP**: `/settings/ldap`. **Connection**: Encryption (LDAPS, StartTLS), Server URL, Certificate name, CA certificate, Bind account, Bind password, Base DN. **Accounts and groups**: User name attribute, User filter, Groups, Group base DN. **Group access** rows (group, role, namespaces); **Test** with an optional username; **Save**. The inputs have the ids of the Active Directory page with `ldap-` in place of `ad-`.
+- Sidebar, **Settings**, **Active Directory / LDAP**, tab **LDAP**: `/settings/directories/ldap` (`/settings/ldap` lands there). Both forms are on the page and one is hidden, so find fields by role, not by label alone. **Connection**: Encryption (LDAPS, StartTLS), Server URL, Certificate name, CA certificate with **Get from server**, Bind account, Bind password, Base DN. **Accounts and groups**: User name attribute, User filter, Groups, Group base DN. **Group access** rows (group, role, **Whole cluster** or **Selected namespaces**); **Test** with an optional username; **Save**. The API wants `"wholeCluster": true` on a mapping with no namespaces. The inputs have the ids of the Active Directory page with `ldap-` in place of `ad-`.
 - Sidebar, **Settings**, **Users**, **+ New User**, **LDAP**: `/settings/users/new`. Fields: LDAP username, Role, Access.
 - The sign-in form, `/login`, is the same one.
 

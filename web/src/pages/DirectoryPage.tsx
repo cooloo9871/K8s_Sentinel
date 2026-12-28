@@ -160,10 +160,6 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
   const unticked = form.mappings.some(m => !m.wholeCluster && m.namespaces.length === 0)
   return (
     <>
-      <div className="mb-6">
-        <h4 className="text-xl font-semibold">{name}</h4>
-      </div>
-
       <div className={`flex flex-col gap-4 ${FORM_WIDTH}`}>
         <Card>
           <CardHeader className="border-b pb-3">

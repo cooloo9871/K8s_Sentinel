@@ -190,7 +190,7 @@ func appraise(chain []*x509.Certificate, host string, now time.Time) ServerCerti
 		out.Problem = fmt.Sprintf("the certificate is not valid before %s, so no connection to this server would be accepted", own.NotBefore.UTC().Format(stamp))
 		return out
 	case len(out.Names) == 0:
-		out.Problem = "the certificate has no subject alternative name, only a subject, and a server is not known by that any more: no connection to this server would be accepted. It needs a certificate with its DNS name as a subject alternative name"
+		out.Problem = "the certificate has no subject alternative name, which is what a connection checks the server's name against (a common name in the subject is not taken for one): no connection to this server would be accepted. It needs a certificate with its DNS name as a subject alternative name"
 		return out
 	}
 
@@ -205,7 +205,7 @@ func appraise(chain []*x509.Certificate, host string, now time.Time) ServerCerti
 			}
 		}
 		if name == "" {
-			out.Problem = fmt.Sprintf("the certificate is for %s, which the server URL's %s is not: use the server's name under it in the server URL", strings.Join(out.Names, ", "), host)
+			out.Problem = fmt.Sprintf("the certificate is for %s and the server URL has %s: put the server's DNS name in the server URL", strings.Join(out.Names, ", "), host)
 			return out
 		}
 	}
