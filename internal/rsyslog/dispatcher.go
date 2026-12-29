@@ -36,10 +36,12 @@ type Dispatcher struct {
 
 // message is one line on its way to one server.
 type message struct {
-	cfg      Config
+	id       string // the config's: the config itself is read when the line is sent
 	line     string
 	critical bool
 	kind     string // "" | "admission ", for log labels
+	// What the config was asked of the event, to ask it again then.
+	eventType, severity, namespace, policy string
 }
 
 // What may wait for one server: some thousands of messages. One that has
@@ -100,7 +102,8 @@ func (d *Dispatcher) dispatch(evt k8s.TetragonEvent) {
 		if !cfg.Matches(severity, evt.Namespace, evt.PolicyName) {
 			continue
 		}
-		d.queue(message{cfg: cfg, line: oneLine(buildMessage(evt, severity)), critical: severity == "critical"})
+		d.queue(message{id: cfg.ID, line: oneLine(buildMessage(evt, severity)), critical: severity == "critical",
+			eventType: "security", severity: severity, namespace: evt.Namespace, policy: evt.PolicyName})
 	}
 }
 
@@ -108,13 +111,13 @@ func (d *Dispatcher) dispatch(evt k8s.TetragonEvent) {
 // event path nor memory waits on a syslog server. What is given up for want of
 // room is counted against its config.
 func (d *Dispatcher) queue(m message) {
-	for _, lost := range d.outbox.Put(m.cfg.ID, m, m.critical, len(m.line)+256) {
+	for _, lost := range d.outbox.Put(m.id, m, m.critical, len(m.line)+256) {
 		severity := "warning"
 		if lost.critical {
 			severity = "critical"
 		}
 		d.notSent.Add(severity, 1, "more waited for a syslog server than there is room for")
-		d.health.Failed(lost.cfg.ID, "More messages than could be sent: the send queue was full")
+		d.health.Failed(lost.id, "More messages than could be sent: the send queue was full")
 	}
 }
 
@@ -162,8 +165,14 @@ func (d *Dispatcher) invalidate(id string, w *gosyslog.Writer) {
 	}
 }
 
+// send sends a line that waited to its server as the config has it now. A
+// config deleted or disabled since is sent nothing more, and one that was
+// changed is sent what it would take as it is now, where it now points.
 func (d *Dispatcher) send(m message) {
-	cfg := m.cfg
+	cfg, ok := d.store.Get(m.id)
+	if !ok || !cfg.Enabled || !cfg.MatchesEventType(m.eventType) || !cfg.Matches(m.severity, m.namespace, m.policy) {
+		return
+	}
 	w, err := d.writer(cfg)
 	if err != nil {
 		log.Printf("rsyslog-dispatcher: %sconnect %s:%d error: %v", m.kind, cfg.Host, cfg.Port, err)
@@ -298,7 +307,8 @@ func (d *Dispatcher) dispatchAdmission(evt admission.Event) {
 		if !cfg.Matches(severity, evt.Namespace, evt.PolicyName) {
 			continue
 		}
-		d.queue(message{cfg: cfg, line: oneLine(buildAdmissionMessage(evt, severity)), critical: severity != "warning", kind: "admission "})
+		d.queue(message{id: cfg.ID, line: oneLine(buildAdmissionMessage(evt, severity)), critical: severity != "warning", kind: "admission ",
+			eventType: "admission", severity: severity, namespace: evt.Namespace, policy: evt.PolicyName})
 	}
 }
 

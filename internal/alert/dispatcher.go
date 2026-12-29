@@ -130,6 +130,9 @@ type queuedSend struct {
 	kind string // "security" | "admission", for log labels
 	// What holds back a repeat of this alert, forgotten if it is not sent.
 	cooldownKey string
+	// What the rule was asked of the event, to ask it again when the alert's
+	// turn comes: the rule may not be what it was.
+	severity, namespace, policy string
 }
 
 const (
@@ -199,7 +202,38 @@ func NewDispatcher(store *Store, events *security.Store, admStore *admission.Sto
 }
 
 func newOutbox(d *Dispatcher, max int) *delivery.Outbox[queuedSend] {
-	return delivery.NewOutbox(max, func(ctx context.Context, _ string, q queuedSend) { d.deliver(ctx, q) })
+	return delivery.NewOutbox(max, func(ctx context.Context, _ string, q queuedSend) {
+		// Asked when its turn has come, not when it joined the queue: at one a
+		// second that can be an hour later.
+		if !d.turn(ctx, q.url) {
+			return
+		}
+		if !d.stillWanted(q) {
+			d.rollbackCooldown(q.cooldownKey)
+			return
+		}
+		d.deliver(ctx, q)
+	})
+}
+
+// stillWanted reports whether the rule an alert waited for would send it now,
+// to the webhook it waited for. A rule deleted or disabled since sends nothing
+// more, and one that was changed sends what it would send as it is now. An
+// alert that waited for a webhook the rule no longer names is not sent to the
+// new one: it is dropped.
+func (d *Dispatcher) stillWanted(q queuedSend) bool {
+	rule, ok := d.store.Get(q.id)
+	return ok && rule.Enabled && rule.WebhookURL == q.url &&
+		rule.MatchesEventType(q.kind) && rule.Matches(q.severity, q.namespace, q.policy)
+}
+
+// turn waits until a webhook may be sent its next alert, and is false when ctx
+// ended first.
+func (d *Dispatcher) turn(ctx context.Context, url string) bool {
+	d.nextMu.Lock()
+	wait := time.Until(d.nextSend[url])
+	d.nextMu.Unlock()
+	return wait <= 0 || sleepCtx(ctx, wait)
 }
 
 // purgeCooldowns removes expired cooldown entries to prevent unbounded map growth.
@@ -261,10 +295,7 @@ func (d *Dispatcher) sendAfter(url string, t time.Time) {
 // with bounded backoff, giving up (with a log) after maxSendRetries so a stuck
 // destination cannot block its queue forever.
 func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
-	d.nextMu.Lock()
-	wait := time.Until(d.nextSend[q.url])
-	d.nextMu.Unlock()
-	if wait > 0 && !sleepCtx(ctx, wait) {
+	if !d.turn(ctx, q.url) {
 		return
 	}
 	for attempt := 0; ; attempt++ {
@@ -489,7 +520,8 @@ func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity
 		d.rollbackCooldown(cooldownKey)
 		return
 	}
-	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "admission", cooldownKey: cooldownKey}, severity != "warning")
+	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "admission", cooldownKey: cooldownKey,
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName}, severity != "warning")
 }
 
 // rollbackCooldown forgets a cooldown entry recorded for an alert that was not
@@ -555,7 +587,8 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, coold
 		d.rollbackCooldown(cooldownKey)
 		return
 	}
-	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "security", cooldownKey: cooldownKey}, severity == "critical")
+	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "security", cooldownKey: cooldownKey,
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName}, severity == "critical")
 }
 
 // SendTest posts a sample payload to the given URL for validation.
