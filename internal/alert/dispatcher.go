@@ -133,6 +133,8 @@ type queuedSend struct {
 	// What the rule was asked of the event, to ask it again when the alert's
 	// turn comes: the rule may not be what it was.
 	severity, namespace, policy string
+	// Whether it is given up last when too much waits.
+	critical bool
 }
 
 const (
@@ -204,27 +206,32 @@ func NewDispatcher(store *Store, events *security.Store, admStore *admission.Sto
 func newOutbox(d *Dispatcher, max int) *delivery.Outbox[queuedSend] {
 	return delivery.NewOutbox(max, func(ctx context.Context, _ string, q queuedSend) {
 		// Asked when its turn has come, not when it joined the queue: at one a
-		// second that can be an hour later.
-		if !d.turn(ctx, q.url) {
-			return
+		// second that can be an hour later. And again after the wait for the
+		// webhook, which the rule may have left meanwhile.
+		if d.stillWanted(q) && d.turn(ctx, q.url) && d.stillWanted(q) {
+			d.deliver(ctx, q)
 		}
-		if !d.stillWanted(q) {
-			d.rollbackCooldown(q.cooldownKey)
-			return
-		}
-		d.deliver(ctx, q)
 	})
 }
 
-// stillWanted reports whether the rule an alert waited for would send it now,
-// to the webhook it waited for. A rule deleted or disabled since sends nothing
-// more, and one that was changed sends what it would send as it is now. An
-// alert that waited for a webhook the rule no longer names is not sent to the
-// new one: it is dropped.
+// stillWanted reports whether an alert that waited for a webhook is to be sent
+// to it now. A rule deleted or disabled since sends nothing more, and one that
+// was changed sends what it would send as it is now: the alert is dropped
+// otherwise. A rule that names another webhook now has the alert moved to
+// that one's queue, behind those moved before it, and nothing more goes to
+// the one it left.
 func (d *Dispatcher) stillWanted(q queuedSend) bool {
 	rule, ok := d.store.Get(q.id)
-	return ok && rule.Enabled && rule.WebhookURL == q.url &&
-		rule.MatchesEventType(q.kind) && rule.Matches(q.severity, q.namespace, q.policy)
+	if !ok || !rule.Enabled || !rule.MatchesEventType(q.kind) || !rule.Matches(q.severity, q.namespace, q.policy) {
+		d.rollbackCooldown(q.cooldownKey)
+		return false
+	}
+	if rule.WebhookURL != q.url {
+		q.url = rule.WebhookURL
+		d.enqueue(q)
+		return false
+	}
+	return true
 }
 
 // turn waits until a webhook may be sent its next alert, and is false when ctx
@@ -267,13 +274,13 @@ func (d *Dispatcher) Run(ctx context.Context) {
 // given up for a critical instead. Either way the alert given up is counted
 // against its rule, and its cooldown forgotten: the alert never went out, so
 // the next occurrence is not a repeat of it.
-func (d *Dispatcher) enqueue(q queuedSend, critical bool) bool {
+func (d *Dispatcher) enqueue(q queuedSend) bool {
 	taken := true
-	for _, lost := range d.outbox.Put(q.url, q, critical, len(q.body)+len(q.url)+256) {
+	for _, lost := range d.outbox.Put(q.url, q, q.critical, len(q.body)+len(q.url)+256) {
 		severity := "warning"
 		if lost.cooldownKey == q.cooldownKey {
 			taken = false
-			if critical {
+			if q.critical {
 				severity = "critical"
 			}
 		}
@@ -521,7 +528,7 @@ func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity
 		return
 	}
 	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "admission", cooldownKey: cooldownKey,
-		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName}, severity != "warning")
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName, critical: severity != "warning"})
 }
 
 // rollbackCooldown forgets a cooldown entry recorded for an alert that was not
@@ -588,7 +595,7 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, coold
 		return
 	}
 	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "security", cooldownKey: cooldownKey,
-		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName}, severity == "critical")
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName, critical: severity == "critical"})
 }
 
 // SendTest posts a sample payload to the given URL for validation.

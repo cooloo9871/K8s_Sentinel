@@ -1,6 +1,7 @@
 package alert
 
 import (
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"sync"
@@ -76,26 +77,25 @@ func TestAlertsThatWaitAreNotSentOnceTheirRuleIsGone(t *testing.T) {
 }
 
 // A rule that was changed: what waits is sent if the rule as it is now would
-// send it to the same webhook, and not otherwise.
+// send it, and not otherwise.
 func TestAlertsThatWaitAreJudgedByTheRuleAsItIsNow(t *testing.T) {
 	for name, c := range map[string]struct {
-		change func(r *AlertRule, other string)
+		change func(r *AlertRule)
 		sent   bool
 	}{
-		"its name":            {func(r *AlertRule, _ string) { r.Name = "renamed" }, true},
-		"its cooldown":        {func(r *AlertRule, _ string) { r.CooldownMin = 5 }, true},
-		"warnings only":       {func(r *AlertRule, _ string) { r.Severities = []string{"warning"} }, false},
-		"another namespace":   {func(r *AlertRule, _ string) { r.Namespaces = []string{"elsewhere"} }, false},
-		"another policy":      {func(r *AlertRule, _ string) { r.Policies = []string{"other-policy"} }, false},
-		"admission only":      {func(r *AlertRule, _ string) { r.EventTypes = []string{"admission"} }, false},
-		"another webhook URL": {func(r *AlertRule, other string) { r.WebhookURL = other }, false},
+		"its name":          {func(r *AlertRule) { r.Name = "renamed" }, true},
+		"its cooldown":      {func(r *AlertRule) { r.CooldownMin = 5 }, true},
+		"warnings only":     {func(r *AlertRule) { r.Severities = []string{"warning"} }, false},
+		"another namespace": {func(r *AlertRule) { r.Namespaces = []string{"elsewhere"} }, false},
+		"another policy":    {func(r *AlertRule) { r.Policies = []string{"other-policy"} }, false},
+		"admission only":    {func(r *AlertRule) { r.EventTypes = []string{"admission"} }, false},
 	} {
-		h, other := newSlowHook(t), newSlowHook(t)
+		h := newSlowHook(t)
 		s := newScene(t)
 		s.rule(t, "r1", h.URL)
 		burst(t, s, h, 300)
 		r, _ := s.rules.Get("r1")
-		c.change(&r, other.URL)
+		c.change(&r)
 		s.rules.Update(r)
 		at := h.count()
 		after := h.settled()
@@ -105,8 +105,59 @@ func TestAlertsThatWaitAreJudgedByTheRuleAsItIsNow(t *testing.T) {
 		if !c.sent && after > at+1 {
 			t.Errorf("%s changed with %d alerts sent: %d more went out", name, at, after-at)
 		}
-		if other.count() != 0 {
-			t.Errorf("%s changed: %d alerts that waited for one webhook went to another", name, other.count())
+	}
+}
+
+// A rule given another webhook URL, most often because the first was wrong:
+// what waits goes to the rule's webhook as it is when its turn comes. Nothing
+// more goes to the old one, and nothing is dropped.
+func TestAlertsThatWaitGoToTheWebhookTheRuleHasNow(t *testing.T) {
+	old, now := newSlowHook(t), newSlowHook(t)
+	s := newScene(t)
+	s.rule(t, "r1", old.URL)
+	burst(t, s, old, 300)
+	r, _ := s.rules.Get("r1")
+	r.WebhookURL = now.URL
+	s.rules.Update(r)
+	at := old.count()
+	waitFor(t, "the alerts that waited", func() bool { return old.count()+now.count() == 300 })
+	if after := old.settled(); after > at+1 { // the one on its way
+		t.Errorf("%d alerts sent when the URL changed: %d more went to the old one", at, after-at)
+	}
+	if all := old.count() + now.settled(); all != 300 {
+		t.Errorf("%d alerts reached the two webhooks, of 300", all)
+	}
+}
+
+// Moved to another webhook, alerts stay in the order they were in.
+func TestAlertsMovedToAnotherWebhookKeepTheirOrder(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	now := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var p WebhookPayload
+		json.NewDecoder(r.Body).Decode(&p)
+		mu.Lock()
+		got = append(got, p.FilePath)
+		mu.Unlock()
+	}))
+	t.Cleanup(now.Close)
+	old := newSlowHook(t)
+	s := newScene(t)
+	s.rule(t, "r1", old.URL)
+	burst(t, s, old, 300)
+	r, _ := s.rules.Get("r1")
+	r.WebhookURL = now.URL
+	s.rules.Update(r)
+	waitFor(t, "the alerts that waited", func() bool {
+		mu.Lock()
+		defer mu.Unlock()
+		return old.count()+len(got) == 300
+	})
+	mu.Lock()
+	defer mu.Unlock()
+	for i := 1; i < len(got); i++ {
+		if got[i] <= got[i-1] {
+			t.Fatalf("after %s came %s", got[i-1], got[i])
 		}
 	}
 }

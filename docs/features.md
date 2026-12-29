@@ -532,10 +532,10 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 > destination that was deleted or disabled sends nothing more of what waited
 > for it. One that was changed sends what it would send as it is now: its
 > severities, namespaces, policies and event types are asked of each waiting
-> event again. A syslog line goes to the address the destination has then. An
-> alert that waited for a webhook URL its rule no longer has is dropped, not
-> sent to the new URL, and an alert that is sent carries the rule name it was
-> made with.
+> event again. What waits goes to the address the destination or the rule has
+> then: after a change of a rule's webhook URL nothing more is sent to the old
+> one, and what waited for it is sent to the new one in the same order. An
+> alert that is sent carries the rule name it was made with.
 
 ### Admission Events
 

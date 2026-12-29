@@ -155,16 +155,16 @@ func TestAlertsGivenUpAreCountedAndTheirCooldownForgotten(t *testing.T) {
 	d.last["k-w1"], d.last["k-w2"], d.last["k-c3"] = time.Now(), time.Now(), time.Now()
 	body := make([]byte, 300)
 
-	if !d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w1"}, false) ||
-		!d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w2"}, false) {
+	if !d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w1"}) ||
+		!d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w2"}) {
 		t.Fatal("an alert was not taken while there was room")
 	}
 	// No room: the oldest warning makes room for the critical.
-	if !d.enqueue(queuedSend{id: "crit-rule", url: "u", body: body, cooldownKey: "k-c3"}, true) {
+	if !d.enqueue(queuedSend{id: "crit-rule", url: "u", body: body, cooldownKey: "k-c3", critical: true}) {
 		t.Fatal("a critical was not taken while a warning waited")
 	}
 	// No room, and a warning: not taken.
-	if d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w4"}, false) {
+	if d.enqueue(queuedSend{id: "warn-rule", url: "u", body: body, cooldownKey: "k-w4"}) {
 		t.Fatal("a warning was taken with no room")
 	}
 	if st := d.Delivery("warn-rule"); st == nil || st.Failed != 2 {
