@@ -46,6 +46,19 @@ Add to the kube-apiserver flags:
 --audit-webhook-batch-max-wait=5s
 ```
 
+### What Sentinel takes
+
+The API server sends up to 400 events in one request
+(`--audit-webhook-batch-max-size`) and puts no limit on its bytes unless
+truncation is turned on (`--audit-webhook-truncate-enabled`). Sentinel reads a
+request an event at a time, whatever its size, and keeps the refusals and
+warnings in it.
+
+- An event over 4 MiB is passed over. The API server takes no request over 3 MiB, so the event of a refused request stays under that at every audit level
+- A request that cannot be read to its end as audit events gives the events before that point
+- Either is counted, shown on **Admission Events** in one line beside the counts, and logged
+- The answer is 200 in each of these cases, so that nothing is sent again that would be passed over again. A request with a wrong or missing token is answered 401
+
 ## Keeping the address fixed
 
 The kube-apiserver runs on the host network and resolves names with the node's DNS, not the cluster's, so `sentinel.sentinel-system.svc` does not work in this file: it has to be an IP.
