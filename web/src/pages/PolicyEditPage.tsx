@@ -138,7 +138,7 @@ export function PolicyEditPage() {
         if (isNew) await policyApi.create(payload)
         else await policyApi.update(name!, payload, namespace)
         toast.success('Policy applied')
-        navigate('/policies/tracing')
+        navigate('/policies/tracing', { state: { saved: true } })
       } catch (e) {
         // The builder refuses some forms — no rules, a relative binary path —
         // and says which. The interceptor puts that on the error; reporting a
@@ -164,7 +164,7 @@ export function PolicyEditPage() {
         if (isNew) await policyApi.create(payload)
         else await policyApi.update(name!, payload, namespace)
         toast.success('Policy applied')
-        navigate('/policies/tracing')
+        navigate('/policies/tracing', { state: { saved: true } })
       } catch (e) {
         toast.error(e instanceof Error && e.message ? e.message : 'Failed to apply YAML')
       } finally {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState } from 'react'
 import { IconRefresh } from '@tabler/icons-react'
 import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
-import { useNavigate } from 'react-router-dom'
+import { useLocation, useNavigate } from 'react-router-dom'
 import { formatTWTime } from '../utils/time'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
@@ -25,6 +25,11 @@ import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import type { PolicyRecord } from '../api/types'
 
+// The list does not wait for Tetragon, which takes seconds to load a policy.
+// After a change, and while a policy's state is not known, the page reads
+// again by itself: after each of these waits, and no more often than that.
+const READ_AGAIN = [5000, 3000, 3000, 3000]
+
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
   Monitoring: 'secondary',
@@ -33,6 +38,7 @@ const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
 
 export function PolicyListPage() {
   const navigate = useNavigate()
+  const saved = !!(useLocation().state as { saved?: boolean } | null)?.saved
   const { limited, can } = useAuth()
   const isAdmin = can('tracing', 'manage')
   const toast = useToast()
@@ -83,7 +89,7 @@ export function PolicyListPage() {
         ? `${name} locked to its image`
         : `${name} locked to its image. kubectl exec is not stopped for this workload.`)
       setLockOpen(false)
-      fetchPolicies()
+      fetchPolicies(false, true)
     } catch (e) {
       toast.error(e instanceof Error && e.message ? e.message : 'Failed to lock the workload')
     } finally {
@@ -91,11 +97,31 @@ export function PolicyListPage() {
     }
   }
 
-  const fetchPolicies = async (showSpinner = false) => {
+  const again = useRef<ReturnType<typeof setTimeout>>(undefined)
+  const left = useRef(false)
+
+  // A read of the page's own: no skeleton, and nothing said if it fails.
+  const readAgain = (n = 0) => {
+    clearTimeout(again.current)
+    if (n >= READ_AGAIN.length) return
+    again.current = setTimeout(async () => {
+      let list: PolicyRecord[] | undefined
+      try {
+        list = await policyApi.list()
+      } catch { /* the list stays as it is */ }
+      if (left.current) return
+      if (list) setPolicies(list)
+      if (!list || list.some(p => p.pending)) readAgain(n + 1)
+    }, READ_AGAIN[n])
+  }
+
+  const fetchPolicies = async (showSpinner = false, changed = false) => {
     if (showSpinner) setLoading(true)
     try {
-      setPolicies(await policyApi.list())
+      const list = await policyApi.list()
+      setPolicies(list)
       hasLoaded.current = true
+      if (changed || list.some(p => p.pending)) readAgain()
     } catch {
       toast.error('Failed to load policies')
     } finally {
@@ -104,7 +130,12 @@ export function PolicyListPage() {
   }
 
   useEffect(() => {
-    fetchPolicies(!hasLoaded.current)
+    left.current = false
+    fetchPolicies(!hasLoaded.current, saved)
+    return () => {
+      left.current = true
+      clearTimeout(again.current)
+    }
   }, [])
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
@@ -116,7 +147,7 @@ export function PolicyListPage() {
     } catch {
       toast.error('Failed to set all policies to Monitoring')
     }
-    fetchPolicies()
+    fetchPolicies(false, true)
   }
 
   const handleDelete = async () => {
@@ -124,7 +155,7 @@ export function PolicyListPage() {
     try {
       await policyApi.delete(deleteTarget.name, deleteTarget.namespace)
       toast.success('Policy deleted')
-      fetchPolicies()
+      fetchPolicies(false, true)
     } catch {
       toast.error('Failed to delete policy')
     }
@@ -139,6 +170,7 @@ export function PolicyListPage() {
     try {
       await policyApi.setMode(p.name, p.namespace, mode)
       toast.success(`${p.name}: mode set to ${mode}`)
+      readAgain()
     } catch (e) {
       const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
       toast.error(msg || `Failed to update mode for ${p.name}`)

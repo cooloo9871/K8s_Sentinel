@@ -833,14 +833,32 @@ labelled.
 Tetragon loaded it: its status is empty, and a policy past Tetragon's limit of
 128 a node (`POLICY_FILTER_MAX_POLICIES`, one kept by Tetragon) looks like any
 other. So the agents are asked, over the gRPC connection events already come
-by: `ListTracingPolicies` on every agent at once, when the policy list is read,
-reused for 10 seconds. Nothing runs in the background.
+by: `ListTracingPolicies` on every agent at once.
 
-A policy is marked when any agent reports `LOAD_ERROR` or `ERROR` for it. One
-an agent does not list yet, or is still loading, is not marked; nor is anything
-when no agent answers. A create does not wait for the agents: Tetragon loads
-policies one at a time, about a second each, so the answer would hold every
-create for seconds. The list shows a failure once Tetragon has reached it.
+Asking is not part of reading the list. A Tetragon agent holds a lock from the
+moment a policy is added or changed until its sensors are built, and answers
+`ListTracingPolicies` only after: 0.2 to 3 seconds a node on the clusters
+measured. A list that waited for the answer was held that long after every
+save, with every other reader of it behind the first. So:
+
+- The agents are asked in a round of its own, one at a time, with a limit of
+  10 seconds, ended when Sentinel stops. Its answer is reused for 10 seconds.
+- The read that starts a round waits up to 300 ms for it, which agents with
+  nothing to do answer within. Every other read is answered at once with what
+  the last round heard.
+- A policy first seen changed (its UID or generation) is not asked about for
+  one second, since an agent that has not heard of the change answers at once
+  for the policy as it was; and what a round asked earlier than that said of
+  it is not said of it now.
+
+A policy is marked (`inactive`) when any agent reports `LOAD_ERROR` or `ERROR`
+for it. One whose state is not known is `pending`: an agent is still loading
+it or does not list it yet, or it changed since the agents were asked. The
+page shows nothing for it, as for a policy in force, and reads the list again
+by itself: five seconds after a save, a delete or a mode switch, then every
+three seconds while anything is pending, four times at most. An agent that
+does not answer says nothing of any policy, and nothing is pending or marked
+when none answers.
 
 A policy that failed for want of room is not tried again when room is made
 (measured: six deleted, the five that had failed stayed failed).

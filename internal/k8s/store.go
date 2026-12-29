@@ -41,6 +41,13 @@ type PolicyRecord struct {
 	Unconditional bool `json:"unconditional,omitempty"`
 	// Why Tetragon is not applying the policy, when an agent failed to load it.
 	Inactive string `json:"inactive,omitempty"`
+	// Whether Tetragon loaded the policy is not known yet: an agent is still
+	// loading it, or has not been asked since it changed.
+	Pending bool `json:"pending,omitempty"`
+	// Which object this is, and which version of it: what the agents said of
+	// an earlier one is not said of this one.
+	UID        string `json:"-"`
+	Generation int64  `json:"-"`
 	// The workload ("Kind/name") an image lock was made for. Sentinel writes
 	// such a policy's list itself, so it is not edited by hand.
 	ImageLock string `json:"imageLock,omitempty"`
@@ -1608,6 +1615,8 @@ func toRecord(item unstructured.Unstructured, scope string) (PolicyRecord, error
 		Name:          item.GetName(),
 		Namespace:     item.GetNamespace(),
 		Scope:         scope,
+		UID:           string(item.GetUID()),
+		Generation:    item.GetGeneration(),
 		Mode:          detectMode(item.Object),
 		Unconditional: hasUnconditional(item.Object),
 		ImageLock:     item.GetAnnotations()[annotationImageLock],
