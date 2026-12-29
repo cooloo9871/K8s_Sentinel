@@ -884,14 +884,82 @@ labelled.
 Tetragon loaded it: its status is empty, and a policy past Tetragon's limit of
 128 a node (`POLICY_FILTER_MAX_POLICIES`, one kept by Tetragon) looks like any
 other. So the agents are asked, over the gRPC connection events already come
-by: `ListTracingPolicies` on every agent at once, when the policy list is read,
-reused for 10 seconds. Nothing runs in the background.
+by: `ListTracingPolicies` on every agent at once.
 
-A policy is marked when any agent reports `LOAD_ERROR` or `ERROR` for it. One
-an agent does not list yet, or is still loading, is not marked; nor is anything
-when no agent answers. A create does not wait for the agents: Tetragon loads
-policies one at a time, about a second each, so the answer would hold every
-create for seconds. The list shows a failure once Tetragon has reached it.
+Asking is not part of reading the list. A Tetragon agent holds a lock from the
+moment a policy is added or changed until its sensors are built, and answers
+`ListTracingPolicies` only after: 0.2 to 3 seconds a node on the clusters
+measured. A list that waited for the answer was held that long after every
+save, with every other reader of it behind the first. So:
+
+- The agents are asked in a round of its own, one round at a time, ended when
+  Sentinel stops. A round is started by a read of the list when the last
+  asking is 10 seconds old, or one second old while something is pending. It
+  asks every agent, 10 seconds at most, and while something is pending asks
+  once more a second later.
+- The read that starts a round waits up to 300 ms for it, which agents with
+  nothing to do answer within. Every other read is answered at once with what
+  is known.
+
+**Which version an answer is about.** Tetragon's answer carries no generation
+or UID, and an agent takes one policy of a kind at a time: a policy changed
+while it is busy with another is listed in its old state until its turn comes,
+which is as long as the queue before it. So an agent is believed about a
+policy as it is stored now only on proof. Tetragon v1.8.0 takes a change by
+reading the policy as it is at that moment, dropping it from its list,
+unloading it, and adding it again under a new id; it answers nothing while it
+builds the sensors, and then lists the policy as loading. Sentinel notes when
+it first saw each policy as it is (its UID and generation), gives the agents
+one second to hear of it, and after that takes three things as proof:
+
+- **A new id.** The agent lists the policy under an id other than the one it
+  still listed when it was asked after that second and when it was asked
+  again. It read the policy after the first of the two, so what it loaded is
+  the stored version. One answer with the old id is not enough: the agent
+  reads the policy first and drops it second, under a lock that the work on a
+  policy of the other kind can hold for seconds, and an answer waits behind
+  that lock too, so it can list the old id long after the policy was read.
+  The agent drops the policy as soon as the lock is free, so no later answer
+  lists the old id.
+- **Nothing to do.** The agent gives the same answer twice, the first asked
+  after that second, with no policy in it loading. It did nothing between the
+  two, so no change was waiting, and what it lists is the stored version. An
+  agent is not taken to be idle for 10 seconds after it stops listing a
+  policy, or after Sentinel first hears from it: it unloads a deleted or
+  changed policy outside its list, which no answer shows.
+
+- **A later turn taken.** The agent lists another policy of the same kind
+  (cluster-wide, or of a namespace) under a new id, in place of one that was
+  itself proven after that second. An agent takes the changes of a kind one at
+  a time in the order they were made (one worker; controller-runtime's
+  priority queue, first in first out for everything but the agent's first
+  list of policies), so this policy's turn came first. This is what tells a state while something
+  keeps the agents busy and they are never seen idle.
+
+A policy that comes back into an agent's list is no proof by itself, since the
+agent read it before it dropped it.
+
+What this rests on: an agent hears of a change within a second of Sentinel
+seeing it, the unloading of a policy takes less than 10 seconds, and
+an agent takes the changes of one kind in order. An agent that does otherwise
+could still be believed about an older version: one whose watch is broken for
+longer than that second, as over a restart of the API server, has nothing to
+do, says the same twice, and is believed about a version it has not heard of. Until one of the three is
+seen the policy stays pending, however long that is.
+
+A policy is marked (`inactive`) when an agent that is believed reports
+`LOAD_ERROR` or `ERROR` for it. One whose state is not known is `pending`: an
+agent that answered is still loading it, does not list it, or is not yet
+believed about it. So is every policy after an asking no agent answered,
+which knows nothing. An agent that does not answer while others do says
+nothing of any policy.
+
+The page shows nothing for a pending policy, as for a policy in force, and
+reads the list again by itself: five seconds after a save, a delete or a mode
+switch, and then while anything is pending after 3, 4, 6, 8, 10, 15, 20 and
+three times 30 seconds, and twice 60, which is 13 reads in 281 seconds. A
+state still pending then stays without a mark until the page is read again.
+An answer to an older read than the newest is dropped.
 
 A policy that failed for want of room is not tried again when room is made
 (measured: six deleted, the five that had failed stayed failed).

@@ -31,8 +31,10 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		if records == nil {
 			records = []k8s.PolicyRecord{}
 		}
-		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
+		// Before the account's namespaces are picked out: what is asked of the
+		// agents is asked for every policy, whoever reads the list.
 		store.MarkInactive(r.Context(), records)
+		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
 		store.MarkImageBlocked(records)
 		store.MarkOwnLog(records)
 		writeJSON(w, http.StatusOK, records)
