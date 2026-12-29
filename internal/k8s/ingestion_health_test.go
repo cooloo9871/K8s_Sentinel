@@ -241,7 +241,20 @@ func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
 	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
-	batches(h, &clock, time.Hour, 3)
+	batches(h, &clock, time.Hour, 2)
+	// The first hour may have been a stop: ten minutes of it are learnt, and
+	// half an hour allowed.
+	clock = clock.Add(29 * time.Minute)
+	if s, _ := webhookState(h); s.State != "receiving" {
+		t.Errorf("29 minutes after the first gap of an hour: state %q, want receiving", s.State)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if s, _ := webhookState(h); s.State != "stopped" {
+		t.Errorf("31 minutes after the first gap of an hour: state %q, want stopped", s.State)
+	}
+	// The second is believed.
+	clock = clock.Add(29 * time.Minute)
+	h.AuditWebhookReceived()
 
 	clock = clock.Add(2*time.Hour + 59*time.Minute)
 	if s, _ := webhookState(h); s.State != "receiving" {
@@ -262,7 +275,7 @@ func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
 
 	// Never more than a day, whatever the gaps were.
 	h.AuditWebhookReceived()
-	batches(h, &clock, 20*time.Hour, 2)
+	batches(h, &clock, 20*time.Hour, 6)
 	clock = clock.Add(23 * time.Hour)
 	if s, _ := webhookState(h); s.State != "receiving" {
 		t.Errorf("23 hours after a batch, the gaps 20 hours: state %q, want receiving", s.State)
@@ -394,7 +407,7 @@ func TestAuditWebhookOverARestart(t *testing.T) {
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
 	h.LoadAuditWebhook(path)
-	batches(h, &clock, time.Hour, 3) // to 12:00, the last one written
+	batches(h, &clock, time.Hour, 3) // to 12:00, the last one written, an hour learnt
 
 	// Down for five hours: more than this API server is allowed quiet.
 	clock = clock.Add(5 * time.Hour)

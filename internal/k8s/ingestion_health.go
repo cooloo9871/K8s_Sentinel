@@ -121,8 +121,12 @@ func (h *IngestionHealth) AuditWebhookReceived() {
 	}
 	// A gap in which it was being refused is not how it posts.
 	refused := w.refusedSince.After(w.receivedAt) && now.Sub(w.refusedAt) < webhookRefusalsEnd
-	if gap := now.Sub(w.receivedAt); w.heard && !refused && gap > w.gap {
-		w.gap = min(gap, webhookQuietAfter)
+	// Nor is all of one that was longer than it may be quiet: that may have
+	// been a stop, and an hour of it should not allow three hours of the
+	// next. Twice what it was allowed is learnt, so an API server whose
+	// batches really are that far apart is believed after a gap or two.
+	if gap := min(now.Sub(w.receivedAt), 2*w.quiet()); w.heard && !refused && gap > w.gap {
+		w.gap = gap
 	}
 	w.receivedAt, w.heard = now, true
 	path, save := h.webhookPath, h.webhookPath != "" && now.Sub(h.webhookSavedAt) >= time.Minute
