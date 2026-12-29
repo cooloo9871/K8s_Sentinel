@@ -71,8 +71,12 @@ const (
 	webhookRefusalsEnd = 5 * time.Minute
 	// A post anything in the cluster made is refused as the API server's is.
 	// So refusals count against the audit log only once no batch got in for
-	// longer than batches are apart here anyway, and at least this long.
-	webhookRefusedAfter = 30 * time.Second
+	// longer than batches are apart here anyway: at least this long, and at
+	// most the two minutes below, since an API server gives a refused batch up
+	// after 80 seconds and one that posts seldom is then not heard refused
+	// again until its next.
+	webhookRefusedAfter    = 30 * time.Second
+	webhookRefusedAfterMax = 2 * time.Minute
 )
 
 // webhookSaved is what is kept of the audit webhook over a restart.
@@ -185,7 +189,7 @@ func (h *IngestionHealth) webhookStatus(now time.Time) SourceStatus {
 	if h.started.After(w.receivedAt) {
 		silent = now.Sub(h.started)
 	}
-	refusedFor := min(max(w.gap, w.gapBefore, webhookRefusedAfter), webhookRefusalsEnd)
+	refusedFor := min(max(w.gap, w.gapBefore, webhookRefusedAfter), webhookRefusedAfterMax)
 	switch {
 	case !w.refusedAt.IsZero() && now.Sub(w.refusedAt) < webhookRefusalsEnd &&
 		!w.receivedAt.After(w.refusedSince) && now.Sub(w.refusedSince) >= refusedFor:

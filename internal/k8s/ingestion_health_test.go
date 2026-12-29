@@ -378,14 +378,14 @@ func TestAuditWebhookRefusedEndsMinutesAfterTheLastRefusal(t *testing.T) {
 		t.Errorf("a day later the refusal is still shown: %q", s.LastRefusedAt)
 	}
 
-	// On an API server that posts every ten minutes, refusals that go on
-	// count after five, and return it to receiving five after they end.
+	// On an API server that posts every ten minutes, refusals count after
+	// two, and return it to receiving five after they end.
 	batches(h, &clock, 10*time.Minute, 4)
-	for i := 0; i < 6; i++ {
+	for i := 0; i < 3; i++ {
 		clock = clock.Add(time.Minute)
 		h.AuditWebhookRefused(false)
 		want := "receiving"
-		if i == 5 {
+		if i == 2 {
 			want = "refused"
 		}
 		if s, _ := webhookState(h); s.State != want {
@@ -394,7 +394,7 @@ func TestAuditWebhookRefusedEndsMinutesAfterTheLastRefusal(t *testing.T) {
 	}
 	clock = clock.Add(5*time.Minute + time.Second)
 	if s, _ := webhookState(h); s.State != "receiving" {
-		t.Errorf("five minutes after the last refusal, eleven after the last batch: state %q, want receiving", s.State)
+		t.Errorf("five minutes after the last refusal, eight after the last batch: state %q, want receiving", s.State)
 	}
 }
 
