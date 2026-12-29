@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -141,4 +142,27 @@ func TestASenderThatWentAwayIsNotAnsweredOK(t *testing.T) {
 	if lost := store.Lost(); lostCount(store) != 0 {
 		t.Fatalf("counted as lost: %+v", lost)
 	}
+}
+
+// What is kept of a refusal with a message of 300 KB is the 5 KB that are
+// shown, not the message: the names found in it are not left pointing into it.
+func TestAStoredRefusalDoesNotKeepItsWholeMessage(t *testing.T) {
+	store := auditStore(t)
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	for i := 0; i < 400; i++ {
+		if w := postAudit(store, strings.NewReader(vapRefusal(i, strings.Repeat("m", 300000)))); w.Code != http.StatusOK {
+			t.Fatalf("answered %d", w.Code)
+		}
+	}
+	if got := len(store.List()); got != 400 {
+		t.Fatalf("stored %d of 400", got)
+	}
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if kept := (int64(after.HeapAlloc) - int64(before.HeapAlloc)) >> 20; kept > 16 {
+		t.Fatalf("400 refusals of 300 KB each are kept in %d MiB", kept)
+	}
+	runtime.KeepAlive(store)
 }

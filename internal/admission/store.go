@@ -52,6 +52,9 @@ func (e *Event) shorten() {
 	eventfile.ShortenAll(maxMessageBytes, &e.Message, &e.RawMessage)
 	eventfile.ShortenAll(maxNameBytes, &e.Namespace, &e.InvolvedKind, &e.InvolvedName, &e.Resource, &e.Name,
 		&e.Operation, &e.Username, &e.PolicyName, &e.BindingName)
+	// The names and the message found in an API server's message are parts
+	// of it. Each is made a text of its own, or the row keeps the whole.
+	e.PolicyName, e.BindingName, e.Message = strings.Clone(e.PolicyName), strings.Clone(e.BindingName), strings.Clone(e.Message)
 }
 
 func parseTime(s string) (time.Time, error) {
