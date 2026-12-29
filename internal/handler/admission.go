@@ -1,11 +1,10 @@
 package handler
 
 import (
-	"bytes"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"strconv"
@@ -70,86 +69,102 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 			}
 		}
 		// This route sits outside the session auth, so it is the one that must
-		// not let a caller choose the allocation size. Audit batches are small;
-		// 4 MiB is already far above a Metadata-level policy's output.
-		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
+		// not let a caller choose the allocation size: what is held of a body
+		// is one event.
+		err := scanAuditEvents(r.Body, maxAuditEventBytes, func(raw []byte) {
+			var item auditItem
+			if err := json.Unmarshal(raw, &item); err != nil {
+				store.Refused(1, "not an audit event")
+				return
+			}
+			storeAuditItem(store, item)
+		}, func(size int) {
+			store.Refused(1, fmt.Sprintf("an audit event of %d bytes, over the limit of %d", size, maxAuditEventBytes))
+		})
+		switch {
+		case err == nil:
+		case errors.Is(err, errAuditBodyCutOff), errors.Is(err, errAuditNotEvents):
+			// Read to its end, and the same if it were sent again. The answer
+			// is 200 all the same: Sentinel's audit forwarder sends what was
+			// not taken again, every second and without end.
+			store.Refused(1, "the rest of a request that could not be read as audit events")
+		default:
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
 
-		items, err := auditItems(body)
-		if err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
+// maxAuditEventBytes is the longest audit event that is read. The API server
+// takes no request over 3 MiB, so the event of a refused request, which has
+// the request in it at most, is under it at every audit level.
+const maxAuditEventBytes = 4 << 20
+
+// storeAuditItem stores the violations of ValidatingAdmissionPolicies that an
+// audit event tells of.
+func storeAuditItem(store *admission.Store, item auditItem) {
+	t := item.RequestReceivedTimestamp
+	if t == "" {
+		t = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	// Normalize patch → update for display
+	verb := item.Verb
+	if verb == "patch" {
+		verb = "update"
+	}
+
+	// Case 1: Deny action — violation in responseStatus.message
+	msg := item.ResponseStatus.Message
+	if strings.Contains(msg, "ValidatingAdmissionPolicy") {
+		policy, binding, violation := admission.ParseVAPMessage(msg)
+		store.Add(admission.Event{
+			ID:          fmt.Sprintf("%s-deny-%d", item.AuditID, time.Now().UnixNano()),
+			Time:        t,
+			Namespace:   item.ObjectRef.Namespace,
+			Resource:    item.ObjectRef.Resource,
+			Name:        item.ObjectRef.Name,
+			Operation:   verb,
+			Username:    item.User.Username,
+			PolicyName:  policy,
+			BindingName: binding,
+			Message:     violation,
+			Severity:    "critical",
+			Source:      "audit",
+		})
+		return
+	}
+
+	// Case 2: Audit action — violation in annotations
+	const vapAnnotationKey = "validation.policy.admission.k8s.io/validation_failure"
+	if annVal, ok := item.Annotations[vapAnnotationKey]; ok {
+		var violations []struct {
+			Message           string   `json:"message"`
+			Policy            string   `json:"policy"`
+			Binding           string   `json:"binding"`
+			ExpressionIndex   int      `json:"expressionIndex"`
+			ValidationActions []string `json:"validationActions"`
 		}
-
-		for _, item := range items {
-			t := item.RequestReceivedTimestamp
-			if t == "" {
-				t = time.Now().UTC().Format(time.RFC3339)
-			}
-
-			// Normalize patch → update for display
-			verb := item.Verb
-			if verb == "patch" {
-				verb = "update"
-			}
-
-			// Case 1: Deny action — violation in responseStatus.message
-			msg := item.ResponseStatus.Message
-			if strings.Contains(msg, "ValidatingAdmissionPolicy") {
-				policy, binding, violation := admission.ParseVAPMessage(msg)
+		if err := json.Unmarshal([]byte(annVal), &violations); err == nil {
+			for i, v := range violations {
+				vmsg := v.Message
 				store.Add(admission.Event{
-					ID:          fmt.Sprintf("%s-deny-%d", item.AuditID, time.Now().UnixNano()),
+					ID:          fmt.Sprintf("%s-audit-%d-%d", item.AuditID, i, time.Now().UnixNano()),
 					Time:        t,
 					Namespace:   item.ObjectRef.Namespace,
 					Resource:    item.ObjectRef.Resource,
 					Name:        item.ObjectRef.Name,
 					Operation:   verb,
 					Username:    item.User.Username,
-					PolicyName:  policy,
-					BindingName: binding,
-					Message:     violation,
-					Severity:    "critical",
+					PolicyName:  v.Policy,
+					BindingName: v.Binding,
+					Message:     vmsg,
+					Severity:    "warning",
 					Source:      "audit",
 				})
-				continue
-			}
-
-			// Case 2: Audit action — violation in annotations
-			const vapAnnotationKey = "validation.policy.admission.k8s.io/validation_failure"
-			if annVal, ok := item.Annotations[vapAnnotationKey]; ok {
-				var violations []struct {
-					Message           string   `json:"message"`
-					Policy            string   `json:"policy"`
-					Binding           string   `json:"binding"`
-					ExpressionIndex   int      `json:"expressionIndex"`
-					ValidationActions []string `json:"validationActions"`
-				}
-				if err := json.Unmarshal([]byte(annVal), &violations); err == nil {
-					for i, v := range violations {
-						vmsg := v.Message
-						store.Add(admission.Event{
-							ID:          fmt.Sprintf("%s-audit-%d-%d", item.AuditID, i, time.Now().UnixNano()),
-							Time:        t,
-							Namespace:   item.ObjectRef.Namespace,
-							Resource:    item.ObjectRef.Resource,
-							Name:        item.ObjectRef.Name,
-							Operation:   verb,
-							Username:    item.User.Username,
-							PolicyName:  v.Policy,
-							BindingName: v.Binding,
-							Message:     vmsg,
-							Severity:    "warning",
-							Source:      "audit",
-						})
-					}
-				}
 			}
 		}
-		w.WriteHeader(http.StatusOK)
 	}
 }
 
@@ -196,44 +211,6 @@ type auditItem struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"responseStatus"`
-}
-
-// auditItems reads the audit events out of a request body, however the sender
-// batches them. The kube-apiserver sends an EventList, with the events under
-// "items". A log forwarder reading the audit log (OpenShift's, where the API
-// server's own webhook is the platform's to set) sends the events themselves:
-// as a JSON array, or one to a line.
-func auditItems(body []byte) ([]auditItem, error) {
-	var items []auditItem
-	dec := json.NewDecoder(bytes.NewReader(body))
-	for {
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err == io.EOF {
-			return items, nil
-		} else if err != nil {
-			return nil, err
-		}
-		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '[' {
-			var batch []auditItem
-			if err := json.Unmarshal(raw, &batch); err != nil {
-				return nil, err
-			}
-			items = append(items, batch...)
-			continue
-		}
-		var one struct {
-			Items *[]auditItem `json:"items"`
-			auditItem
-		}
-		if err := json.Unmarshal(raw, &one); err != nil {
-			return nil, err
-		}
-		if one.Items != nil {
-			items = append(items, *one.Items...)
-		} else {
-			items = append(items, one.auditItem)
-		}
-	}
 }
 
 func listAdmissionEvents(store *admission.Store) http.HandlerFunc {
