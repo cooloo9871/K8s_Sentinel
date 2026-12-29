@@ -482,8 +482,7 @@ func (s *Store) SubscribeFirstSightings() (<-chan k8s.TetragonEvent, func()) {
 
 // broadcastFirst waits for each subscriber: an event left out here is an alert
 // nobody is sent, and nothing would say so. The subscribers only match rules
-// and queue, so the wait is short; one that did fall behind holds up this
-// store, whose own backlog is counted as lost events where it can be seen.
+// and queue, and never wait for where they send to, so the wait is short.
 func (s *Store) broadcastFirst(e k8s.TetragonEvent) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -503,21 +502,21 @@ func (s *Store) broadcast(e Event) {
 	}
 }
 
-// Run consumes Tetragon events from the shared broadcast.
+// Run stores the security events as they arrive, until ctx ends. It then
+// stores what had arrived and was still waiting, writes the list, and returns:
+// a Sentinel that is stopped keeps what it received.
 func (s *Store) Run(ctx context.Context, k8sStore *k8s.Store) {
-	ch, unsub := k8sStore.SubscribeTetragon()
-	defer unsub()
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		case evt, ok := <-ch:
-			if !ok {
-				return
-			}
-			s.Add(evt)
+		evt, ok := k8sStore.NextSecurityEvent(ctx)
+		if !ok {
+			break
 		}
+		s.Add(evt)
 	}
+	for _, evt := range k8sStore.LastSecurityEvents() {
+		s.Add(evt)
+	}
+	s.Flush()
 }
 
 // WaitForFlush blocks until every flush started so far has finished. Test-only:

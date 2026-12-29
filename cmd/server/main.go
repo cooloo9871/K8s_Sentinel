@@ -72,8 +72,8 @@ func main() {
 	store := k8sclient.NewStore(dynClient, typedClient, restCfg, data("templates.json"))
 	store.StartDiscoveryLoop(ctx)
 	store.StartImageLockLoop(ctx)
-	// Single Tetragon broadcast — security store, alert and rsyslog
-	// dispatchers all subscribe to this rather than opening independent streams.
+	// Single Tetragon stream — the security store reads it, and the alert and
+	// rsyslog dispatchers the store, rather than opening independent streams.
 	store.StartTetragonBroadcast(ctx)
 	store.StartTetragonLossWatch(ctx)
 	// Cilium/Hubble flow broadcast — no-op if Cilium CNI is not detected.
@@ -98,7 +98,11 @@ func main() {
 	store.StartAgentListener(ctx)
 
 	securityStore := security.NewStore(data("security-events.json"))
-	go securityStore.Run(ctx, store)
+	securityStopped := make(chan struct{})
+	go func() {
+		defer close(securityStopped)
+		securityStore.Run(ctx, store)
+	}()
 
 	alerts := alert.NewStore(data("alerts.json"))
 	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
@@ -276,6 +280,10 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 	}
+	// The events received and not yet stored or written: the lists are
+	// written a second behind what arrives.
+	<-securityStopped
+	admissionStore.Flush()
 	// What the audit log has counted and not yet written.
 	auditStore.Flush()
 	log.Printf("shutdown complete")
