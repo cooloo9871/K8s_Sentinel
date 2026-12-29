@@ -1,7 +1,9 @@
 package security
 
 import (
+	"fmt"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -58,4 +60,27 @@ func TestAFileOfLongArgumentsIsReadCut(t *testing.T) {
 	if len(list) != 1 || len(list[0].Arguments) != maxTextBytes {
 		t.Fatalf("read %d events, the arguments %d bytes", len(list), len(list[0].Arguments))
 	}
+}
+
+// A row is found by what makes it the same event, a file path among it. That
+// key is the row's own texts, not a second copy of them.
+func TestARowIsKeptOnceInMemory(t *testing.T) {
+	s := newTestStore(t)
+	s.SetRetention(RetentionConfig{MaxWarnings: 5000, MaxCriticals: 5000, TTLDays: 7})
+	var before, after runtime.MemStats
+	runtime.GC()
+	runtime.ReadMemStats(&before)
+	const n, size = 4000, 4000
+	for i := 0; i < n; i++ {
+		e := critical(i)
+		e.FilePath = fmt.Sprintf("/%06d/%s", i, strings.Repeat("p", size))
+		s.Add(e)
+	}
+	s.WaitForFlush()
+	runtime.GC()
+	runtime.ReadMemStats(&after)
+	if kept := int64(after.HeapAlloc) - int64(before.HeapAlloc); kept > n*size*3/2 {
+		t.Fatalf("%d events of %d bytes are kept in %d MiB", n, size, kept>>20)
+	}
+	runtime.KeepAlive(s)
 }

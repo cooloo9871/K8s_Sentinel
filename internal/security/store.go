@@ -95,6 +95,22 @@ func storedFingerprint(e Event) string {
 	}, "|")
 }
 
+// identity is Fingerprint as the key the rows are found by: the same texts,
+// not joined into one, so that a row's key is no second copy of its file path.
+type identity struct {
+	namespace, pod, binary, function, policyName, action, filePath, fileOp, netDest, netSrc string
+}
+
+func identityOf(e k8s.TetragonEvent) identity {
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
+}
+
+func storedIdentity(e Event) identity {
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
+}
+
 func sameEvent(a Event, b k8s.TetragonEvent) bool {
 	return storedFingerprint(a) == Fingerprint(b)
 }
@@ -115,7 +131,7 @@ type row struct {
 	Event
 	at  time.Time // Event.Time, read once
 	seq uint64    // its place in the list: the highest is at the top
-	fp  string    // storedFingerprint, built once
+	fp  identity  // what makes it the same event, built once
 	el  *list.Element
 }
 
@@ -130,8 +146,8 @@ type row struct {
 // the slice was built again for it.
 type Store struct {
 	mu                  sync.RWMutex
-	warnings, criticals *list.List        // of *row
-	byFP                map[string][]*row // the rows of one fingerprint
+	warnings, criticals *list.List          // of *row
+	byFP                map[identity][]*row // the rows of one fingerprint
 	seq                 uint64
 	subs                map[chan Event]struct{}
 	// Subscribers that want only the events that opened a new row. The SSE feed
@@ -154,7 +170,7 @@ func NewStore(path string) *Store {
 	s := &Store{
 		warnings:  list.New(),
 		criticals: list.New(),
-		byFP:      make(map[string][]*row),
+		byFP:      make(map[identity][]*row),
 		subs:      make(map[chan Event]struct{}),
 		firstSubs: make(map[chan k8s.TetragonEvent]chan struct{}),
 		path:      path,
@@ -225,7 +241,7 @@ func (s *Store) listOf(severity string) (*list.List, int) {
 // insert puts a row at one end of its list (push is that list's PushFront or
 // PushBack) and where its fingerprint finds it.
 func (s *Store) insert(push func(any) *list.Element, r *row) {
-	r.fp = storedFingerprint(r.Event)
+	r.fp = storedIdentity(r.Event)
 	r.el = push(r)
 	s.byFP[r.fp] = append(s.byFP[r.fp], r)
 }
@@ -356,7 +372,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	// Content-based dedup within 30s: the row of this fingerprint nearest the
 	// top that is within the window.
 	var hit *row
-	for _, r := range s.byFP[Fingerprint(raw)] {
+	for _, r := range s.byFP[identityOf(raw)] {
 		if t.Sub(r.at).Abs() < dedupWindowSecs*time.Second && (hit == nil || r.seq > hit.seq) {
 			hit = r
 		}
