@@ -65,6 +65,13 @@ type CiliumFlow struct {
 	// pod's, and does not name the pod because the address may no longer be
 	// the pod's own. See isMasqueradedCopy.
 	leavingPod bool
+	// What each end's pod belonged to when the flow was seen, as "Kind/name",
+	// where Hubble says. A flow from the flow agents does not.
+	SrcOwner string `json:"-"`
+	DstOwner string `json:"-"`
+	// What Cilium took an end without a pod for: see reservedEntity.
+	SrcEntity string `json:"-"`
+	DstEntity string `json:"-"`
 }
 
 // IsPolicyDenial reports whether this flow was dropped by a network policy, as
@@ -269,6 +276,50 @@ type ciliumPolicyRef struct {
 	Kind      string `json:"kind"`
 }
 
+// hubbleWorkload is what Hubble says a pod belongs to.
+type hubbleWorkload struct {
+	Name string `json:"name"`
+	Kind string `json:"kind"`
+}
+
+func hubbleOwner(w []hubbleWorkload) string {
+	if len(w) == 0 || w[0].Kind == "" || w[0].Name == "" {
+		return ""
+	}
+	return w[0].Kind + "/" + w[0].Name
+}
+
+// reservedEntity is the identity Cilium gave an end that is not a pod: world,
+// host, remote-node and the rest, the names a policy's fromEntities and
+// toEntities take. A node that runs the API server is both a node and
+// kube-apiserver, written "remote-node,kube-apiserver": which of the two a
+// rule has to name depends on the direction.
+func reservedEntity(labels []string) string {
+	entity, apiServer := "", false
+	for _, l := range labels {
+		name, ok := strings.CutPrefix(l, "reserved:")
+		switch {
+		case !ok:
+		case name == "kube-apiserver":
+			apiServer = true
+		case entity == "":
+			// A dual-stack cluster says which family of world; a rule names
+			// world.
+			if name == "world-ipv4" || name == "world-ipv6" {
+				name = "world"
+			}
+			entity = name
+		}
+	}
+	switch {
+	case !apiServer:
+		return entity
+	case entity == "":
+		return "kube-apiserver"
+	}
+	return entity + ",kube-apiserver"
+}
+
 // parseCiliumFlow parses one NDJSON line from `hubble observe -o json`.
 func parseCiliumFlow(line string) (CiliumFlow, bool) {
 	// Hubble JSON envelope: {"flow": {...}, "node_name": "...", "time": "..."}
@@ -285,13 +336,16 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 			Type    string `json:"Type"` // "L3_L4" | "L7"
 			Point   string `json:"trace_observation_point"`
 			Source  struct {
-				Namespace string   `json:"namespace"`
-				PodName   string   `json:"pod_name"`
-				Labels    []string `json:"labels"`
+				Namespace string           `json:"namespace"`
+				PodName   string           `json:"pod_name"`
+				Labels    []string         `json:"labels"`
+				Workloads []hubbleWorkload `json:"workloads"`
 			} `json:"source"`
 			Destination struct {
-				Namespace string `json:"namespace"`
-				PodName   string `json:"pod_name"`
+				Namespace string           `json:"namespace"`
+				PodName   string           `json:"pod_name"`
+				Labels    []string         `json:"labels"`
+				Workloads []hubbleWorkload `json:"workloads"`
 			} `json:"destination"`
 			IP struct {
 				Source      string `json:"source"`
@@ -400,6 +454,14 @@ func parseCiliumFlow(line string) (CiliumFlow, bool) {
 		if strings.HasPrefix(l, "k8s:io.kubernetes.pod.namespace=") {
 			flow.leavingPod = flow.SrcPod == "" && f.Point == "TO_NETWORK"
 		}
+	}
+
+	flow.SrcOwner, flow.DstOwner = hubbleOwner(f.Source.Workloads), hubbleOwner(f.Destination.Workloads)
+	if flow.SrcPod == "" {
+		flow.SrcEntity = reservedEntity(f.Source.Labels)
+	}
+	if flow.DstPod == "" {
+		flow.DstEntity = reservedEntity(f.Destination.Labels)
 	}
 
 	// Drop details and policy correlation
@@ -571,6 +633,16 @@ type CiliumTopoEntry struct {
 	// When the live buffer first held it, which is what Count counts from.
 	// Not kept in the history, where a count is for the hours asked for.
 	FirstSeen time.Time `json:"-"`
+	// What each end's pod belonged to when the flow was seen, as "Kind/name":
+	// a pod is replaced within days and its name says nothing of what it was
+	// part of. Empty for a pod nothing owns, and in the history written before
+	// these were kept.
+	SrcOwner string `json:",omitempty"`
+	DstOwner string `json:",omitempty"`
+	// What Cilium took an end without a pod for; see reservedEntity. Empty
+	// where the flows come from the flow agents, which have only addresses.
+	SrcEntity string `json:",omitempty"`
+	DstEntity string `json:",omitempty"`
 }
 
 // SynthesizePolicyDenyEvent converts a Cilium network policy denial into a

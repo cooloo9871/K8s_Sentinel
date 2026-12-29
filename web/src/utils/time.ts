@@ -38,6 +38,12 @@ export function formatTWDate(iso: string | undefined | null): string {
   return /^\d{4}\//.test(s) ? s.slice(0, 10) : s
 }
 
+/** Without the year or the seconds, "12/28 14:07". */
+export function formatTWShort(iso: string | undefined | null): string {
+  const s = formatTWTime(iso)
+  return /^\d{4}\//.test(s) ? s.slice(5, 16) : s
+}
+
 /**
  * The instant a typed "2026/12/28 14:07" means in Taiwan time, or NaN while it
  * is not a date. Without a time it is the start of that day. Dashes are taken

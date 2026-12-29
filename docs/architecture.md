@@ -384,6 +384,154 @@ from the address map is marked `gone`, and a pair with any denial is drawn as
 denied. Reading is from disk each time, a file per hour; the current hour and
 any not yet written come from memory.
 
+#### What an entry says of its two ends
+
+An entry also keeps, for each end, the workload that owned the pod
+(`SrcOwner`/`DstOwner`, as `Deployment/checkout`) and, for an end that is no
+pod, the reserved identity Cilium gave it (`SrcEntity`/`DstEntity`: `world`,
+`host`, `remote-node`, with `,kube-apiserver` after it where that applies).
+Both are taken when the flow arrives: Hubble names the workload itself, and for
+the flow agent it is looked up from the pod. A week later the pod is gone and
+nothing else says whose it was. The four fields are left out of the file when
+empty, so a file written by v0.98.0 reads as before (its entries are counted
+for a workload only through pods that still exist, and an hour in which no
+entry names an owner is reported as recorded in part), and v0.98.0 reads a new
+file and ignores them. They cost 64 bytes an entry in memory plus the text, and
+about 3 bytes an entry on disk once compressed: 25 KB for an hour at the
+50,000 limit.
+
+### 4.16 A policy from the history
+
+`GET /api/network-policy-proposal?namespace=&kind=&name=&range=` reads the same
+files to propose a network policy for one workload. It answers only where the
+flows are Hubble's (`DetectCilium`); with the flow agents it is 422, and the
+console disables the button. The agents miss connections, record dropped ones
+as allowed and leave pod addresses unresolved, and a policy made from that
+cuts off what it never showed.
+
+**Reading.** `EachTopologyHour(ctx, from, to, namespace, fn)` hands over the
+entries of one namespace hour by hour. A file is never decoded whole: `scan`
+cuts the array into objects by their braces, counts them, and decodes only
+those that carry the namespace's name. An hour with no file is not recorded;
+one at the 50,000 limit, or with no owner on any entry, is recorded in part.
+
+**Aggregating.** `trafficProposer` (`traffic_policy.go`) takes each entry as it
+is read and keeps one row per peer and port, with its counts, its first and
+last time allowed and dropped, and the hours it was seen in. No entry is kept.
+Rows stop at 5,000 and the pod pairs counted for them at 200,000; past that the
+request is refused.
+
+**First seen.** Whether a row of the last day is new is a question about the
+whole history, and reading a week of files for it made a 24-hour request as
+slow as a 7-day one. `topoHistory.index` keeps `first-seen.json.gz` beside the
+hour files instead: a head object with the hour files taken in (each by size
+and modification time, so one written again is taken in again) and the last
+hour a connection was left out of, then one object per connection between two
+workloads on a port with the first and last hour it was in. A pod is its owner
+there, so a rollout adds nothing. It is brought up to date after each
+minute's flush, for at most 20 seconds a pass, the newest hours first, holds
+50,000 connections, and drops what the retention has passed. A proposal reads
+the period's own hours, then asks the file (`TopologySeenBefore`); an older
+hour the file has not taken in is read itself for at most 10 seconds, and a
+row still not found stays marked as new, which leaves it unticked.
+
+**Bounds.** One proposal at a time (`proposing`, a channel of one): a second
+request is answered 429 without waiting. The page ends its request when the
+workload or the period changes (`AbortController`; Sentinel stops reading when
+the client goes) and asks again every two seconds while it gets 429, for 100 seconds. The
+request has 90 seconds, then 503 with `ErrProposalTooSlow`. The route is not
+under `bounded`, so other accounts' lists do not wait for it.
+Measured under the shipped 500m and 256Mi on 166 hours at the 50,000 limit.
+With 5,000 entries an hour touching the workload: 7 days 40 s, 24 hours 5 s
+(34 s before the file), an account limited to another namespace 3 s. With all
+50,000 touching it, from pods new every hour: 24 hours 19 s, 3 days 56 s, 7
+days 503 at 90 s. The file took the week in over five passes; the peak over
+all of it was 134 MiB.
+
+**Ports.** A destination port of 32768 and above is folded into `dynamic` when
+the flow is recorded, because most are the client side of a connection.
+`Store.dstPort` keeps one a pod declares: its containers' `containerPort`s and
+the ports of the EndpointSlices that name the pod, which is a Service's
+`targetPort` worked out by Kubernetes, named ports included. The set is read
+from the API server's cache every 30 seconds off the path the flows arrive on;
+only the first read is waited for.
+
+**What is asked of the cluster.** The workload's selector; the other workloads
+whose pods it selects (their traffic is read too, and they are named); the
+node and API server addresses; every pod, with its labels and service
+account; and every policy, native, Cilium and cluster-wide, with the
+namespaces' labels.
+
+**Stays allowed.** A connection is promised only where Sentinel can show that
+the policies and labels there are now allow it at both ends
+(`traffic_verdict.go`). When a policy changed cannot show that: a policy
+written long ago starts to stop a connection the day a label is put on a pod
+template, a running pod or a namespace, and a namespace label has no
+dependable time. So the answer is worked out from the cluster as it is. An
+end is a set of pods as a policy sees them: the workload's template and each
+pod running now (so labels put on by hand count, and pods nothing owns), with
+the namespace, its labels and the service account. `trafficPolicies.judge`
+reads, for one end and one direction, every policy that selects it: a deny
+rule that reaches the other end stops the connection; otherwise it must be
+allowed by some rule wherever a policy makes that direction default deny
+(`enableDefaultDeny` where set, else any rule of that direction). Every answer
+is yes, no or maybe, and maybe is what anything not worked out gives: layer-7
+rules, `toFQDNs`, `toServices`, named ports, a label from another source, a
+rule key not known. `verdict` judges each pair of a selected pod and a pod at
+the other end, in both directions' terms (egress at one end, ingress at the
+other), once as if a rule of the new policy allows it and once as if the new
+policy leaves the direction alone. A row is Stays Allowed only when every
+answer is yes; otherwise it is Not Known and carries the reason, naming the
+policy: `denies it`, `may deny it`, `does not allow it`, `may not allow it`,
+`Peer not running`, `Peer not known`. The same answer says which policies a
+past denial can be put down to: those that stand against the connection now
+and were made before it.
+
+*What Cilium loaded.* `policyLoaded` reads the `Valid` condition Cilium puts
+in a policy's status. Seen on Cilium 1.19.1: a policy it rejects is not
+loaded, and when the rejected write was a change to a valid policy, the
+version before stays in force. So: rejected at generation 1, the policy is
+left out altogether; rejected at a later generation, something unreadable is
+in force, and the policy stands as a maybe against every pod it could select
+(its namespace, or the cluster), `is not valid`; a condition that is absent,
+or `True` from before a change made in the last minute, is `is not checked
+yet` in the same way, and at generation 1 the policy is read as written with
+every answer capped at maybe. The page words `is not valid` as
+"was rejected by Cilium", and step 1 lists the policy with the condition's
+message.
+
+*Nodes.* A cluster-wide policy with `nodeSelector` is a policy of the host
+firewall and is not read; where one exists, an end that is a node, the API
+server, or outside arriving through a node gets `may deny it`. An address
+rule is asked of a node or API-server end by the addresses those can have
+(node addresses, the API server's endpoints, the pod ranges): outside all of
+them it does not reach.
+
+*Cost.* A pod's labels are cut down to the keys some selector in some policy
+names (`selectorKeys`, `asked`), so pods that differ only in labels no policy
+asks about (`statefulset.kubernetes.io/pod-name`, `pod-template-hash`) are
+one end. A policy's specs and their rules are read once, each selector is
+parsed once (`selector`, known by where it is in its policy) and asked of a
+pod without copying the pod's labels (`endLabels`). A row with more than
+`verdictPairs` (2,500) pairs is not judged and says `Too many pods to check`;
+the loops stop when the request's context ends, and the request then answers
+503 as when the reading runs out of time. Measured under the shipped 500m
+and 256Mi, 310 policies, a real StatefulSet whose pods the new policy also
+selects (its pods Pending: the test cluster has two nodes): 600 replicas among
+2,631 pods, 2.3 s; with one more policy that asks for
+`statefulset.kubernetes.io/pod-name`, so that all 600 are told apart, 5.7 s
+and 73 MiB; 1,500 replicas among 3,531 pods, 9.2 s and 95 MiB.
+
+The page works the preview out from the rows (`web/src/utils/trafficPolicy.ts`),
+judging each against every ticked rule of its direction, and hands the ticked
+rules to the existing form as its starting values; the form's own Apply is the
+only thing that writes.
+
+The route needs `network: manage` and is refused for a namespace outside the
+account's. Within it, a peer in a namespace the account may not see is folded
+into one row with no name, no label and no address, and a policy from such a
+namespace is counted and not named.
+
 ### 4.2 Which flows never enter the buffer
 
 | Excluded | Why |

@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"net/http"
 	"sort"
-	"strconv"
 	"strings"
 	"time"
 
@@ -104,18 +103,6 @@ const metadataServiceIP = "169.254.169.254"
 // happening now. Comfortably above the 30s the UI polls at, and far below the
 // buffer window, so a denial that has genuinely stopped still gives way.
 const denialStillLive = 2 * time.Minute
-
-// normalizePort collapses ephemeral ports (Linux default range starts at
-// 32768) into one "dynamic" bucket so a single logical connection pair does
-// not explode into N parallel edges keyed by client-side ports. The ports
-// Sentinel dials to collect events are exempt: they are real server ports that
-// happen to sit in that range.
-func normalizePort(port string) string {
-	if p, err := strconv.Atoi(port); err == nil && p >= 32768 && !k8s.IsMonitoringPort(port) {
-		return "dynamic"
-	}
-	return port
-}
 
 // portStats flattens a "port/protocol"→count map into a count-descending slice.
 func portStats(ports map[string]int) []PortStat {
@@ -542,7 +529,7 @@ func buildTopology(ctx context.Context, k8sStore *k8s.Store, entries []k8s.Ciliu
 			}
 		}
 		if e.Port != "" {
-			ev.ports[normalizePort(e.Port)+"/"+e.Protocol] += e.Count
+			ev.ports[e.Port+"/"+e.Protocol] += e.Count
 			if e.HealthProbe || (srcNode.Kind == "node" && dstPod != "" &&
 				k8sStore.IsHealthProbe(ctx, srcNode.Label, dstNs, dstPod, e.Port)) {
 				ev.healthProbe = true
