@@ -39,7 +39,6 @@ import {
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { TrafficSteps } from '../components/TrafficSteps'
-import { formatTWShort } from '../utils/time'
 import type { FromTraffic } from '../utils/trafficPolicy'
 
 function DenyBadge({ deny }: { deny: CNPRecord['defaultDeny'] }) {
@@ -693,7 +692,7 @@ export function CNPPage() {
               <Badge variant="secondary" className="text-[10px]">From traffic</Badge>
               <Badge variant="secondary" className="font-mono text-[10px]">{proposed.workload.kind}</Badge>
               <span className="font-medium">{proposed.workload.namespace} / {proposed.workload.name}</span>
-              <span className="text-muted-foreground">{formatTWShort(proposed.from)} – {formatTWShort(proposed.to)}</span>
+              <span className="text-muted-foreground">{formatTWTime(proposed.from)} – {formatTWTime(proposed.to)}</span>
               {trafficEdited && <Badge className="bg-amber-500/15 text-[10px] text-amber-700">Edited since preview</Badge>}
               {!trafficEdited && proposed.blocked > 0 && (
                 <Badge className="bg-destructive/10 text-[10px] text-destructive">{proposed.blocked} would be blocked</Badge>
