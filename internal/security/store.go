@@ -1,15 +1,15 @@
 package security
 
 import (
+	"container/list"
 	"context"
-	"encoding/json"
 	"log"
-	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventfile"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -92,11 +92,6 @@ func sameEvent(a Event, b k8s.TetragonEvent) bool {
 	return storedFingerprint(a) == Fingerprint(b)
 }
 
-type eventFile struct {
-	Events    []Event          `json:"events"`
-	Retention *RetentionConfig `json:"retention,omitempty"`
-}
-
 // RetentionConfig holds configurable retention limits for security events.
 type RetentionConfig struct {
 	MaxWarnings  int `json:"maxWarnings"`
@@ -108,11 +103,30 @@ func DefaultRetentionConfig() RetentionConfig {
 	return RetentionConfig{MaxWarnings: 500, MaxCriticals: 300, TTLDays: 7}
 }
 
+// row is an event in the list, with what finding it again needs.
+type row struct {
+	Event
+	at  time.Time // Event.Time, read once
+	seq uint64    // its place in the list: the highest is at the top
+	fp  string    // storedFingerprint, built once
+	el  *list.Element
+}
+
 // Store holds Tetragon kprobe events with file persistence and SSE fanout.
+//
+// The list is kept as two, one of each severity, each newest first, with every
+// row numbered in the order it reached the top: the list shown is the two
+// merged by that number. A new event is then put at the head of one of them,
+// the oldest of a severity is the tail of its own, and a repeat is found by its
+// fingerprint, so that storing an event costs the same whatever the lists
+// hold. Kept as one slice, each event was compared with every stored one and
+// the slice was built again for it.
 type Store struct {
-	mu   sync.RWMutex
-	evts []Event // newest-first
-	subs map[chan Event]struct{}
+	mu                  sync.RWMutex
+	warnings, criticals *list.List        // of *row
+	byFP                map[string][]*row // the rows of one fingerprint
+	seq                 uint64
+	subs                map[chan Event]struct{}
 	// Subscribers that want only the events that opened a new row. The SSE feed
 	// needs every update so the count ticks; alerting and syslog want one
 	// notification per distinct event, which is what the list shows.
@@ -124,17 +138,20 @@ type Store struct {
 	// a long-lived process and invisible to it — but a test that ends while a
 	// write is landing races with its own cleanup, so it needs a way to wait.
 	flushWG sync.WaitGroup
+	// One write of the file at a time: the writer's, or Flush's.
+	writeMu sync.Mutex
 	cfg     RetentionConfig
 }
 
 func NewStore(path string) *Store {
-	cfg := DefaultRetentionConfig()
 	s := &Store{
-		evts:      make([]Event, 0, cfg.MaxWarnings+cfg.MaxCriticals),
+		warnings:  list.New(),
+		criticals: list.New(),
+		byFP:      make(map[string][]*row),
 		subs:      make(map[chan Event]struct{}),
 		firstSubs: make(map[chan k8s.TetragonEvent]struct{}),
 		path:      path,
-		cfg:       cfg,
+		cfg:       DefaultRetentionConfig(),
 	}
 	s.load()
 	return s
@@ -144,7 +161,7 @@ func NewStore(path string) *Store {
 func (s *Store) SetRetention(cfg RetentionConfig) {
 	s.mu.Lock()
 	s.cfg = cfg
-	s.evts = s.capBySeverity(s.evts)
+	s.capBySeverity()
 	s.flush()
 	s.mu.Unlock()
 }
@@ -157,26 +174,25 @@ func (s *Store) GetRetention() RetentionConfig {
 }
 
 func (s *Store) load() {
-	data, err := os.ReadFile(s.path)
+	cfg := s.cfg
+	events, err := eventfile.Read[Event](s.path, &cfg)
 	if err != nil {
 		return
 	}
-	var f eventFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return
-	}
-	if f.Retention != nil {
-		s.cfg = *f.Retention
-	}
+	s.cfg = cfg
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	for _, e := range f.Events {
+	s.seq = uint64(len(events))
+	for i, e := range events {
 		t, err := parseTime(e.Time)
 		if err != nil || t.Before(cutoff) {
 			continue
 		}
-		s.evts = append(s.evts, e)
+		// The file is the list, newest first: the first of each severity are
+		// the ones kept.
+		if l, most := s.listOf(e.Severity); l != nil && l.Len() < most {
+			s.insert(l.PushBack, &row{Event: e, at: t, seq: s.seq - uint64(i)})
+		}
 	}
-	s.evts = s.capBySeverity(s.evts)
 }
 
 func parseTime(s string) (time.Time, error) {
@@ -186,20 +202,69 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
-// capBySeverity enforces per-severity maximums, keeping newest events.
-func (s *Store) capBySeverity(evts []Event) []Event {
-	warnSlots, critSlots := s.cfg.MaxWarnings, s.cfg.MaxCriticals
-	out := make([]Event, 0, len(evts))
-	for _, e := range evts {
-		if e.Severity == "critical" && critSlots > 0 {
-			out = append(out, e)
-			critSlots--
-		} else if e.Severity == "warning" && warnSlots > 0 {
-			out = append(out, e)
-			warnSlots--
+// listOf is the list a severity's events are in, and how many it may hold.
+// An event of neither severity is in no list.
+func (s *Store) listOf(severity string) (*list.List, int) {
+	switch severity {
+	case "critical":
+		return s.criticals, s.cfg.MaxCriticals
+	case "warning":
+		return s.warnings, s.cfg.MaxWarnings
+	}
+	return nil, 0
+}
+
+// insert puts a row at one end of its list (push is that list's PushFront or
+// PushBack) and where its fingerprint finds it.
+func (s *Store) insert(push func(any) *list.Element, r *row) {
+	r.fp = storedFingerprint(r.Event)
+	r.el = push(r)
+	s.byFP[r.fp] = append(s.byFP[r.fp], r)
+}
+
+func (s *Store) remove(l *list.List, r *row) {
+	l.Remove(r.el)
+	same := s.byFP[r.fp]
+	for i := range same {
+		if same[i] == r {
+			same[i] = same[len(same)-1]
+			same = same[:len(same)-1]
+			break
 		}
 	}
-	return out
+	if len(same) == 0 {
+		delete(s.byFP, r.fp)
+	} else {
+		s.byFP[r.fp] = same
+	}
+}
+
+// capBySeverity enforces per-severity maximums, keeping newest events.
+func (s *Store) capBySeverity() {
+	for _, severity := range []string{"warning", "critical"} {
+		l, most := s.listOf(severity)
+		for l.Len() > most {
+			s.remove(l, l.Back().Value.(*row))
+		}
+	}
+}
+
+// expire removes the events older than the TTL. all looks at every row;
+// otherwise only at the oldest of each severity, which is where an event that
+// has aged out is, and costs nothing when there is none.
+func (s *Store) expire(all bool) {
+	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
+	for _, l := range []*list.List{s.warnings, s.criticals} {
+		for el := l.Back(); el != nil; {
+			r, prev := el.Value.(*row), el.Prev()
+			if !r.at.After(cutoff) {
+				s.remove(l, r)
+			} else if !all {
+				break
+			}
+			el = prev
+		}
+	}
 }
 
 // flush has the events written to disk. The caller holds s.mu.
@@ -224,19 +289,7 @@ var flushPause = time.Second
 func (s *Store) writeUntilCurrent() {
 	defer s.flushWG.Done()
 	for {
-		s.mu.RLock()
-		snapshot := make([]Event, len(s.evts))
-		copy(snapshot, s.evts)
-		cfgSnap := s.cfg
-		s.mu.RUnlock()
-
-		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: &cfgSnap}); err != nil {
-			log.Printf("security-store: flush marshal: %v", err)
-		} else if err := os.WriteFile(s.path+".tmp", data, 0600); err != nil {
-			log.Printf("security-store: flush write: %v", err)
-		} else if err := os.Rename(s.path+".tmp", s.path); err != nil {
-			log.Printf("security-store: flush rename: %v", err)
-		}
+		s.write()
 
 		s.mu.Lock()
 		if !s.flushAgain {
@@ -248,6 +301,27 @@ func (s *Store) writeUntilCurrent() {
 		s.mu.Unlock()
 		time.Sleep(flushPause)
 	}
+}
+
+// write puts the list as it is now on disk.
+func (s *Store) write() {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.Lock()
+	s.expire(true)
+	snapshot := s.list()
+	cfgSnap := s.cfg
+	s.mu.Unlock()
+	if err := eventfile.Write(s.path, snapshot, &cfgSnap); err != nil {
+		log.Printf("security-store: flush: %v", err)
+	}
+}
+
+// Flush writes the list to disk and returns when it is there. For stopping:
+// the writer that follows the events is at most a second behind them, and a
+// process that ends does not wait for it.
+func (s *Store) Flush() {
+	s.write()
 }
 
 // Add ingests a Tetragon event: dedup, insert newest-first, cap, persist.
@@ -268,40 +342,43 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	}
 
 	s.mu.Lock()
-	// Content-based dedup within 30s
-	for i, e := range s.evts {
-		if sameEvent(e, raw) {
-			et, err2 := parseTime(e.Time)
-			if err2 == nil && t.Sub(et).Abs() < dedupWindowSecs*time.Second {
-				updated := e
-				updated.Count++
-				updated.Time = raw.Time
-				// Fill in what the stored copy is missing. Some fields become
-				// known only later — the container name is resolved from the
-				// Kubernetes API, and an L7 drop reason arrives on a different
-				// flow than the L3/L4 one. A pod retrying in a loop refreshes
-				// the same row indefinitely, so without this the first
-				// sighting's gaps were permanent: a row recorded before the
-				// container lookup existed could never acquire one.
-				if updated.Container == "" {
-					updated.Container = raw.Container
-				}
-				if updated.DropReason == "" {
-					updated.DropReason = raw.DropReason
-				}
-				if updated.Hook == "" {
-					updated.Hook = raw.HookKind()
-				}
-				// Moved to the front where it is: a new list for every repeat
-				// was most of what a burst of one event cost.
-				copy(s.evts[1:i+1], s.evts[:i])
-				s.evts[0] = updated
-				s.flush()
-				s.mu.Unlock()
-				s.broadcast(updated)
-				return
-			}
+	// Content-based dedup within 30s: the row of this fingerprint nearest the
+	// top that is within the window.
+	var hit *row
+	for _, r := range s.byFP[Fingerprint(raw)] {
+		if t.Sub(r.at).Abs() < dedupWindowSecs*time.Second && (hit == nil || r.seq > hit.seq) {
+			hit = r
 		}
+	}
+	if hit != nil {
+		hit.Count++
+		hit.Time, hit.at = raw.Time, t
+		// Fill in what the stored copy is missing. Some fields become
+		// known only later — the container name is resolved from the
+		// Kubernetes API, and an L7 drop reason arrives on a different
+		// flow than the L3/L4 one. A pod retrying in a loop refreshes
+		// the same row indefinitely, so without this the first
+		// sighting's gaps were permanent: a row recorded before the
+		// container lookup existed could never acquire one.
+		if hit.Container == "" {
+			hit.Container = raw.Container
+		}
+		if hit.DropReason == "" {
+			hit.DropReason = raw.DropReason
+		}
+		if hit.Hook == "" {
+			hit.Hook = raw.HookKind()
+		}
+		// Moved to the top where it is.
+		s.seq++
+		hit.seq = s.seq
+		l, _ := s.listOf(hit.Severity)
+		l.MoveToFront(hit.el)
+		updated := hit.Event
+		s.flush()
+		s.mu.Unlock()
+		s.broadcast(updated)
+		return
 	}
 
 	newEvt := Event{
@@ -327,25 +404,20 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		NetSrc:     raw.NetSrc,
 		DropReason: raw.DropReason,
 	}
-	// Expire events older than TTL first, then cap — so cap sees only valid events
+	// Whether the store will actually keep this one. It does not when it is
+	// older than the TTL, or of a severity whose retention cap is zero — and
+	// notifying about a row that does not exist is precisely the divergence
+	// the first-sighting feed exists to prevent.
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	// Whether the store will actually keep this one. Both filters below can drop
-	// it — an event older than the TTL, or a severity whose retention cap is zero
-	// — and notifying about a row that does not exist is precisely the
-	// divergence the first-sighting feed exists to prevent.
-	slots := s.cfg.MaxWarnings
-	if severity == "critical" {
-		slots = s.cfg.MaxCriticals
-	}
+	l, slots := s.listOf(severity)
 	recorded := t.After(cutoff) && slots > 0
-	withNew := append([]Event{newEvt}, s.evts...)
-	filtered := withNew[:0]
-	for _, e := range withNew {
-		if et, err2 := parseTime(e.Time); err2 == nil && et.After(cutoff) {
-			filtered = append(filtered, e)
-		}
+	if recorded {
+		s.seq++
+		s.insert(l.PushFront, &row{Event: newEvt, at: t, seq: s.seq})
 	}
-	s.evts = s.capBySeverity(filtered)
+	// Expire events older than TTL first, then cap — so cap sees only valid events
+	s.expire(false)
+	s.capBySeverity()
 
 	s.flush()
 	s.mu.Unlock()
@@ -355,12 +427,27 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	}
 }
 
+// list is the events as shown, newest first: the two lists merged. The caller
+// holds s.mu.
+func (s *Store) list() []Event {
+	out := make([]Event, 0, s.warnings.Len()+s.criticals.Len())
+	w, c := s.warnings.Front(), s.criticals.Front()
+	for w != nil || c != nil {
+		if c == nil || (w != nil && w.Value.(*row).seq > c.Value.(*row).seq) {
+			out = append(out, w.Value.(*row).Event)
+			w = w.Next()
+		} else {
+			out = append(out, c.Value.(*row).Event)
+			c = c.Next()
+		}
+	}
+	return out
+}
+
 func (s *Store) List() []Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := make([]Event, len(s.evts))
-	copy(cp, s.evts)
-	return cp
+	return s.list()
 }
 
 func (s *Store) Subscribe() (<-chan Event, func()) {
