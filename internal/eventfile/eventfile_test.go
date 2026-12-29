@@ -7,6 +7,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 type event struct {
@@ -92,5 +93,34 @@ func TestAFileThatIsNotWholeIsNotRead(t *testing.T) {
 	}
 	if _, err := Read[event](filepath.Join(t.TempDir(), "none.json"), nil); !os.IsNotExist(err) {
 		t.Errorf("a file that is not there: %v", err)
+	}
+}
+
+func TestShortenCutsOnACharacterAndSaysSo(t *testing.T) {
+	if got := Shorten("short", 100); got != "short" {
+		t.Fatalf("a text under the limit came back as %q", got)
+	}
+	exact := strings.Repeat("字", 10) // 30 bytes
+	if got := Shorten(exact, 30); got != exact {
+		t.Fatalf("a text at the limit was cut: %q", got)
+	}
+	for _, text := range []string{strings.Repeat("a", 1000), strings.Repeat("字", 1000), "a" + strings.Repeat("字", 1000), strings.Repeat("😀", 1000)} {
+		for max := 40; max < 60; max++ {
+			got := Shorten(text, max)
+			if len(got) > max || !utf8.ValidString(got) || !strings.HasSuffix(got, Cut) {
+				t.Fatalf("limit %d: %d bytes, valid %v: %q", max, len(got), utf8.ValidString(got), got)
+			}
+			if kept := strings.TrimSuffix(got, Cut); !strings.HasPrefix(text, kept) || len(kept) < max-len(Cut)-3 {
+				t.Fatalf("limit %d: kept %q", max, kept)
+			}
+		}
+	}
+}
+
+func TestShortenAll(t *testing.T) {
+	a, b := strings.Repeat("a", 100), "b"
+	ShortenAll(50, &a, &b)
+	if len(a) != 50 || b != "b" {
+		t.Fatalf("got %d bytes and %q", len(a), b)
 	}
 }

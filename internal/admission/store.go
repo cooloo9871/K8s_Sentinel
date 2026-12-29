@@ -40,6 +40,20 @@ type Event struct {
 	RawMessage   string `json:"rawMessage,omitempty"`
 }
 
+// The most that is kept of an event's texts. A policy's message has no limit
+// of its own (one made by a messageExpression is cut by the API server at
+// 5 kB); a name in Kubernetes has, far under this one.
+const (
+	maxMessageBytes = 5120
+	maxNameBytes    = 1024
+)
+
+func (e *Event) shorten() {
+	eventfile.ShortenAll(maxMessageBytes, &e.Message, &e.RawMessage)
+	eventfile.ShortenAll(maxNameBytes, &e.Namespace, &e.InvolvedKind, &e.InvolvedName, &e.Resource, &e.Name,
+		&e.Operation, &e.Username, &e.PolicyName, &e.BindingName)
+}
+
 func parseTime(s string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t, nil
@@ -194,6 +208,7 @@ func (s *Store) load() {
 			continue
 		}
 		s.seen[e.ID] = struct{}{}
+		e.shorten()
 		rows = append(rows, &row{Event: e, at: t})
 	}
 	// Newest first, and rows of one time as the file has them.
@@ -493,6 +508,7 @@ func (s *Store) Add(e Event) {
 // the same violation within dedupWindowSecs, or as a row of its own. It is
 // called with s.mu held and returns with it released.
 func (s *Store) addLocked(e Event) {
+	e.shorten()
 	t, err := parseTime(e.Time)
 	if err != nil {
 		// No place in a list kept in order of time: shown to who is

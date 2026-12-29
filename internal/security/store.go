@@ -42,6 +42,13 @@ type Event struct {
 	DropReason string  `json:"dropReason,omitempty"`
 }
 
+// The most that is kept of an event's texts: a path's length in Linux for
+// what a process was and was given, and a name's for the rest.
+const (
+	maxTextBytes = 4096
+	maxNameBytes = 1024
+)
+
 // collapseEphemeralPort replaces a client-side port with a fixed marker. The
 // kernel picks a different one for every connection (Linux's default range
 // starts at 32768), so comparing it verbatim made two attempts at the same
@@ -190,6 +197,7 @@ func (s *Store) load() {
 		// The file is the list, newest first: the first of each severity are
 		// the ones kept.
 		if l, most := s.listOf(e.Severity); l != nil && l.Len() < most {
+			eventfile.ShortenAll(maxTextBytes, &e.Binary, &e.Arguments, &e.ParentBin, &e.FilePath)
 			s.insert(l.PushBack, &row{Event: e, at: t, seq: s.seq - uint64(i)})
 		}
 	}
@@ -330,6 +338,9 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		return
 	}
 	severity := raw.Severity()
+	eventfile.ShortenAll(maxTextBytes, &raw.Binary, &raw.Arguments, &raw.ParentBin, &raw.FilePath)
+	eventfile.ShortenAll(maxNameBytes, &raw.Namespace, &raw.Pod, &raw.Container, &raw.NodeName, &raw.Function,
+		&raw.PolicyName, &raw.FileOp, &raw.NetDest, &raw.NetSrc, &raw.DropReason)
 	t, err := parseTime(raw.Time)
 	if err != nil {
 		// A timestamp this store cannot read poisons everything downstream: the
