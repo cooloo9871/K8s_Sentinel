@@ -65,7 +65,22 @@ results into JSON.
 
 `StartTetragonBroadcast` opens the Tetragon `GetEvents` gRPC stream against **every**
 Tetragon Pod (dialing each pod IP on port 54321), bridges each protobuf message back
-to `TetragonEvent`, and fans out to all subscribers.
+to `TetragonEvent`, and puts the security events on one queue
+(`tetragon_queue.go`, `internal/eventqueue`), which `security.Store.Run` reads in
+order.
+
+The queue is bounded by bytes (16 MiB), not by count. A stream never waits for the
+store and the store never loses an event to being busy: an event waits its turn.
+When the queue is full the oldest waiting warnings are given up for the event
+coming in, and a critical only when no warning is waiting. What was given up is
+counted by severity (`internal/eventloss`), logged once for a burst, added to the
+node's count on **Event Sources**, and served to the Security Events page by
+`GET /api/security-events/lost`. The count is also kept by the namespace of the
+event given up, and an account limited to namespaces is answered with the count
+of its own (`CountsIn`), by the same `scope` its event list is filtered with. The
+counts are in memory: a process that is killed takes them with it. On a stop the streams end first, the store takes
+what is left on the queue (`LastSecurityEvents`) and writes its file before the
+process exits.
 
 Why one stream per Pod: **each agent only sees its own node's events** — one missing
 connection means every event from that node silently disappears. Tetragon has no
@@ -176,9 +191,8 @@ from one pod.
 
 > **Known duplication**: `StartDiscoveryLoop` does not subscribe to this broadcast; it
 > opens its own `StreamTetragonEvents`. So every node actually carries **two**
-> `GetEvents` streams. Switching Discovery to the broadcast would make it drop
-> events when the buffer fills (the broadcast is a non-blocking fan-out), while its
-> own stream has backpressure — that trade-off has not been decided.
+> `GetEvents` streams. The queue has one reader, the store, so Discovery could not
+> share it as it is.
 
 ### 3.2 Hubble — network flows
 
@@ -401,6 +415,12 @@ agent Sentinel installs, opened when either DaemonSet is found: gRPC is the flow
 agents', and the plain routes are the drop causes and the audit events. The
 handler is the one behind the audit webhook, which reads an `EventList`, a JSON
 array, or one event to a line alike.
+
+What the requests to that handler hold until they end, on both ports together,
+comes out of one room of 32 MiB (`maxHeldAuditBytes` in
+`internal/handler/auditroom.go`): a request that finds none is answered 429 and
+sent again by its sender, and one not ended in 30 seconds is given up
+([what Sentinel takes](audit-webhook.md#what-sentinel-takes)).
 
 ### 3.3 Ingestion health — knowing when we are blind
 
@@ -1191,6 +1211,21 @@ abandons its write, and the rename happens inside the mutex to eliminate the TOC
 
 Retention caps are per severity (default 500 warnings / 300 criticals / 7 days), with
 the oldest evicted first.
+
+**What storing an event costs.** Both event stores keep a linked list for each
+severity and an index of the rows an incoming event could be a repeat of (by
+fingerprint in `security`, by violation in `admission`), so adding, folding a
+repeat and evicting the oldest are the same work at 10 rows and at 10,000. The
+two lists are merged by sequence (`security`) or time (`admission`) only when a
+page asks for them. The file is the whole list as JSON, in the form v0.98.0
+reads and writes, streamed to a temporary file and renamed (`internal/eventfile`)
+by one writer at most once a second.
+
+**Handing on.** Alerts and syslog take every recorded event from a subscription
+that does not drop (`SubscribeFirstSightings`, `admission.SubscribeEvery`), and
+put it on a queue for each destination (`internal/delivery`, 4 MiB each, the
+same giving up of warnings before criticals). The stores never wait for a
+receiver.
 
 ### 7.1 The Audit Log on file, its retention and its way to syslog
 

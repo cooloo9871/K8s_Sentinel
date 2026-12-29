@@ -25,6 +25,7 @@ import (
 	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventloss"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 )
 
@@ -78,9 +79,13 @@ type Store struct {
 
 	policyLoads policyLoads
 
-	// Tetragon fan-out broadcast — single stream shared by all consumers
-	tetragonMu   sync.RWMutex
-	tetragonSubs map[chan TetragonEvent]struct{}
+	// The security events of every agent's stream, and the denials made
+	// from flows, on their way to the Security Events store.
+	tetragonQueue *securityEventQueue
+	// What that queue had to give up, by severity.
+	tetragonLost *eventloss.Counter
+	// Closed when the streams have ended and nothing more will be queued.
+	tetragonEnded chan struct{}
 
 	// Ingestion health — whether each stream is actually connected and
 	// delivering events, so a source can be shown as blind rather than falsely
@@ -173,7 +178,7 @@ type Store struct {
 // reaches by dialling pod IPs. The rest.Config is for the one thing those do
 // not carry, read by exec in the Tetragon container: see procNames.
 func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *rest.Config, templatesFile string) *Store {
-	return &Store{
+	s := &Store{
 		client:       client,
 		typed:        typed,
 		restCfg:      restCfg,
@@ -183,7 +188,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		lineage:      newContainerLineage(),
 		hostConns:    newHostConns(),
 		agentFlows:   make(chan CiliumFlow, 512),
-		tetragonSubs: make(map[chan TetragonEvent]struct{}),
+		tetragonLost: eventloss.New("security events not recorded"),
 		ciliumSubs:   make(map[chan CiliumFlow]struct{}),
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
 		openings:     make(map[string]opening),
@@ -191,47 +196,64 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		ingestion:    NewIngestionHealth(),
 		flowAgent:    newFlowTranslator(),
 	}
+	s.tetragonQueue = newSecurityEventQueue(maxQueuedBytes, func(e TetragonEvent) {
+		s.tetragonLost.Add(e.Namespace, e.Severity(), 1, "more arrived than could be stored")
+		// And on the node it came from, where the Event Sources page counts.
+		s.ingestion.AddTetragonLost(e.NodeName, 1)
+	})
+	return s
 }
 
 // Ingestion exposes the live ingestion-health tracker, which records whether
 // each stream is actually connected and delivering.
 func (s *Store) Ingestion() *IngestionHealth { return s.ingestion }
 
-// ── Tetragon fan-out ────────────────────────────────────────────────────────
+// ── Security events on their way to the store ───────────────────────────────
 
-// SubscribeTetragon returns a channel that receives Tetragon events and an
-// unsubscribe function. All subscribers share a single stream to Tetragon.
-func (s *Store) SubscribeTetragon() (<-chan TetragonEvent, func()) {
-	ch := make(chan TetragonEvent, 256)
-	s.tetragonMu.Lock()
-	s.tetragonSubs[ch] = struct{}{}
-	s.tetragonMu.Unlock()
-	return ch, func() {
-		s.tetragonMu.Lock()
-		delete(s.tetragonSubs, ch)
-		s.tetragonMu.Unlock()
-		close(ch)
-	}
+// QueueSecurityEvent hands the store-to-be an event as a stream does.
+func (s *Store) QueueSecurityEvent(e TetragonEvent) { s.tetragonQueue.push(e) }
+
+// NextSecurityEvent returns the security event that has waited longest, and
+// waits for one. It returns false when ctx has ended and none waits.
+func (s *Store) NextSecurityEvent(ctx context.Context) (TetragonEvent, bool) {
+	return s.tetragonQueue.Pop(ctx)
 }
 
-func (s *Store) broadcastTetragon(e TetragonEvent) {
-	s.tetragonMu.RLock()
-	defer s.tetragonMu.RUnlock()
-	for ch := range s.tetragonSubs {
+// LastSecurityEvents returns what still waits once the streams have ended, for
+// a store that is stopping. The streams are given a moment to end.
+func (s *Store) LastSecurityEvents() []TetragonEvent {
+	if s.tetragonEnded != nil {
 		select {
-		case ch <- e:
-		default:
-			// The one reader is the Security Events store. An event it was too
-			// busy to take is in no list, and is counted where it can be seen.
-			s.ingestion.AddTetragonLost(e.NodeName, 1)
+		case <-s.tetragonEnded:
+		case <-time.After(3 * time.Second):
 		}
 	}
+	var out []TetragonEvent
+	for {
+		e, ok := s.tetragonQueue.TryPop()
+		if !ok {
+			return out
+		}
+		out = append(out, e)
+	}
 }
 
-// StartTetragonBroadcast starts a single Tetragon event stream and fans out
-// to all subscribers. Reconnects automatically on error.
+// SecurityEventsLost is how many security events were received and could not
+// wait to be stored, since Sentinel started.
+func (s *Store) SecurityEventsLost() eventloss.Counts { return s.tetragonLost.Counts() }
+
+// SecurityEventsLostIn is SecurityEventsLost for an account limited to the
+// namespaces allowed.
+func (s *Store) SecurityEventsLostIn(allowed func(namespace string) bool) eventloss.Counts {
+	return s.tetragonLost.CountsIn(allowed)
+}
+
+// StartTetragonBroadcast starts a single Tetragon event stream and queues its
+// security events for the store. Reconnects automatically on error.
 func (s *Store) StartTetragonBroadcast(ctx context.Context) {
+	s.tetragonEnded = make(chan struct{})
 	go func() {
+		defer close(s.tetragonEnded)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -244,7 +266,7 @@ func (s *Store) StartTetragonBroadcast(ctx context.Context) {
 				}
 			}()
 			for evt := range events {
-				s.broadcastTetragon(evt)
+				s.QueueSecurityEvent(evt)
 			}
 			if ctx.Err() != nil {
 				return
@@ -767,7 +789,7 @@ func (s *Store) StartCiliumBroadcast(ctx context.Context) {
 				// shared bus so the security store, webhook alerts and syslog
 				// forwarding all pick them up without each subscribing to Cilium.
 				if evt, ok := s.SynthesizePolicyDenyEvent(ctx, f); ok {
-					s.broadcastTetragon(evt)
+					s.QueueSecurityEvent(evt)
 				}
 			}
 			if ctx.Err() != nil {

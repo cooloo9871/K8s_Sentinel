@@ -232,8 +232,10 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/events/stream", liveStream(cfg.Users, cfg.Roles, streamTetragonEvents(cfg.Store)))
 			r.Get("/api/admission-events", bounded(listAdmissionEvents(cfg.Admission)))
 			r.Get("/api/admission-events/stream", liveStream(cfg.Users, cfg.Roles, streamAdmissionEvents(cfg.Admission)))
+			r.Get("/api/admission-events/lost", lostAdmissionEvents(cfg.Admission))
 			r.Get("/api/security-events", bounded(listSecurityEvents(cfg.Security)))
 			r.Get("/api/security-events/stream", liveStream(cfg.Users, cfg.Roles, streamSecurityEvents(cfg.Security)))
+			r.Get("/api/security-events/lost", lostSecurityEvents(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))

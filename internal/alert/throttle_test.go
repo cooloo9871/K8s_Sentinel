@@ -12,11 +12,9 @@ import (
 // newTestDispatcher is the minimum needed to exercise the send path in
 // isolation, without a Store or event subscriptions.
 func newTestDispatcher() *Dispatcher {
-	return &Dispatcher{
-		client:   &http.Client{Timeout: 2 * time.Second},
-		queue:    make(chan queuedSend, sendQueueSize),
-		nextSend: make(map[string]time.Time),
-	}
+	d := NewDispatcher(nil, nil, nil)
+	d.client = &http.Client{Timeout: 2 * time.Second}
+	return d
 }
 
 func TestParseRetryAfter(t *testing.T) {
@@ -106,25 +104,6 @@ func TestDeliverSetsNextSend(t *testing.T) {
 	}
 }
 
-// A full queue drops rather than blocking the event path.
-func TestEnqueueDropsWhenFull(t *testing.T) {
-	d := &Dispatcher{queue: make(chan queuedSend, 1)}
-	d.enqueue("r", "u", []byte("a"), "security") // fills the queue
-	done := make(chan struct{})
-	go func() {
-		d.enqueue("r", "u", []byte("b"), "security") // must not block
-		close(done)
-	}()
-	select {
-	case <-done:
-	case <-time.After(time.Second):
-		t.Fatal("enqueue blocked on a full queue instead of dropping")
-	}
-	if len(d.queue) != 1 {
-		t.Errorf("queue length = %d, want 1 (second enqueue dropped)", len(d.queue))
-	}
-}
-
 // 5xx is transient like 429, so it is retried and eventually succeeds.
 func TestDeliverRetriesOn5xxThenSucceeds(t *testing.T) {
 	old := baseBackoff
@@ -198,27 +177,5 @@ func TestParseRetryAfterOverCap(t *testing.T) {
 	}
 	if d := parseRetryAfter("99999999999"); d <= maxRetryWait || d < 0 {
 		t.Errorf("parseRetryAfter(huge) = %v, want a sane value over cap", d)
-	}
-}
-
-// enqueue returning false must roll back the cooldown so the same event can be
-// retried on its next occurrence rather than being suppressed after never being
-// sent.
-func TestEnqueueFailureRollsBackCooldown(t *testing.T) {
-	d := &Dispatcher{
-		last:  map[string]time.Time{},
-		queue: make(chan queuedSend, 1),
-	}
-	d.queue <- queuedSend{url: "x"} // fill the queue so the next enqueue fails
-
-	// Simulate what dispatch does: record cooldown, try to send, roll back on drop.
-	key := "rule|fingerprint"
-	d.last[key] = time.Now()
-	if d.enqueue("r", "x", []byte("{}"), "security") {
-		t.Fatal("enqueue should have failed on a full queue")
-	}
-	d.rollbackCooldown(key)
-	if _, exists := d.last[key]; exists {
-		t.Error("cooldown was not rolled back after a dropped enqueue")
 	}
 }

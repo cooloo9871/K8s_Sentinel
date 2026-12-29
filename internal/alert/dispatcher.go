@@ -16,6 +16,7 @@ import (
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
 	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventloss"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
@@ -127,13 +128,20 @@ type queuedSend struct {
 	url  string
 	body []byte
 	kind string // "security" | "admission", for log labels
+	// What holds back a repeat of this alert, forgotten if it is not sent.
+	cooldownKey string
+	// What the rule was asked of the event, to ask it again when the alert's
+	// turn comes: the rule may not be what it was.
+	severity, namespace, policy string
+	// Whether it is given up last when too much waits.
+	critical bool
 }
 
 const (
-	// The send queue is bounded so a flood cannot grow memory without limit;
-	// once full, further alerts are dropped with a log rather than blocking the
-	// event path.
-	sendQueueSize = 256
+	// What may wait for one webhook: some thousands of alerts. A flood cannot
+	// grow memory without limit; past this, warnings are given up for
+	// criticals, and what is given up is counted against its rule.
+	maxWaitingBytes = 4 << 20
 	// On a 429 or 5xx, retry this many times, honouring Retry-After, before giving up.
 	maxSendRetries = 3
 )
@@ -146,10 +154,9 @@ var (
 	// Base wait for the linear backoff when a 429/5xx carries no Retry-After
 	// (attempt 1 waits 1×, attempt 2 waits 2×, and so on).
 	baseBackoff = time.Second
-	// Longest we will wait before a retry. Because a single sender drains the
-	// queue, this wait blocks every destination, not just this one — so a
-	// destination that asks for longer is given up on rather than stalling the
-	// whole queue for that long.
+	// Longest we will wait before a retry. The wait holds up every alert to
+	// this webhook, so one that asks for longer is given up on rather than
+	// stalling its queue for that long.
 	maxRetryWait = 30 * time.Second
 )
 
@@ -164,29 +171,76 @@ type Dispatcher struct {
 	mu       sync.Mutex
 	last     map[string]time.Time // cooldown tracking
 	client   *http.Client
-	// Event-driven alerts go through this queue to a single sender goroutine, so
-	// they are delivered one at a time and paced rather than concurrently.
-	queue chan queuedSend
-	// Per-URL earliest next send time. Read and written only by the sender
-	// goroutine, so it needs no lock.
+	// Event-driven alerts wait here, each webhook's apart from the others',
+	// and are delivered to it one at a time and paced rather than concurrently.
+	outbox *delivery.Outbox[queuedSend]
+	// The least time between two sends to one webhook: minSendInterval.
+	pace time.Duration
+	// Per-URL earliest next send time.
+	nextMu   sync.Mutex
 	nextSend map[string]time.Time
 	// Whether each rule's alerts reached its webhook.
 	health delivery.Tracker
+	// Alerts given up because too many waited, for the log.
+	notSent *eventloss.Counter
 }
 
 // Delivery reports whether a rule's alerts have been reaching its webhook.
 func (d *Dispatcher) Delivery(ruleID string) *delivery.Status { return d.health.Get(ruleID) }
 
 func NewDispatcher(store *Store, events *security.Store, admStore *admission.Store) *Dispatcher {
-	return &Dispatcher{
+	d := &Dispatcher{
 		store:    store,
 		events:   events,
 		admStore: admStore,
 		last:     make(map[string]time.Time),
 		client:   &http.Client{Timeout: 10 * time.Second},
-		queue:    make(chan queuedSend, sendQueueSize),
+		pace:     minSendInterval,
 		nextSend: make(map[string]time.Time),
+		notSent:  eventloss.New("alerts not sent"),
 	}
+	d.outbox = newOutbox(d, maxWaitingBytes)
+	return d
+}
+
+func newOutbox(d *Dispatcher, max int) *delivery.Outbox[queuedSend] {
+	return delivery.NewOutbox(max, func(ctx context.Context, _ string, q queuedSend) {
+		// Asked when its turn has come, not when it joined the queue: at one a
+		// second that can be an hour later. And again after the wait for the
+		// webhook, which the rule may have left meanwhile.
+		if d.stillWanted(q) && d.turn(ctx, q.url) && d.stillWanted(q) {
+			d.deliver(ctx, q)
+		}
+	})
+}
+
+// stillWanted reports whether an alert that waited for a webhook is to be sent
+// to it now. A rule deleted or disabled since sends nothing more, and one that
+// was changed sends what it would send as it is now: the alert is dropped
+// otherwise. A rule that names another webhook now has the alert moved to
+// that one's queue, behind those moved before it, and nothing more goes to
+// the one it left.
+func (d *Dispatcher) stillWanted(q queuedSend) bool {
+	rule, ok := d.store.Get(q.id)
+	if !ok || !rule.Enabled || !rule.MatchesEventType(q.kind) || !rule.Matches(q.severity, q.namespace, q.policy) {
+		d.rollbackCooldown(q.cooldownKey)
+		return false
+	}
+	if rule.WebhookURL != q.url {
+		q.url = rule.WebhookURL
+		d.enqueue(q)
+		return false
+	}
+	return true
+}
+
+// turn waits until a webhook may be sent its next alert, and is false when ctx
+// ended first.
+func (d *Dispatcher) turn(ctx context.Context, url string) bool {
+	d.nextMu.Lock()
+	wait := time.Until(d.nextSend[url])
+	d.nextMu.Unlock()
+	return wait <= 0 || sleepCtx(ctx, wait)
 }
 
 // purgeCooldowns removes expired cooldown entries to prevent unbounded map growth.
@@ -209,44 +263,46 @@ func (d *Dispatcher) purgeCooldowns(rules []AlertRule) {
 
 // Run consumes Tetragon events from the shared broadcast and dispatches alerts.
 func (d *Dispatcher) Run(ctx context.Context) {
-	go d.sender(ctx)
+	d.outbox.Start(ctx)
 	go d.runAdmission(ctx)
 	go d.runTetragon(ctx)
 }
 
-// enqueue hands a delivery to the sender, returning false (with a log) when the
-// queue is full rather than blocking the event path or growing memory. The
-// caller uses the result to avoid recording a cooldown for an alert that was
-// never actually queued.
-func (d *Dispatcher) enqueue(id, url string, body []byte, kind string) bool {
-	select {
-	case d.queue <- queuedSend{id: id, url: url, body: body, kind: kind}:
-		return true
-	default:
-		log.Printf("alert-dispatcher: send queue full, dropping %s alert to %q", kind, RedactURL(url))
-		d.health.Failed(id, "More alerts than could be sent: the send queue was full")
-		return false
+// enqueue hands a delivery to its webhook's queue and returns at once, so that
+// neither the event path nor memory waits on a webhook. It returns false when
+// this alert was not taken, for want of room. A warning that waited may be
+// given up for a critical instead. Either way the alert given up is counted
+// against its rule, and its cooldown forgotten: the alert never went out, so
+// the next occurrence is not a repeat of it.
+func (d *Dispatcher) enqueue(q queuedSend) bool {
+	taken := true
+	for _, lost := range d.outbox.Put(q.url, q, q.critical, len(q.body)+len(q.url)+256) {
+		severity := "warning"
+		if lost.cooldownKey == q.cooldownKey {
+			taken = false
+			if q.critical {
+				severity = "critical"
+			}
+		}
+		d.notSent.Add("", severity, 1, "more waited for a webhook than there is room for")
+		d.health.Failed(lost.id, "More alerts than could be sent: the send queue was full")
+		d.rollbackCooldown(lost.cooldownKey)
 	}
+	return taken
 }
 
-// sender is the single goroutine that delivers queued webhooks, so alerts go out
-// one at a time and paced rather than in a concurrent burst that trips rate limits.
-func (d *Dispatcher) sender(ctx context.Context) {
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case q := <-d.queue:
-			d.deliver(ctx, q)
-		}
-	}
+// sendAfter sets the earliest time of the next send to a webhook.
+func (d *Dispatcher) sendAfter(url string, t time.Time) {
+	d.nextMu.Lock()
+	d.nextSend[url] = t
+	d.nextMu.Unlock()
 }
 
 // deliver paces one webhook to minSendInterval and honours a 429 Retry-After
 // with bounded backoff, giving up (with a log) after maxSendRetries so a stuck
-// destination cannot block the queue forever.
+// destination cannot block its queue forever.
 func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
-	if wait := time.Until(d.nextSend[q.url]); wait > 0 && !sleepCtx(ctx, wait) {
+	if !d.turn(ctx, q.url) {
 		return
 	}
 	for attempt := 0; ; attempt++ {
@@ -260,7 +316,7 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 				err = ue.Err
 			}
 			d.health.Failed(q.id, err.Error())
-			d.nextSend[q.url] = time.Now().Add(minSendInterval)
+			d.sendAfter(q.url, time.Now().Add(d.pace))
 			return
 		}
 		status := resp.StatusCode
@@ -278,7 +334,7 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 			if retryAfter > maxRetryWait {
 				log.Printf("alert-dispatcher: %s POST %q asked to wait %v (over %v cap), giving up", q.kind, RedactURL(q.url), retryAfter, maxRetryWait)
 				d.health.Failed(q.id, fmt.Sprintf("The webhook answered %d and asked to wait %v", status, retryAfter))
-				d.nextSend[q.url] = time.Now().Add(minSendInterval)
+				d.sendAfter(q.url, time.Now().Add(d.pace))
 				return
 			}
 			wait := retryAfter
@@ -300,7 +356,7 @@ func (d *Dispatcher) deliver(ctx context.Context, q queuedSend) {
 		} else {
 			d.health.Delivered(q.id)
 		}
-		d.nextSend[q.url] = time.Now().Add(minSendInterval)
+		d.sendAfter(q.url, time.Now().Add(d.pace))
 		return
 	}
 }
@@ -361,7 +417,7 @@ func (d *Dispatcher) runTetragon(ctx context.Context) {
 }
 
 func (d *Dispatcher) runAdmission(ctx context.Context) {
-	ch, unsub := d.admStore.Subscribe()
+	ch, unsub := d.admStore.SubscribeEvery()
 	defer unsub()
 	ticker := time.NewTicker(10 * time.Minute)
 	defer ticker.Stop()
@@ -405,13 +461,11 @@ func (d *Dispatcher) dispatchAdmission(evt admission.Event) {
 		if skip {
 			continue
 		}
-		if !d.postAdmission(rule, evt, severity) {
-			d.rollbackCooldown(key)
-		}
+		d.postAdmission(rule, evt, severity, key)
 	}
 }
 
-func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity string) bool {
+func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity, cooldownKey string) {
 	lines := []string{
 		fmt.Sprintf("*[%s]* %s", strings.ToUpper(severity), rule.Name),
 		"*Rule:* Admission Event",
@@ -470,14 +524,17 @@ func (d *Dispatcher) postAdmission(rule AlertRule, evt admission.Event, severity
 	}
 	body, err := json.Marshal(payload)
 	if err != nil {
-		return false
+		d.rollbackCooldown(cooldownKey)
+		return
 	}
-	return d.enqueue(rule.ID, rule.WebhookURL, body, "admission")
+	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "admission", cooldownKey: cooldownKey,
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName, critical: severity != "warning"})
 }
 
 // rollbackCooldown forgets a cooldown entry recorded for an alert that was not
-// actually queued, so the next occurrence can try again rather than being
-// suppressed for the whole cooldown after never having been sent.
+// queued or was given up while it waited, so the next occurrence can try again
+// rather than being suppressed for the whole cooldown after never having been
+// sent.
 func (d *Dispatcher) rollbackCooldown(key string) {
 	d.mu.Lock()
 	delete(d.last, key)
@@ -507,13 +564,11 @@ func (d *Dispatcher) dispatch(evt k8s.TetragonEvent) {
 		if skip {
 			continue
 		}
-		if !d.post(rule, evt, severity) {
-			d.rollbackCooldown(key)
-		}
+		d.post(rule, evt, severity, key)
 	}
 }
 
-func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity string) bool {
+func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, cooldownKey string) {
 	payload := WebhookPayload{
 		RuleName:   rule.Name,
 		Severity:   severity,
@@ -536,9 +591,11 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity string
 	body, err := json.Marshal(payload)
 	if err != nil {
 		log.Printf("alert-dispatcher: marshal error: %v", err)
-		return false
+		d.rollbackCooldown(cooldownKey)
+		return
 	}
-	return d.enqueue(rule.ID, rule.WebhookURL, body, "security")
+	d.enqueue(queuedSend{id: rule.ID, url: rule.WebhookURL, body: body, kind: "security", cooldownKey: cooldownKey,
+		severity: severity, namespace: evt.Namespace, policy: evt.PolicyName, critical: severity == "critical"})
 }
 
 // SendTest posts a sample payload to the given URL for validation.

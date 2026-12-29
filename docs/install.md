@@ -741,7 +741,9 @@ volumes:
 The requests are what Sentinel uses as installed: 45 MiB idle and up to 80 MiB in use, on a cluster of 1000 pods, and a fifth of a core. The limits are for the [Event Retention](features.md#settings) numbers at their maximum:
 
 - **Memory.** With every list full of ordinary events (about 500 bytes each) Sentinel was measured at 180 MiB. With every list full of the largest events the API server and Tetragon send (about 5 KiB each: an admission policy whose `messageExpression` gives its 5120 bytes, a file path of 4000) at 410 MiB; under a limit of 256Mi that had the Pod killed for its memory again and again (`CrashLoopBackOff`), on an `emptyDir` as on a PersistentVolume, until the events file was removed.
-- **CPU.** A new event costs work in proportion to the list it joins. With the lists full, 200 new events a second take more than one core: under 500m nearly half of them were dropped (the status page counts them as lost), and reading the Network Topology of 7 days took 12 seconds against 5.
+
+  **An installation still on 500m and 256Mi** (the limits up to v0.98.0; upgrading the image alone does not change them) is safe at the default retention and not at the largest: with 5000 events of each severity and large events (8 KB) in the lists, 256Mi had the Pod killed by a single read of the Events page. Use the shipped 512Mi: apply `deploy/sentinel.yaml` again, or set the limit on the Deployment. A Pod killed this way says nothing of the events it lost on the Events pages; see [Security Events](features.md#security-events).
+- **CPU.** Storing an event costs the same whatever the lists hold: with the lists full, 1000 new events a second took about a third of a core and none was lost, under 500m as well. The limit is for what else is asked of Sentinel at the same time: under 500m the Events pages then answered in about 0.1 seconds against 0.04, and reading the Network Topology of 7 days took 12 seconds against 5.
 
 ---
 
