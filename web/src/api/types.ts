@@ -34,6 +34,8 @@ export interface PolicyRecord {
   unconditional?: boolean
   /** Why Tetragon is not applying the policy, when it failed to load it. */
   inactive?: string
+  /** Whether Tetragon loaded it is not known yet. Shown as nothing. */
+  pending?: boolean
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */

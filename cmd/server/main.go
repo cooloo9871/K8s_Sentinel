@@ -70,6 +70,7 @@ func main() {
 	data := func(name string) string { return dataDir + "/" + name }
 
 	store := k8sclient.NewStore(dynClient, typedClient, restCfg, data("templates.json"))
+	store.KeepPolicyLoads(ctx)
 	store.StartDiscoveryLoop(ctx)
 	store.StartImageLockLoop(ctx)
 	// Single Tetragon stream — the security store reads it, and the alert and
