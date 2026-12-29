@@ -585,6 +585,54 @@ func TestAPolicyBackInTheListIsNotProofByItself(t *testing.T) {
 	readFor(t, s, 6*policyLoadSettle, b, stored("a", 2), stored("b", 3))
 }
 
+// An agent reads a policy before it drops it from its list, and waits in
+// between for a lock that the work on a policy of the other kind can hold for
+// seconds. An answer that waited behind the same lock lists the old id
+// although the policy was read long before it was asked.
+//
+//	0.0  cluster-wide q is changed: the agent holds the lock until 2.4
+//	0.1  p is saved broken, generation 2: the agent reads it and waits
+//	0.5  p is mended, generation 3: Sentinel sees it at 0.6
+//	1.6  asked; answered at 2.4 with p under its old id
+//	2.4  p is dropped and added as generation 2, which fails
+//	3.4  asked: p under a new id, failed
+func TestANewIdAfterOneAnswerWithTheOldOneIsNotProof(t *testing.T) {
+	t0 := time.Now()
+	at := func(s float64) time.Time { return t0.Add(time.Duration(s * float64(time.Second))) }
+	l := &policyLoads{agents: map[string]*agentLoads{"a": {}}, last: &policyRound{agents: []string{"a"}}}
+	hear := func(s float64, q, p *tetragon.TracingPolicyStatus) {
+		l.agents["a"].hear([]*tetragon.TracingPolicyStatus{q, p}, at(s), l.seen)
+	}
+	q := func(id uint64, state tetragon.TracingPolicyState) *tetragon.TracingPolicyStatus {
+		return &tetragon.TracingPolicyStatus{Name: "q", Id: id, State: state}
+	}
+	records := func(qGeneration, pGeneration int64) []PolicyRecord {
+		return []PolicyRecord{{Name: "q", UID: "uid-q", Generation: qGeneration}, stored("p", pGeneration)}
+	}
+	l.see(records(1, 1), at(-60))
+	for _, s := range []float64{-50, -30, -20} {
+		hear(s, q(1, tpEnabled), loaded("p", 5, tpEnabled, ""))
+	}
+	if inactive, pending := l.state("shop/p"); inactive != "" || pending {
+		t.Fatalf("before: inactive %q, pending %v", inactive, pending)
+	}
+
+	l.see(records(2, 3), at(0.6))
+	hear(1.6, q(2, tpLoading), loaded("p", 5, tpEnabled, ""))
+	hear(3.4, q(2, tpLoading), loaded("p", 6, tpFailed, "generation 2"))
+	if inactive, pending := l.state("shop/p"); inactive != "" || !pending {
+		t.Fatalf("the mended p: inactive %q, pending %v, from a version the agent read before it was asked", inactive, pending)
+	}
+
+	// The agent now takes generation 3. Asked twice with the id of generation
+	// 2 before, it read p after the first of the two.
+	hear(4.9, q(2, tpEnabled), loaded("p", 6, tpFailed, "generation 2"))
+	hear(6.0, q(2, tpEnabled), loaded("p", 7, tpFailed, "generation 3"))
+	if inactive, _ := l.state("shop/p"); inactive != "generation 3" {
+		t.Errorf("p under a new id after two answers with the old one: inactive %q", inactive)
+	}
+}
+
 // Pending is what is not known: an agent still loading the policy, or one
 // that does not list it yet. A failure on one node is known whatever the
 // others are doing.

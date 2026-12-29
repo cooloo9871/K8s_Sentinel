@@ -86,6 +86,7 @@ type agentPolicy struct {
 	err    string
 	listed bool      // in the agent's last answer
 	seen   time.Time // when the agent was asked for the last answer that listed it
+	before time.Time // and for the one before that, with the same id
 	// since is the proof: whatever the agent had heard of this policy by
 	// then is in what it lists. Zero when there is none.
 	since time.Time
@@ -161,7 +162,13 @@ func (s *Store) askAgents(ctx context.Context) (answers []agentAnswer, ok bool) 
 // moment:
 //
 //   - A new id for a policy, after an id that the agent still listed when it
-//     was asked at that moment: it read the policy after that.
+//     was asked at that moment and when it was asked again: it read the
+//     policy after that moment. One answer with the old id is not enough. The
+//     agent reads the policy first and drops it from its list second, under
+//     a lock that the work on a policy of the other kind can hold for
+//     seconds, and an answer waits behind that lock too: it can list the old
+//     id long after the policy was read. But the agent drops the policy as
+//     soon as the lock is free, so no later answer lists the old id.
 //   - The same answer twice, with no policy in it loading: the agent did
 //     nothing between the two, so it had no work waiting at the first, and
 //     everything it lists is as new as that. Not while it may be unloading
@@ -188,10 +195,10 @@ func (a *agentLoads) hear(answer []*tetragon.TracingPolicyStatus, asked time.Tim
 		now := agentPolicy{id: p.GetId(), state: p.GetState(), err: p.GetError(), listed: true, seen: asked}
 		switch was, had := a.policies[key]; {
 		case had && was.id == now.id:
-			now.since = was.since
+			now.since, now.before = was.since, was.seen
 			same = same && was.listed && was.state == now.state
 		case had:
-			now.since = was.seen
+			now.since = was.before
 			same = false
 			if k := kind(key); was.since.After(turn[k]) {
 				turn[k] = was.since

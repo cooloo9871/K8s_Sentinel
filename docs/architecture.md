@@ -862,8 +862,14 @@ it first saw each policy as it is (its UID and generation), gives the agents
 one second to hear of it, and after that takes three things as proof:
 
 - **A new id.** The agent lists the policy under an id other than the one it
-  still listed when it was asked after that second. It read the policy after
-  it was asked, so what it loaded is the stored version.
+  still listed when it was asked after that second and when it was asked
+  again. It read the policy after the first of the two, so what it loaded is
+  the stored version. One answer with the old id is not enough: the agent
+  reads the policy first and drops it second, under a lock that the work on a
+  policy of the other kind can hold for seconds, and an answer waits behind
+  that lock too, so it can list the old id long after the policy was read.
+  The agent drops the policy as soon as the lock is free, so no later answer
+  lists the old id.
 - **Nothing to do.** The agent gives the same answer twice, the first asked
   after that second, with no policy in it loading. It did nothing between the
   two, so no change was waiting, and what it lists is the stored version. An
@@ -874,8 +880,9 @@ one second to hear of it, and after that takes three things as proof:
 - **A later turn taken.** The agent lists another policy of the same kind
   (cluster-wide, or of a namespace) under a new id, in place of one that was
   itself proven after that second. An agent takes the changes of a kind one at
-  a time in the order they were made (controller-runtime's queue, one worker),
-  so this policy's turn came first. This is what tells a state while something
+  a time in the order they were made (one worker; controller-runtime's
+  priority queue, first in first out for everything but the agent's first
+  list of policies), so this policy's turn came first. This is what tells a state while something
   keeps the agents busy and they are never seen idle.
 
 A policy that comes back into an agent's list is no proof by itself, since the
@@ -884,7 +891,9 @@ agent read it before it dropped it.
 What this rests on: an agent hears of a change within a second of Sentinel
 seeing it, the unloading of a policy takes less than 10 seconds, and
 an agent takes the changes of one kind in order. An agent that does otherwise
-could still be believed about an older version. Until one of the three is
+could still be believed about an older version: one whose watch is broken for
+longer than that second, as over a restart of the API server, has nothing to
+do, says the same twice, and is believed about a version it has not heard of. Until one of the three is
 seen the policy stays pending, however long that is.
 
 A policy is marked (`inactive`) when an agent that is believed reports
