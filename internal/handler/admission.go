@@ -242,6 +242,14 @@ func listAdmissionEvents(store *admission.Store) http.HandlerFunc {
 	}
 }
 
+// lostAdmissionEvents answers how many audit events were sent to Sentinel and
+// refused, since it started.
+func lostAdmissionEvents(store *admission.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, store.Lost())
+	}
+}
+
 func streamAdmissionEvents(store *admission.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

@@ -5,12 +5,22 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
 
 func listSecurityEvents(store *security.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, inScope(scopeOf(r), store.List(), func(e security.Event) string { return e.Namespace }))
+	}
+}
+
+// lostSecurityEvents answers how many security events were received and are in
+// no list, since Sentinel started. The count is of the whole cluster, and is
+// all an account limited to some namespaces is told of the others.
+func lostSecurityEvents(store *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, store.SecurityEventsLost())
 	}
 }
 

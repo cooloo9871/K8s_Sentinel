@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/eventfile"
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventloss"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -132,6 +133,8 @@ type Store struct {
 	flushWG sync.WaitGroup
 	// One write of the file at a time: the writer's, or Flush's.
 	writeMu sync.Mutex
+	// Audit events that were sent here and are in no list.
+	lost *eventloss.Counter
 }
 
 func NewStore(path string) *Store {
@@ -143,6 +146,7 @@ func NewStore(path string) *Store {
 		subs:      make(map[chan Event]struct{}),
 		path:      path,
 		cfg:       DefaultRetentionConfig(),
+		lost:      eventloss.New("admission events"),
 	}
 	s.load()
 	return s
@@ -322,6 +326,14 @@ func (s *Store) write() {
 func (s *Store) Flush() {
 	s.write()
 }
+
+// Refused records n audit events that were sent here and could not be taken,
+// and why. Whether they were refusals or warnings is not known: they were not
+// read.
+func (s *Store) Refused(n uint64, why string) { s.lost.Add("", n, why) }
+
+// Lost is how many audit events were refused, since Sentinel started.
+func (s *Store) Lost() eventloss.Counts { return s.lost.Counts() }
 
 // Subscribe returns a per-subscriber channel and an unsubscribe function.
 func (s *Store) Subscribe() (<-chan Event, func()) {

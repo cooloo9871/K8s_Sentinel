@@ -534,6 +534,21 @@ export interface SecurityRetention {
   ttlDays: number
 }
 
+// Events of a list that were received and could not be recorded, since
+// Sentinel started. `other` are those that could not be read.
+export interface LostEvents {
+  critical: number
+  warning: number
+  other: number
+  since?: string
+  lastAt?: string
+}
+
+export const lostEventsApi = {
+  get: (list: 'security' | 'admission'): Promise<LostEvents> =>
+    api.get(`/${list}-events/lost`).then((r) => r.data),
+}
+
 export const securityRetentionApi = {
   get: (): Promise<SecurityRetention> =>
     api.get('/security-events/retention').then((r) => r.data),
