@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"time"
 
@@ -154,8 +155,10 @@ func (s *Store) askAgents(ctx context.Context) (answers []agentAnswer, ok bool) 
 // what it proves. Tetragon v1.8.0 takes a change of a policy by reading the
 // policy as it is at that moment, dropping it from its list, unloading it, and
 // adding it again under a new id; while it builds the sensors it answers
-// nothing, and then lists the policy as loading. Two things are proof that
-// what an agent lists is no older than what it had heard by some moment:
+// nothing, and then lists the policy as loading. It takes the changes of one
+// kind of policy one at a time, in the order they were made. Three things are
+// proof that what an agent lists is no older than what it had heard by some
+// moment:
 //
 //   - A new id for a policy, after an id that the agent still listed when it
 //     was asked at that moment: it read the policy after that.
@@ -163,9 +166,22 @@ func (s *Store) askAgents(ctx context.Context) (answers []agentAnswer, ok bool) 
 //     loading: the agent did nothing between the two, so it had no work
 //     waiting at the first, and everything it lists is as new as that. Not
 //     while it may be unloading a deleted policy, which no answer shows.
+//   - A new id for another policy of the same kind, in place of one that was
+//     itself proven as of that moment: that policy had no turn waiting then,
+//     so the turn the agent has now taken was asked for later, and every turn
+//     asked for by that moment came before it.
 func (a *agentLoads) hear(answer []*tetragon.TracingPolicyStatus, asked time.Time, stored map[string]seenPolicy) {
 	first := a.asked.IsZero()
 	same, idle := !first, true
+	// By kind (cluster-wide or of a namespace): the latest moment as of which
+	// a policy that has now been taken again was proven.
+	var turn [2]time.Time
+	kind := func(key string) int {
+		if strings.HasPrefix(key, "/") {
+			return 0
+		}
+		return 1
+	}
 	policies := make(map[string]agentPolicy, len(answer))
 	for _, p := range answer {
 		key := p.GetNamespace() + "/" + p.GetName()
@@ -177,6 +193,9 @@ func (a *agentLoads) hear(answer []*tetragon.TracingPolicyStatus, asked time.Tim
 		case had:
 			now.since = was.seen
 			same = false
+			if k := kind(key); was.since.After(turn[k]) {
+				turn[k] = was.since
+			}
 		default:
 			same = false
 		}
@@ -203,12 +222,14 @@ func (a *agentLoads) hear(answer []*tetragon.TracingPolicyStatus, asked time.Tim
 	if first {
 		a.lost = asked
 	}
-	if same && idle && !a.asked.Before(a.lost.Add(policyLoadUnload)) {
-		for key, p := range policies {
-			if p.since.Before(a.asked) {
-				p.since = a.asked
-				policies[key] = p
-			}
+	for key, p := range policies {
+		proven := turn[kind(key)]
+		if same && idle && !a.asked.Before(a.lost.Add(policyLoadUnload)) {
+			proven = a.asked
+		}
+		if p.listed && p.since.Before(proven) {
+			p.since = proven
+			policies[key] = p
 		}
 	}
 	a.asked, a.policies = asked, policies

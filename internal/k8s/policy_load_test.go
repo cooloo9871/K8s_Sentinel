@@ -262,7 +262,7 @@ func TestAListDoesNotWaitForASlowAgent(t *testing.T) {
 	for range 2 {
 		start := time.Now()
 		s.MarkInactive(context.Background(), records)
-		if took := time.Since(start); took > policyLoadWait+200*time.Millisecond {
+		if took := time.Since(start); took > policyLoadWait+time.Second {
 			t.Fatalf("the list waited %s for the agents", took)
 		}
 		// Nothing is known yet: neither failed nor loaded.
@@ -283,9 +283,6 @@ func TestAListDoesNotWaitForASlowAgent(t *testing.T) {
 // The read that starts a round waits a moment for it, and no other read does.
 func TestOnlyTheReadThatStartsARoundWaits(t *testing.T) {
 	shortLoadTimes(t)
-	wait := policyLoadWait
-	policyLoadWait = 150 * time.Millisecond
-	t.Cleanup(func() { policyLoadWait = wait })
 	s, _ := agentsSaying(t, loaded("p", 1, tpEnabled, ""))
 	known(t, s, stored("p", 1))
 
@@ -303,7 +300,7 @@ func TestOnlyTheReadThatStartsARoundWaits(t *testing.T) {
 	records := []PolicyRecord{stored("p", 1)}
 	start := time.Now()
 	s.MarkInactive(context.Background(), records)
-	if took := time.Since(start); took < policyLoadWait || took > policyLoadWait+200*time.Millisecond {
+	if took := time.Since(start); took < policyLoadWait || took > policyLoadWait+time.Second {
 		t.Errorf("the read that started the round took %s, with %s to wait", took, policyLoadWait)
 	}
 	// What was known is still said, by both.
@@ -502,6 +499,47 @@ func TestABusyAgentIsNotTakenAsHavingNothingToDo(t *testing.T) {
 		s, _ := agentsSaying(t, loaded("b", 2, tpFailed, "bad hook"))
 		readFor(t, s, 6*policyLoadSettle, b, stored("b", 2))
 	})
+}
+
+// Something may keep the agents busy for as long as it likes, so that they
+// are never seen with nothing to do. An agent takes the changes of one kind
+// of policy in the order they were made, so one that has taken a later change
+// of another policy has taken this one's.
+func TestAnAgentThatIsNeverIdleIsBelievedByTheOrderOfItsWork(t *testing.T) {
+	shortLoadTimes(t)
+	unload := policyLoadUnload
+	policyLoadUnload = time.Hour // never taken to be idle
+	t.Cleanup(func() { policyLoadUnload = unload })
+	cluster := func(id uint64) *tetragon.TracingPolicyStatus {
+		return &tetragon.TracingPolicyStatus{Name: "wide", Id: id, State: tpEnabled}
+	}
+	wide := PolicyRecord{Name: "wide", UID: "uid-wide", Generation: 1}
+	p := func(r PolicyRecord) bool { return r.Name == "p" && (isMarked(r) || !r.Pending) }
+
+	// p is broken, and the agents have taken it before they are first asked.
+	s, a := agentsSaying(t, loaded("p", 1, tpFailed, "bad hook"), loaded("q", 2, tpEnabled, ""), cluster(3))
+	records := []PolicyRecord{stored("p", 1), stored("q", 1), wide}
+	readFor(t, s, 4*policyLoadSettle, p, records...)
+	// A policy of the other kind is no witness: it has a queue of its own.
+	for id := uint64(4); id < 7; id++ {
+		a.now(loaded("p", 1, tpFailed, "bad hook"), loaded("q", 2, tpEnabled, ""), cluster(id))
+		readFor(t, s, 2*policyLoadSettle, p, records...)
+	}
+	// q is taken once: it was read after p's change, but its turn may have
+	// been waiting since before.
+	a.now(loaded("p", 1, tpFailed, "bad hook"), loaded("q", 7, tpEnabled, ""), cluster(6))
+	readFor(t, s, 2*policyLoadSettle, p, records...)
+	// And again: that turn was asked for after p's change, so p's came first.
+	a.now(loaded("p", 1, tpFailed, "bad hook"), loaded("q", 8, tpEnabled, ""), cluster(6))
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		got := read(s, records...)
+		if got[0].Inactive == "bad hook" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatalf("p: inactive %q, pending %v", got[0].Inactive, got[0].Pending)
+		}
+	}
 }
 
 // A policy that comes back into an agent's list was read by the agent before

@@ -859,7 +859,7 @@ reading the policy as it is at that moment, dropping it from its list,
 unloading it, and adding it again under a new id; it answers nothing while it
 builds the sensors, and then lists the policy as loading. Sentinel notes when
 it first saw each policy as it is (its UID and generation), gives the agents
-one second to hear of it, and after that takes two things as proof:
+one second to hear of it, and after that takes three things as proof:
 
 - **A new id.** The agent lists the policy under an id other than the one it
   still listed when it was asked after that second. It read the policy after
@@ -871,12 +871,21 @@ one second to hear of it, and after that takes two things as proof:
   it stops listing a policy, or after Sentinel first hears from it: it unloads
   a deleted policy outside its list, which no answer shows.
 
+- **A later turn taken.** The agent lists another policy of the same kind
+  (cluster-wide, or of a namespace) under a new id, in place of one that was
+  itself proven after that second. An agent takes the changes of a kind one at
+  a time in the order they were made (controller-runtime's queue, one worker),
+  so this policy's turn came first. This is what tells a state while something
+  keeps the agents busy and they are never seen idle.
+
 A policy that comes back into an agent's list is no proof by itself, since the
 agent read it before it dropped it.
 
 What this rests on: an agent hears of a change within a second of Sentinel
-seeing it, and the unloading of a deleted policy takes less than 10 seconds.
-An agent slower than that could still be believed about an older version.
+seeing it, the unloading of a deleted policy takes less than 10 seconds, and
+an agent takes the changes of one kind in order. An agent that does otherwise
+could still be believed about an older version. Until one of the three is
+seen the policy stays pending, however long that is.
 
 A policy is marked (`inactive`) when an agent that is believed reports
 `LOAD_ERROR` or `ERROR` for it. One whose state is not known is `pending`: an
