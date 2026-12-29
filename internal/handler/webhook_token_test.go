@@ -2,6 +2,7 @@ package handler
 
 import (
 	"bytes"
+	"context"
 	"io"
 	"log"
 	"net/http"
@@ -11,6 +12,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/go-chi/chi/v5/middleware"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
@@ -302,8 +305,98 @@ func TestAuditWebhookTellsEventSourcesOfEveryBatchAndEveryRefusal(t *testing.T) 
 	if got := state(); got != "receiving" {
 		t.Errorf("after a batch without a violation: state = %q, want receiving", got)
 	}
+	// A refusal is told as well: it shows as a time, and as the state only
+	// when nothing gets in (the rules are the health's own).
 	postWebhookPath(h, webhookPath+"/wrong", "")
-	if got := state(); got != "refused" {
-		t.Errorf("after a refused post: state = %q, want refused", got)
+	refused := ""
+	for _, s := range health.Snapshot() {
+		if s.Kind == "audit-webhook" {
+			refused = s.LastRefusedAt
+		}
+	}
+	if refused == "" {
+		t.Error("after a refused post: no time of it on the source")
+	}
+}
+
+// A batch that is told to come again for want of room is the API server
+// sending all the same.
+func TestABatchToldToComeAgainCountsAsReceived(t *testing.T) {
+	setAuditRoom(t, 1<<20, 10*time.Millisecond)
+	auditRoom.take(context.Background(), 1<<20, 0)
+	t.Cleanup(func() { auditRoom.give(1 << 20) })
+	health := k8s.NewIngestionHealth()
+	h := New(Config{Admission: admission.NewStore(""), AuditWebhookToken: "s3cret", Ingestion: health})
+	if w := postBatch(h, webhookPath+"/s3cret", "", refusedByPolicy); w.Code != http.StatusTooManyRequests {
+		t.Fatalf("status = %d, want 429", w.Code)
+	}
+	for _, s := range health.Snapshot() {
+		if s.Kind == "audit-webhook" && s.State != "receiving" {
+			t.Errorf("state = %q, want receiving", s.State)
+		}
+	}
+}
+
+// AUDIT_WEBHOOK_TOKEN is trimmed as the file is: one of spaces is no token,
+// and a post that ends in spaces is not let in by it.
+func TestAnEnvironmentTokenOfSpacesIsNoToken(t *testing.T) {
+	store := admission.NewStore("")
+	h := New(Config{Admission: store, AuditWebhookToken: "  "})
+	for _, path := range []string{webhookPath, webhookPath + "/", webhookPath + "/%20%20", webhookPath + "/%20"} {
+		if w := postBatch(h, path, "", refusedByPolicy); w.Code != http.StatusUnauthorized {
+			t.Errorf("POST %s: status = %d, want 401", path, w.Code)
+		}
+	}
+	if n := len(store.List()); n != 0 {
+		t.Errorf("%d events stored", n)
+	}
+	h = New(Config{Admission: store, AuditWebhookToken: " s3cret\n"})
+	if w := postBatch(h, webhookPath+"/s3cret", "", refusedByPolicy); w.Code != http.StatusOK {
+		t.Errorf("a token set with a newline after it: status = %d, want 200", w.Code)
+	}
+}
+
+// No access-log line carries the token, wherever in the URL it was sent: a
+// webhook address mistyped before the token is not this route, and is logged
+// like any request that is not found.
+func TestNoAccessLogLineCarriesTheToken(t *testing.T) {
+	file := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(file, []byte("f1le+t0k/en=\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	was := middleware.DefaultLogger
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(&out, "", 0), NoColor: true})
+	defer func() { middleware.DefaultLogger = was }()
+	h := New(Config{Admission: admission.NewStore(""), AuditWebhookToken: "s3cret-env", AuditWebhookTokenFile: file})
+	for _, target := range []string{
+		"/api/admission-events/webhook/s3cret-env?timeout=30s",
+		"/api/admission-event/webhook/s3cret-env?timeout=30s",
+		"/api/admission-events/webhok/s3cret-env",
+		"/API/admission-events/webhook/s3cret-env",
+		"/api/admission-events/webhook?token=s3cret-env&timeout=30s",
+		"/api/admission-events/webhook?token=guess",
+		"/api/admission-events?token=s3cret-env",
+		"/api/admission-event/webhook/f1le+t0k/en=",
+		"/api/admission-event/webhook/f1le%2Bt0k%2Fen%3D",
+		"/api/admission-events/webhook?token=f1le%2Bt0k%2Fen%3D",
+		"/s3cret-env/s3cret-env",
+	} {
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, target, strings.NewReader("{}")))
+	}
+	logged := out.String()
+	if n := strings.Count(logged, "\n"); n < 11 {
+		t.Fatalf("%d access-log lines for 11 requests:\n%s", n, logged)
+	}
+	for _, secret := range []string{"s3cret-env", "f1le+t0k/en=", "f1le%2Bt0k%2Fen%3D", "t0k", "guess"} {
+		if strings.Contains(logged, secret) {
+			t.Errorf("the access log carries %q:\n%s", secret, logged)
+		}
+	}
+	// What was asked for is still told.
+	for _, want := range []string{"/api/admission-event/webhook/", "/api/admission-events/webhook ", "/api/admission-events/webhok/"} {
+		if !strings.Contains(logged, want) {
+			t.Errorf("the access log does not say %q:\n%s", want, logged)
+		}
 	}
 }

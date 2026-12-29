@@ -88,6 +88,8 @@ func New(cfg Config) http.Handler {
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
 	// Before the access logger, so the token never reaches the log.
 	r.Use(liftWebhookToken)
+	webhookTokens := auditWebhookTokens(cfg.AuditWebhookToken, cfg.AuditWebhookTokenFile)
+	r.Use(hideWebhookTokens(webhookTokens))
 	r.Use(unreadBodies)
 	r.Use(securityHeaders)
 	r.Use(middleware.Logger)
@@ -99,7 +101,7 @@ func New(cfg Config) http.Handler {
 	if cfg.Ingestion == nil && cfg.Store != nil {
 		cfg.Ingestion = cfg.Store.Ingestion()
 	}
-	r.Post(webhookPath, auditWebhook(cfg.Admission, auditWebhookTokens(cfg.AuditWebhookToken, cfg.AuditWebhookTokenFile), cfg.Ingestion))
+	r.Post(webhookPath, auditWebhook(cfg.Admission, webhookTokens, cfg.Ingestion))
 
 	// Public auth
 	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, directories, cfg.Secret, loginLimiter, cfg.Audit))
@@ -237,8 +239,10 @@ func New(cfg Config) http.Handler {
 			r.Get("/api/events/stream", liveStream(cfg.Users, cfg.Roles, streamTetragonEvents(cfg.Store)))
 			r.Get("/api/admission-events", bounded(listAdmissionEvents(cfg.Admission)))
 			r.Get("/api/admission-events/stream", liveStream(cfg.Users, cfg.Roles, streamAdmissionEvents(cfg.Admission)))
+			r.Get("/api/admission-events/lost", lostAdmissionEvents(cfg.Admission))
 			r.Get("/api/security-events", bounded(listSecurityEvents(cfg.Security)))
 			r.Get("/api/security-events/stream", liveStream(cfg.Users, cfg.Roles, streamSecurityEvents(cfg.Security)))
+			r.Get("/api/security-events/lost", lostSecurityEvents(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(clusterWide)
 				r.Get("/api/tetragon/agents", getTetragonAgents(cfg.Store))
@@ -571,6 +575,40 @@ func liftWebhookToken(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hideWebhookTokens keeps the audit webhook's token out of the access log
+// where liftWebhookToken does not find it: in an address mistyped before the
+// token, which is not this route and would be printed whole at every try of
+// the API server, and in a query. The logger prints RequestURI; nothing is
+// routed by it.
+func hideWebhookTokens(tokens func() []string) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Path == webhookPath {
+				// Nothing is read from this route's query, and a token is the
+				// likeliest thing to have been put there.
+				r.RequestURI = webhookPath
+			} else {
+				for _, token := range tokens() {
+					r.RequestURI = hideToken(r.RequestURI, token)
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+func hideToken(uri, token string) string {
+	const hidden = "<token>"
+	for _, spelt := range []string{token, url.PathEscape(token), url.QueryEscape(token)} {
+		uri = strings.ReplaceAll(uri, spelt, hidden)
+	}
+	// Escaped in some other way: printed unescaped then.
+	if plain, err := url.PathUnescape(uri); err == nil && strings.Contains(plain, token) {
+		uri = strings.ReplaceAll(plain, token, hidden)
+	}
+	return uri
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

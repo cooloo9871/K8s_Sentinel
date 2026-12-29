@@ -44,6 +44,8 @@ func TestEveryRouteIsRegistered(t *testing.T) {
 		{http.MethodPost, "/api/vap-bindings"},
 
 		{http.MethodGet, "/api/security-events"},
+		{http.MethodGet, "/api/security-events/lost"},
+		{http.MethodGet, "/api/admission-events/lost"},
 		{http.MethodGet, "/api/security-events/retention"},
 		{http.MethodPut, "/api/security-events/retention"},
 		{http.MethodGet, "/api/admission-events"},

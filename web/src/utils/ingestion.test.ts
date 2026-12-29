@@ -77,13 +77,22 @@ describe('summarizeSources', () => {
       .toEqual({ reporting: 1, total: 2, problems: [], missing: ['No audit log'] })
   })
 
-  it('counts an audit log that is refused as a source that is not delivering', () => {
-    const refused = { name: 'kube-apiserver', connected: false, state: 'refused' }
-    expect(summarizeSources([agent('n1')], null, 'muted', 0, [refused]))
+  it('counts an audit log that is refused or has stopped as a source that is not delivering', () => {
+    const hook = (state: string) => ({ name: 'kube-apiserver', connected: false, state })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('refused')]))
       .toEqual({ reporting: 1, total: 2, problems: ['Audit log refused'], missing: [] })
-    // Beside forwarders that report it is still one source, and still refused.
-    expect(summarizeSources([agent('n1')], null, 'muted', 0, [{ name: 'm1', connected: true }, refused]))
-      .toEqual({ reporting: 1, total: 2, problems: ['Audit log refused'], missing: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('stopped')]))
+      .toEqual({ reporting: 1, total: 2, problems: ['Audit log stopped'], missing: [] })
+  })
+
+  it('goes by the forwarders where the cluster has them, whatever is posted to the webhook', () => {
+    const hook = (state: string) => ({ name: 'kube-apiserver', connected: false, state })
+    for (const state of ['refused', 'stopped', 'none']) {
+      expect(summarizeSources([agent('n1')], null, 'muted', 0, [{ name: 'm1', connected: true }, hook(state)]))
+        .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
+    }
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [{ name: 'm1', connected: false }, hook('refused')]).problems)
+      .toEqual(['Audit log on m1'])
   })
 
   it('counts a scanner that is stale or unreadable as not reporting', () => {

@@ -534,6 +534,21 @@ export interface SecurityRetention {
   ttlDays: number
 }
 
+// What a list is missing since Sentinel started: security events received and
+// not recorded, by severity, or audit requests that were not read in full.
+export interface LostEvents {
+  critical?: number
+  warning?: number
+  requests?: number
+  since?: string
+  lastAt?: string
+}
+
+export const lostEventsApi = {
+  get: (list: 'security' | 'admission'): Promise<LostEvents> =>
+    api.get(`/${list}-events/lost`).then((r) => r.data),
+}
+
 export const securityRetentionApi = {
   get: (): Promise<SecurityRetention> =>
     api.get('/security-events/retention').then((r) => r.data),

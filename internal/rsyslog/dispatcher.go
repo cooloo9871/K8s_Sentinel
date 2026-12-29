@@ -11,6 +11,7 @@ import (
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/admission"
 	"github.com/cooloo9871/K8s_Sentinel/internal/delivery"
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventloss"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
@@ -24,9 +25,29 @@ type Dispatcher struct {
 	admStore *admission.Store
 	mu       sync.Mutex
 	writers  map[string]cachedWriter // keyed by config ID
+	// The messages wait here, each server's apart from the others', and are
+	// sent to it one at a time, in order.
+	outbox *delivery.Outbox[message]
 	// Whether each config's messages reached its server.
 	health delivery.Tracker
+	// Messages given up because too many waited, for the log.
+	notSent *eventloss.Counter
 }
+
+// message is one line on its way to one server.
+type message struct {
+	id       string // the config's: the config itself is read when the line is sent
+	line     string
+	critical bool
+	kind     string // "" | "admission ", for log labels
+	// What the config was asked of the event, to ask it again then.
+	eventType, severity, namespace, policy string
+}
+
+// What may wait for one server: some thousands of messages. One that has
+// stopped reading holds up its own and no others, and past this warnings are
+// given up for criticals and counted against the config.
+const maxWaitingBytes = 4 << 20
 
 // Delivery reports whether a config's messages have been reaching its server.
 func (d *Dispatcher) Delivery(configID string) *delivery.Status { return d.health.Get(configID) }
@@ -39,15 +60,19 @@ type cachedWriter struct {
 }
 
 func NewDispatcher(store *Store, events *security.Store, admStore *admission.Store) *Dispatcher {
-	return &Dispatcher{
+	d := &Dispatcher{
 		store:    store,
 		events:   events,
 		admStore: admStore,
 		writers:  make(map[string]cachedWriter),
+		notSent:  eventloss.New("syslog messages not sent"),
 	}
+	d.outbox = delivery.NewOutbox(maxWaitingBytes, func(_ context.Context, _ string, m message) { d.send(m) })
+	return d
 }
 
 func (d *Dispatcher) Run(ctx context.Context) {
+	d.outbox.Start(ctx)
 	go d.runAdmission(ctx)
 	go d.runTetragon(ctx)
 }
@@ -77,7 +102,22 @@ func (d *Dispatcher) dispatch(evt k8s.TetragonEvent) {
 		if !cfg.Matches(severity, evt.Namespace, evt.PolicyName) {
 			continue
 		}
-		go d.send(cfg, evt, severity)
+		d.queue(message{id: cfg.ID, line: oneLine(buildMessage(evt, severity)), critical: severity == "critical",
+			eventType: "security", severity: severity, namespace: evt.Namespace, policy: evt.PolicyName})
+	}
+}
+
+// queue puts a message in its server's queue and returns at once: neither the
+// event path nor memory waits on a syslog server. What is given up for want of
+// room is counted against its config.
+func (d *Dispatcher) queue(m message) {
+	for _, lost := range d.outbox.Put(m.id, m, m.critical, len(m.line)+256) {
+		severity := "warning"
+		if lost.critical {
+			severity = "critical"
+		}
+		d.notSent.Add("", severity, 1, "more waited for a syslog server than there is room for")
+		d.health.Failed(lost.id, "More messages than could be sent: the send queue was full")
 	}
 }
 
@@ -125,22 +165,28 @@ func (d *Dispatcher) invalidate(id string, w *gosyslog.Writer) {
 	}
 }
 
-func (d *Dispatcher) send(cfg Config, evt k8s.TetragonEvent, severity string) {
+// send sends a line that waited to its server as the config has it now. A
+// config deleted or disabled since is sent nothing more, and one that was
+// changed is sent what it would take as it is now, where it now points.
+func (d *Dispatcher) send(m message) {
+	cfg, ok := d.store.Get(m.id)
+	if !ok || !cfg.Enabled || !cfg.MatchesEventType(m.eventType) || !cfg.Matches(m.severity, m.namespace, m.policy) {
+		return
+	}
 	w, err := d.writer(cfg)
 	if err != nil {
-		log.Printf("rsyslog-dispatcher: connect %s:%d error: %v", cfg.Host, cfg.Port, err)
+		log.Printf("rsyslog-dispatcher: %sconnect %s:%d error: %v", m.kind, cfg.Host, cfg.Port, err)
 		d.health.Failed(cfg.ID, err.Error())
 		return
 	}
-	msg := oneLine(buildMessage(evt, severity))
 	var sendErr error
-	if severity == "critical" {
-		sendErr = w.Crit(msg)
+	if m.critical {
+		sendErr = w.Crit(m.line)
 	} else {
-		sendErr = w.Warning(msg)
+		sendErr = w.Warning(m.line)
 	}
 	if sendErr != nil {
-		log.Printf("rsyslog-dispatcher: send error: %v", sendErr)
+		log.Printf("rsyslog-dispatcher: %ssend error: %v", m.kind, sendErr)
 		d.invalidate(cfg.ID, w)
 		d.health.Failed(cfg.ID, sendErr.Error())
 		return
@@ -237,7 +283,7 @@ func buildMessage(evt k8s.TetragonEvent, severity string) string {
 }
 
 func (d *Dispatcher) runAdmission(ctx context.Context) {
-	ch, unsub := d.admStore.Subscribe()
+	ch, unsub := d.admStore.SubscribeEvery()
 	defer unsub()
 	for {
 		select {
@@ -261,31 +307,9 @@ func (d *Dispatcher) dispatchAdmission(evt admission.Event) {
 		if !cfg.Matches(severity, evt.Namespace, evt.PolicyName) {
 			continue
 		}
-		go d.sendAdmission(cfg, evt, severity)
+		d.queue(message{id: cfg.ID, line: oneLine(buildAdmissionMessage(evt, severity)), critical: severity != "warning", kind: "admission ",
+			eventType: "admission", severity: severity, namespace: evt.Namespace, policy: evt.PolicyName})
 	}
-}
-
-func (d *Dispatcher) sendAdmission(cfg Config, evt admission.Event, severity string) {
-	w, err := d.writer(cfg)
-	if err != nil {
-		log.Printf("rsyslog-dispatcher: admission connect %s:%d error: %v", cfg.Host, cfg.Port, err)
-		d.health.Failed(cfg.ID, err.Error())
-		return
-	}
-	msg := oneLine(buildAdmissionMessage(evt, severity))
-	var sendErr error
-	if severity == "warning" {
-		sendErr = w.Warning(msg)
-	} else {
-		sendErr = w.Crit(msg)
-	}
-	if sendErr != nil {
-		log.Printf("rsyslog-dispatcher: admission send error: %v", sendErr)
-		d.invalidate(cfg.ID, w)
-		d.health.Failed(cfg.ID, sendErr.Error())
-		return
-	}
-	d.health.Delivered(cfg.ID)
 }
 
 func buildAdmissionMessage(evt admission.Event, severity string) string {

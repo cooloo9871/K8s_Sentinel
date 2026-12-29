@@ -1,12 +1,11 @@
 package handler
 
 import (
-	"bytes"
 	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"io"
 	"log"
 	"net/http"
 	"os"
@@ -99,8 +98,10 @@ func auditWebhook(store *admission.Store, tokens func() []string, health *k8s.In
 // post arrives: the one in the file the manifest mounts from the Secret
 // sentinel-audit-webhook, which may be made after Sentinel started, and the
 // one set as AUDIT_WEBHOOK_TOKEN, which the API server of a cluster that set
-// it that way still sends.
+// it that way still sends. Both without the space around them: one of spaces
+// is no token.
 func auditWebhookTokens(env, file string) func() []string {
+	env = strings.TrimSpace(env)
 	return func() []string {
 		var tokens []string
 		if env != "" {
@@ -124,86 +125,170 @@ func auditWebhookTokens(env, file string) func() []string {
 func admissionWebhook(store *admission.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// This route sits outside the session auth, so it is the one that must
-		// not let a caller choose the allocation size. Audit batches are small;
-		// 4 MiB is already far above a Metadata-level policy's output.
-		r.Body = http.MaxBytesReader(w, r.Body, 4<<20)
-		body, err := io.ReadAll(r.Body)
-		if err != nil {
+		// not let a caller choose the allocation size: what is held of a body
+		// is one event, and what was found in it so far, and both come out of
+		// the room all requests have between them (maxHeldAuditBytes). A
+		// request that finds none is told to send again, and one that is not
+		// ended within auditReadTime is given up: its room is not its sender's
+		// to keep.
+		//
+		// What was found is stored when the body has ended, not as it is read:
+		// a sender whose connection broke sends the batch again, and what had
+		// been stored of the broken one would be stored twice. Past
+		// maxHeldAuditEvents, more than the API server puts in a batch, the
+		// events are stored as they are read after all, and such a request
+		// broken off and sent again does store those twice.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(auditReadTime))
+		taken := 0 // of the room: for the event being read and those held
+		defer func() { auditRoom.give(taken) }()
+		patience := auditRoomWait
+		room := func(n int) error {
+			ok, left := auditRoom.take(r.Context(), n, patience)
+			if patience = left; !ok {
+				return errAuditNoRoom
+			}
+			taken += n
+			return nil
+		}
+		var held []admission.Event
+		heldSize := 0
+		storeHeld := func() {
+			for _, e := range held {
+				store.Add(e)
+			}
+			auditRoom.give(heldSize)
+			taken -= heldSize
+			held, heldSize = held[:0], 0
+		}
+		var noRoom error
+		keep := func(e admission.Event) {
+			e.Shorten()
+			n := heldBytes(e)
+			if noRoom != nil {
+				return
+			}
+			if noRoom = room(n); noRoom != nil {
+				return
+			}
+			heldSize += n
+			if held = append(held, e); len(held) >= maxHeldAuditEvents {
+				storeHeld()
+			}
+		}
+		notRead := "" // why the request was not read in full, if it was not
+		err := scanAuditEvents(r.Body, maxAuditEventBytes, room, func(raw []byte) error {
+			var item auditItem
+			if err := json.Unmarshal(raw, &item); err != nil {
+				notRead = "an event in it is not an audit event"
+				return nil
+			}
+			auditViolations(item, keep)
+			return noRoom
+		}, func(size int) {
+			notRead = fmt.Sprintf("an audit event of %d bytes in it is over the limit of %d", size, maxAuditEventBytes)
+		})
+		switch {
+		case err == nil:
+		case errors.Is(err, errAuditBodyCutOff), errors.Is(err, errAuditNotEvents):
+			// Read to its end, and the same if it were sent again. The answer
+			// is 200 all the same: Sentinel's audit forwarder sends what was
+			// not taken again, every second and without end.
+			notRead = "it could not be read to its end as audit events"
+		case errors.Is(err, errAuditNoRoom):
+			// The API server sends a batch again after any answer but a
+			// success, and so does Sentinel's audit forwarder.
+			auditSentBack.Add("", "", 1, "the requests under way left no room for what they held")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "busy: send again", http.StatusTooManyRequests)
+			return
+		default:
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
-
-		items, err := auditItems(body)
-		if err != nil {
-			http.Error(w, "invalid JSON", http.StatusBadRequest)
-			return
+		storeHeld()
+		// One for the request, however much of it was not read: how many
+		// events that was is not known.
+		if notRead != "" {
+			store.Refused(1, notRead)
 		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
 
-		for _, item := range items {
-			t := item.RequestReceivedTimestamp
-			if t == "" {
-				t = time.Now().UTC().Format(time.RFC3339)
-			}
+// maxHeldAuditEvents is how many events found in a request are held until its
+// body has ended. The API server sends 400 in a batch unless it is told
+// otherwise, and Sentinel's audit forwarder 200.
+const maxHeldAuditEvents = 1000
 
-			// Normalize patch → update for display
-			verb := item.Verb
-			if verb == "patch" {
-				verb = "update"
-			}
+// maxAuditEventBytes is the longest audit event that is read. The API server
+// takes no request over 3 MiB, so the event of a refused request, which has
+// the request in it at most, is under it at every audit level.
+const maxAuditEventBytes = 4 << 20
 
-			// Case 1: Deny action — violation in responseStatus.message
-			msg := item.ResponseStatus.Message
-			if strings.Contains(msg, "ValidatingAdmissionPolicy") {
-				policy, binding, violation := admission.ParseVAPMessage(msg)
-				store.Add(admission.Event{
-					ID:          fmt.Sprintf("%s-deny-%d", item.AuditID, time.Now().UnixNano()),
+// auditViolations hands on the violations of ValidatingAdmissionPolicies that
+// an audit event tells of.
+func auditViolations(item auditItem, keep func(admission.Event)) {
+	t := item.RequestReceivedTimestamp
+	if t == "" {
+		t = time.Now().UTC().Format(time.RFC3339)
+	}
+
+	// Normalize patch → update for display
+	verb := item.Verb
+	if verb == "patch" {
+		verb = "update"
+	}
+
+	// Case 1: Deny action — violation in responseStatus.message
+	msg := item.ResponseStatus.Message
+	if strings.Contains(msg, "ValidatingAdmissionPolicy") {
+		policy, binding, violation := admission.ParseVAPMessage(msg)
+		keep(admission.Event{
+			ID:          fmt.Sprintf("%s-deny-%d", item.AuditID, time.Now().UnixNano()),
+			Time:        t,
+			Namespace:   item.ObjectRef.Namespace,
+			Resource:    item.ObjectRef.Resource,
+			Name:        item.ObjectRef.Name,
+			Operation:   verb,
+			Username:    item.User.Username,
+			PolicyName:  policy,
+			BindingName: binding,
+			Message:     violation,
+			Severity:    "critical",
+			Source:      "audit",
+		})
+		return
+	}
+
+	// Case 2: Audit action — violation in annotations
+	const vapAnnotationKey = "validation.policy.admission.k8s.io/validation_failure"
+	if annVal, ok := item.Annotations[vapAnnotationKey]; ok {
+		var violations []struct {
+			Message           string   `json:"message"`
+			Policy            string   `json:"policy"`
+			Binding           string   `json:"binding"`
+			ExpressionIndex   int      `json:"expressionIndex"`
+			ValidationActions []string `json:"validationActions"`
+		}
+		if err := json.Unmarshal([]byte(annVal), &violations); err == nil {
+			for i, v := range violations {
+				vmsg := v.Message
+				keep(admission.Event{
+					ID:          fmt.Sprintf("%s-audit-%d-%d", item.AuditID, i, time.Now().UnixNano()),
 					Time:        t,
 					Namespace:   item.ObjectRef.Namespace,
 					Resource:    item.ObjectRef.Resource,
 					Name:        item.ObjectRef.Name,
 					Operation:   verb,
 					Username:    item.User.Username,
-					PolicyName:  policy,
-					BindingName: binding,
-					Message:     violation,
-					Severity:    "critical",
+					PolicyName:  v.Policy,
+					BindingName: v.Binding,
+					Message:     vmsg,
+					Severity:    "warning",
 					Source:      "audit",
 				})
-				continue
-			}
-
-			// Case 2: Audit action — violation in annotations
-			const vapAnnotationKey = "validation.policy.admission.k8s.io/validation_failure"
-			if annVal, ok := item.Annotations[vapAnnotationKey]; ok {
-				var violations []struct {
-					Message           string   `json:"message"`
-					Policy            string   `json:"policy"`
-					Binding           string   `json:"binding"`
-					ExpressionIndex   int      `json:"expressionIndex"`
-					ValidationActions []string `json:"validationActions"`
-				}
-				if err := json.Unmarshal([]byte(annVal), &violations); err == nil {
-					for i, v := range violations {
-						vmsg := v.Message
-						store.Add(admission.Event{
-							ID:          fmt.Sprintf("%s-audit-%d-%d", item.AuditID, i, time.Now().UnixNano()),
-							Time:        t,
-							Namespace:   item.ObjectRef.Namespace,
-							Resource:    item.ObjectRef.Resource,
-							Name:        item.ObjectRef.Name,
-							Operation:   verb,
-							Username:    item.User.Username,
-							PolicyName:  v.Policy,
-							BindingName: v.Binding,
-							Message:     vmsg,
-							Severity:    "warning",
-							Source:      "audit",
-						})
-					}
-				}
 			}
 		}
-		w.WriteHeader(http.StatusOK)
 	}
 }
 
@@ -252,47 +337,29 @@ type auditItem struct {
 	} `json:"responseStatus"`
 }
 
-// auditItems reads the audit events out of a request body, however the sender
-// batches them. The kube-apiserver sends an EventList, with the events under
-// "items". A log forwarder reading the audit log (OpenShift's, where the API
-// server's own webhook is the platform's to set) sends the events themselves:
-// as a JSON array, or one to a line.
-func auditItems(body []byte) ([]auditItem, error) {
-	var items []auditItem
-	dec := json.NewDecoder(bytes.NewReader(body))
-	for {
-		var raw json.RawMessage
-		if err := dec.Decode(&raw); err == io.EOF {
-			return items, nil
-		} else if err != nil {
-			return nil, err
-		}
-		if trimmed := bytes.TrimSpace(raw); len(trimmed) > 0 && trimmed[0] == '[' {
-			var batch []auditItem
-			if err := json.Unmarshal(raw, &batch); err != nil {
-				return nil, err
-			}
-			items = append(items, batch...)
-			continue
-		}
-		var one struct {
-			Items *[]auditItem `json:"items"`
-			auditItem
-		}
-		if err := json.Unmarshal(raw, &one); err != nil {
-			return nil, err
-		}
-		if one.Items != nil {
-			items = append(items, *one.Items...)
-		} else {
-			items = append(items, one.auditItem)
-		}
-	}
-}
-
 func listAdmissionEvents(store *admission.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, inScope(scopeOf(r), store.List(), func(e admission.Event) string { return e.Namespace }))
+	}
+}
+
+// lostAdmissionEvents answers how many requests of audit events were sent to
+// Sentinel and not read in full, since it started. What was not read is of no
+// namespace Sentinel knows, so an account limited to namespaces is told of
+// none.
+func lostAdmissionEvents(store *admission.Store) http.HandlerFunc {
+	type notRead struct {
+		Requests uint64 `json:"requests"`
+		Since    string `json:"since,omitempty"`
+		LastAt   string `json:"lastAt,omitempty"`
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if !scopeOf(r).cluster() {
+			writeJSON(w, http.StatusOK, notRead{})
+			return
+		}
+		lost := store.Lost()
+		writeJSON(w, http.StatusOK, notRead{Requests: lost.Other, Since: lost.Since, LastAt: lost.LastAt})
 	}
 }
 

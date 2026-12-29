@@ -379,7 +379,7 @@ spec:
           emptyDir: {}
         # The installers make this Secret, with a random token. Without it
         # Sentinel starts all the same and the audit webhook takes nothing;
-        # made later, it is read without a restart.
+        # made later, it is read without a restart, within a minute or two.
         - name: audit-webhook-token
           secret:
             secretName: sentinel-audit-webhook

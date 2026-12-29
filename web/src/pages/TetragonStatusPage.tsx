@@ -85,7 +85,7 @@ interface IngestSource extends RelayNodes {
   lastLostAt?: string
   // The API server's audit webhook only.
   state?: string
-  lastErrorAt?: string
+  lastRefusedAt?: string
 }
 
 // hubbleState maps the raw source into a display state. A "Cilium not detected"
@@ -354,12 +354,14 @@ export function TetragonStatusPage() {
               <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">Audit log</h5>
               <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
                 {webhook && (
-                  <Card className={webhook.state === 'refused' ? 'border-destructive/40 bg-destructive/5' : ''}>
+                  <Card className={webhook.lastError ? 'border-destructive/40 bg-destructive/5' : ''}>
                     <CardHeader className="border-b pb-3">
                       <div className="flex items-center justify-between">
                         <CardTitle className="text-sm font-semibold">API server</CardTitle>
                         {webhook.state === 'refused' ? (
                           <Badge variant="destructive" className="font-medium">Refused</Badge>
+                        ) : webhook.state === 'stopped' ? (
+                          <Badge variant="destructive" className="font-medium">Stopped</Badge>
                         ) : webhook.state === 'receiving' ? (
                           <Badge className="bg-green-500/15 text-green-700 font-medium">Receiving</Badge>
                         ) : (
@@ -372,16 +374,16 @@ export function TetragonStatusPage() {
                         <span className="text-muted-foreground">Last batch</span>
                         <span>{webhook.lastEventAt ? formatTWTime(webhook.lastEventAt) : 'None yet'}</span>
                       </div>
-                      {webhook.state === 'refused' && (
-                        <>
-                          <div className="flex justify-between">
-                            <span className="text-muted-foreground">Last refused</span>
-                            <span className="text-destructive font-medium">{formatTWTime(webhook.lastErrorAt)}</span>
-                          </div>
-                          <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-destructive break-words">
-                            {webhook.lastError}
-                          </div>
-                        </>
+                      {webhook.lastRefusedAt && (
+                        <div className="flex justify-between">
+                          <span className="text-muted-foreground">Last refused</span>
+                          <span className={webhook.state === 'refused' ? 'text-destructive font-medium' : ''}>{formatTWTime(webhook.lastRefusedAt)}</span>
+                        </div>
+                      )}
+                      {webhook.lastError && (
+                        <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-destructive break-words">
+                          {webhook.lastError}
+                        </div>
                       )}
                     </CardContent>
                   </Card>

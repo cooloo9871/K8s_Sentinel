@@ -101,11 +101,30 @@ audit_secret="$(kubectl get secret sentinel-audit-webhook -n sentinel-system --i
 if [ -n "$audit_secret" ]; then
   echo "[audit-webhook] the token Secret is already there, kept as it is"
 else
-  echo "[audit-webhook] making a token in the Secret sentinel-audit-webhook"
-  audit_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
-  if [ "${#audit_token}" -ne 48 ]; then
-    echo "[audit-webhook] could not make a random token" >&2
-    exit 1
+  # A Sentinel that runs with AUDIT_WEBHOOK_TOKEN on its Deployment, as a value
+  # or from a Secret of another name, loses the variable when the manifest is
+  # applied below. Its token is put into the Secret instead of a new one, so
+  # the API server that sends it is not refused. Read into a variable and
+  # written from standard input: never in an argument list or the output.
+  audit_env='{.spec.template.spec.containers[*].env[?(@.name=="AUDIT_WEBHOOK_TOKEN")]'
+  audit_token="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.value}")"
+  if [ -z "$audit_token" ]; then
+    audit_from="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.valueFrom.secretKeyRef.name}")"
+    audit_key="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.valueFrom.secretKeyRef.key}")"
+    if [ -n "$audit_from" ] && [ -n "$audit_key" ]; then
+      audit_token="$(kubectl get secret "$audit_from" -n sentinel-system --ignore-not-found -o go-template="{{with index .data \"$audit_key\"}}{{.}}{{end}}" | base64 -d)"
+    fi
+  fi
+  if [ -n "$audit_token" ]; then
+    echo "[audit-webhook] the token this Sentinel runs with is kept: put into the Secret sentinel-audit-webhook"
+  else
+    echo "[audit-webhook] making a token in the Secret sentinel-audit-webhook"
+    echo "  an API server that sends its audit log needs it at the end of its webhook URL: docs/audit-webhook.md"
+    audit_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    if [ "${#audit_token}" -ne 48 ]; then
+      echo "[audit-webhook] could not make a random token" >&2
+      exit 1
+    fi
   fi
   printf '%s' "$audit_token" | kubectl create secret generic sentinel-audit-webhook -n sentinel-system --from-file=token=/dev/stdin
   unset audit_token

@@ -105,7 +105,7 @@ func TestDedupBackfillsTheHook(t *testing.T) {
 
 	// A row from before the upgrade carries no Hook.
 	s.mu.Lock()
-	s.evts[0].Hook = ""
+	s.warnings.Front().Value.(*row).Hook = ""
 	s.mu.Unlock()
 
 	evt.Time = time.Now().UTC().Format(time.RFC3339Nano)

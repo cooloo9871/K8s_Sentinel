@@ -114,8 +114,10 @@ var routePerms = map[string][]perm{
 	"GET /api/events/stream":           eventsV,
 	"GET /api/admission-events":        eventsV,
 	"GET /api/admission-events/stream": eventsV,
+	"GET /api/admission-events/lost":   eventsV,
 	"GET /api/security-events":         eventsV,
 	"GET /api/security-events/stream":  eventsV,
+	"GET /api/security-events/lost":    eventsV,
 	"GET /api/tetragon/agents":         eventsV,
 	"GET /api/ingestion/health":        eventsV,
 

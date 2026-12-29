@@ -15,6 +15,7 @@ import { QuarantineAction } from '../components/QuarantineAction'
 import { formatTWTime } from '../utils/time'
 import { exportCSV } from '../utils/exportEvents'
 import { RelativeTime } from '../components/RelativeTime'
+import { LostEvents } from '../components/LostEvents'
 import { ruleType } from '../utils/ruleType'
 
 function RuleTypeBadge({ fn }: { fn: string }) {
@@ -309,6 +310,7 @@ export function SecurityEventsPage() {
             <span className="size-2 rounded-full bg-destructive" />
             <span className="text-destructive">{criticalCount} critical</span>
           </div>
+          <LostEvents list="security" />
         </div>
 
         <CardContent className="p-0">

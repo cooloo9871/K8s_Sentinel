@@ -9,6 +9,7 @@ import { Input } from '@/components/ui/input'
 import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { RelativeTime } from '../components/RelativeTime'
+import { LostEvents } from '../components/LostEvents'
 import { formatTWTime } from '../utils/time'
 import { IconChevronDown, IconChevronRight } from '@tabler/icons-react'
 
@@ -108,6 +109,7 @@ export function AdmissionEventsPage() {
             <span className="size-2 rounded-full bg-destructive" />
             <span className="text-destructive">{criticalCount} critical</span>
           </div>
+          <LostEvents list="admission" />
         </div>
         <CardContent className="p-0">
           {filtered.length === 0 ? (

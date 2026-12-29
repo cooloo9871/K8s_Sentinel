@@ -188,105 +188,254 @@ func TestAuditWebhookWithNothingReceived(t *testing.T) {
 	}
 }
 
-// A batch says the API server is connected, and goes on saying it through a
-// quiet day: an API server with nothing to send is not one that is cut off.
-// After that day nothing was received.
-func TestAuditWebhookReceivingOutlastsAQuietDay(t *testing.T) {
-	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
-	h := NewIngestionHealth()
-	h.now = fixedClock(&clock)
-	h.AuditWebhookReceived()
-
-	clock = clock.Add(23 * time.Hour)
-	if s, _ := webhookState(h); s.State != "receiving" || !s.Connected || s.LastEventAt != "2026-12-29T10:00:00Z" {
-		t.Errorf("23 hours after a batch: %+v, want receiving since 10:00", s)
-	}
-	clock = clock.Add(2 * time.Hour)
-	if s, _ := webhookState(h); s.State != "none" || s.Connected || s.LastEventAt != "2026-12-29T10:00:00Z" {
-		t.Errorf("25 hours after a batch: %+v, want none, with the time of the last batch", s)
+// batches posts a batch every gap, n times, and leaves the clock at the last.
+func batches(h *IngestionHealth, clock *time.Time, gap time.Duration, n int) {
+	for i := 0; i < n; i++ {
+		if i > 0 {
+			*clock = clock.Add(gap)
+		}
+		h.AuditWebhookReceived()
 	}
 }
 
-// A refusal after the last batch is the state, and says which of the two
-// reasons it has. A batch that gets in afterwards ends it once the refusals
-// have stopped for a minute and a half: while they go on beside batches that
-// get in, one API server of several is still being refused.
+// An audit log that was arriving and stops is shown as stopped, not as
+// receiving for a day: an API server that posted every five seconds and is
+// quiet for five minutes has lost its webhook. After a day without a batch it
+// is a cluster that sends none.
+func TestAuditWebhookThatStops(t *testing.T) {
+	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	batches(h, &clock, 5*time.Second, 13) // to 10:01:00
+
+	clock = clock.Add(4 * time.Minute)
+	if s, _ := webhookState(h); s.State != "receiving" || !s.Connected || s.LastError != "" {
+		t.Errorf("four minutes after the last batch: %+v, want receiving", s)
+	}
+	clock = clock.Add(2 * time.Minute)
+	s, _ := webhookState(h)
+	if s.State != "stopped" || s.Connected || s.LastEventAt != "2026-12-29T10:01:00Z" {
+		t.Errorf("six minutes after the last batch: %+v, want stopped, last batch 10:01", s)
+	}
+	if s.LastError != "The API server has stopped sending its audit log" || s.LastErrorAt != "2026-12-29T10:06:00Z" {
+		t.Errorf("stopped: error %q at %q", s.LastError, s.LastErrorAt)
+	}
+	clock = clock.Add(23 * time.Hour)
+	if s, _ := webhookState(h); s.State != "stopped" {
+		t.Errorf("23 hours after the last batch: state %q, want stopped", s.State)
+	}
+	clock = clock.Add(time.Hour)
+	if s, _ := webhookState(h); s.State != "none" || s.LastError != "" || s.LastEventAt != "2026-12-29T10:01:00Z" {
+		t.Errorf("a day after the last batch: %+v, want none, with the time of the last batch", s)
+	}
+	h.AuditWebhookReceived()
+	if s, _ := webhookState(h); s.State != "receiving" {
+		t.Errorf("a batch again: state %q, want receiving", s.State)
+	}
+}
+
+// How long an API server may be quiet is taken from how it posts: one whose
+// policy records little and that posts once an hour is not stopped after two.
+// Three times its longest gap, and never more than a day.
+func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
+	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	batches(h, &clock, time.Hour, 3)
+
+	clock = clock.Add(2*time.Hour + 59*time.Minute)
+	if s, _ := webhookState(h); s.State != "receiving" {
+		t.Errorf("an hourly API server, quiet for under three hours: state %q, want receiving", s.State)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if s, _ := webhookState(h); s.State != "stopped" {
+		t.Errorf("an hourly API server, quiet for over three hours: state %q, want stopped", s.State)
+	}
+
+	// A gap is forgotten after two days of shorter ones.
+	h.AuditWebhookReceived()
+	batches(h, &clock, time.Minute, 49*60)
+	clock = clock.Add(6 * time.Minute)
+	if s, _ := webhookState(h); s.State != "stopped" {
+		t.Errorf("two days of a batch a minute, then six quiet minutes: state %q, want stopped", s.State)
+	}
+
+	// Never more than a day, whatever the gaps were.
+	h.AuditWebhookReceived()
+	batches(h, &clock, 20*time.Hour, 2)
+	clock = clock.Add(23 * time.Hour)
+	if s, _ := webhookState(h); s.State != "receiving" {
+		t.Errorf("23 hours after a batch, the gaps 20 hours: state %q, want receiving", s.State)
+	}
+	clock = clock.Add(2 * time.Hour)
+	if s, _ := webhookState(h); s.State != "none" {
+		t.Errorf("25 hours after a batch: state %q, want none", s.State)
+	}
+}
+
+// One post without the token, from anything in the cluster, does not turn a
+// working audit log red: while batches arrive the state is receiving, and the
+// refusal shows as a time only.
+func TestAuditWebhookARefusedPostBesideBatchesIsNotRefused(t *testing.T) {
+	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	batches(h, &clock, 5*time.Second, 13)
+
+	// For five minutes: a refused post, then the batch, then a look.
+	for i := 0; i < 60; i++ {
+		clock = clock.Add(time.Second)
+		h.AuditWebhookRefused(false)
+		if s, _ := webhookState(h); s.State != "receiving" {
+			t.Fatalf("a second after a refused post, batches arriving: state %q", s.State)
+		}
+		clock = clock.Add(4 * time.Second)
+		h.AuditWebhookReceived()
+		s, _ := webhookState(h)
+		if s.State != "receiving" || !s.Connected || s.LastError != "" {
+			t.Fatalf("refused posts beside batches: %+v, want receiving and no error", s)
+		}
+		if s.LastRefusedAt == "" {
+			t.Fatal("the refusal is not shown as a time")
+		}
+	}
+}
+
+// Refused is an API server whose posts are refused and that gets none in: it
+// begins once that has lasted longer than its batches are apart, says which
+// of the two reasons it has, and ends five minutes after the last refusal,
+// when the state is what it would have been without them.
 func TestAuditWebhookRefused(t *testing.T) {
 	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
-	h.AuditWebhookReceived()
+	batches(h, &clock, 5*time.Second, 13) // to 10:01:00
 
-	clock = clock.Add(time.Hour)
-	h.AuditWebhookRefused(false)
-	clock = clock.Add(5 * time.Hour)
-	s, _ := webhookState(h)
-	if s.State != "refused" || s.Connected || s.LastErrorAt != "2026-12-29T11:00:00Z" {
-		t.Errorf("hours after a refusal with no batch since: %+v, want refused at 11:00", s)
+	// The token is taken out of the API server's file: every post refused.
+	for i := 0; i < 4; i++ {
+		clock = clock.Add(10 * time.Second)
+		h.AuditWebhookRefused(false)
 	}
-	if s.LastError != "A post with a wrong or missing token was refused" {
+	s, _ := webhookState(h)
+	if s.State != "refused" || s.Connected || s.LastErrorAt != "2026-12-29T10:01:40Z" || s.LastRefusedAt != "2026-12-29T10:01:40Z" {
+		t.Errorf("refused for 30 seconds, no batch since: %+v, want refused at 10:01:40", s)
+	}
+	if s.LastError != "Every post is refused: the token is wrong or missing" {
 		t.Errorf("LastError = %q", s.LastError)
 	}
-
-	h.AuditWebhookRefused(false)
-	clock = clock.Add(10 * time.Second)
-	h.AuditWebhookReceived()
-	if s, _ := webhookState(h); s.State != "refused" {
-		t.Errorf("a batch ten seconds after a refusal: state %q, want refused still", s.State)
-	}
-	clock = clock.Add(2 * time.Minute)
-	if s, _ := webhookState(h); s.State != "receiving" || s.LastError != "" {
-		t.Errorf("two minutes after the last refusal, a batch since: %+v, want receiving and no error", s)
-	}
-
 	h.AuditWebhookRefused(true)
-	if s, _ := webhookState(h); s.State != "refused" || s.LastError != "Sentinel has no audit webhook token, so every post is refused" {
+	if s, _ := webhookState(h); s.State != "refused" || s.LastError != "Every post is refused: Sentinel has no audit webhook token" {
 		t.Errorf("refused for want of a token: %+v", s)
 	}
-	clock = clock.Add(25 * time.Hour)
-	if s, _ := webhookState(h); s.State != "none" {
-		t.Errorf("a day after the last refusal: state %q, want none", s.State)
+
+	// Put right: the first batch ends it.
+	clock = clock.Add(10 * time.Second)
+	h.AuditWebhookReceived()
+	if s, _ := webhookState(h); s.State != "receiving" || s.LastError != "" || s.LastRefusedAt != "2026-12-29T10:01:40Z" {
+		t.Errorf("a batch after the refusals: %+v, want receiving, last refused 10:01:40", s)
+	}
+	// And the time it was refused is not how this API server posts.
+	clock = clock.Add(6 * time.Minute)
+	if s, _ := webhookState(h); s.State != "stopped" {
+		t.Errorf("six quiet minutes after that: state %q, want stopped", s.State)
 	}
 }
 
-// When the last batch arrived is kept in the data directory, so that a
-// Sentinel that starts again does not show a quiet API server as sending
-// nothing until its next batch.
-func TestAuditWebhookRemembersTheLastBatchOverARestart(t *testing.T) {
+// The refusals end, and with them the state, never a day later.
+func TestAuditWebhookRefusedEndsMinutesAfterTheLastRefusal(t *testing.T) {
+	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+
+	// A cluster that sends no audit log, and one post from a pod.
+	h.AuditWebhookRefused(false)
+	if s, _ := webhookState(h); s.State != "none" {
+		t.Errorf("at the one refused post: state %q, want none", s.State)
+	}
+	clock = clock.Add(time.Minute)
+	if s, _ := webhookState(h); s.State != "refused" {
+		t.Errorf("a minute after a refused post, nothing ever received: state %q, want refused", s.State)
+	}
+	clock = clock.Add(4*time.Minute + time.Second)
+	if s, _ := webhookState(h); s.State != "none" || s.LastError != "" || s.LastRefusedAt != "2026-12-29T10:00:00Z" {
+		t.Errorf("five minutes after the one refused post: %+v, want none, last refused 10:00", s)
+	}
+	clock = clock.Add(24 * time.Hour)
+	if s, _ := webhookState(h); s.LastRefusedAt != "" {
+		t.Errorf("a day later the refusal is still shown: %q", s.LastRefusedAt)
+	}
+
+	// On an API server that posts every ten minutes, refusals that go on
+	// count after five, and return it to receiving five after they end.
+	batches(h, &clock, 10*time.Minute, 4)
+	for i := 0; i < 6; i++ {
+		clock = clock.Add(time.Minute)
+		h.AuditWebhookRefused(false)
+		want := "receiving"
+		if i == 5 {
+			want = "refused"
+		}
+		if s, _ := webhookState(h); s.State != want {
+			t.Errorf("refused for %d minutes on a ten-minute API server: state %q, want %s", i, s.State, want)
+		}
+	}
+	clock = clock.Add(5*time.Minute + time.Second)
+	if s, _ := webhookState(h); s.State != "receiving" {
+		t.Errorf("five minutes after the last refusal, eleven after the last batch: state %q, want receiving", s.State)
+	}
+}
+
+// What is kept in the data directory: when the last batch arrived and how far
+// apart they were. A Sentinel that starts again shows a quiet API server as
+// before, and the time it was down itself is not the audit log's silence.
+func TestAuditWebhookOverARestart(t *testing.T) {
 	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	path := t.TempDir() + "/audit-webhook.json"
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
 	h.LoadAuditWebhook(path)
-	h.AuditWebhookReceived()
+	batches(h, &clock, time.Hour, 3) // to 12:00, the last one written
 
-	clock = clock.Add(3 * time.Hour)
+	// Down for five hours: more than this API server is allowed quiet.
+	clock = clock.Add(5 * time.Hour)
 	again := NewIngestionHealth()
 	again.now = fixedClock(&clock)
 	again.LoadAuditWebhook(path)
-	if s, _ := webhookState(again); s.State != "receiving" || s.LastEventAt != "2026-12-29T10:00:00Z" {
-		t.Errorf("after a restart: %+v, want receiving since 10:00", s)
+	if s, _ := webhookState(again); s.State != "receiving" || s.LastEventAt != "2026-12-29T12:00:00Z" {
+		t.Errorf("after a restart: %+v, want receiving, last batch 12:00", s)
+	}
+	// The three hours it had are counted from the start.
+	clock = clock.Add(2*time.Hour + 59*time.Minute)
+	if s, _ := webhookState(again); s.State != "receiving" {
+		t.Errorf("under three hours after the start: state %q, want receiving", s.State)
+	}
+	clock = clock.Add(2 * time.Minute)
+	if s, _ := webhookState(again); s.State != "stopped" {
+		t.Errorf("over three hours after the start: state %q, want stopped", s.State)
+	}
+	// The gap over the time down is not learnt: still three hours.
+	again.AuditWebhookReceived()
+	clock = clock.Add(3*time.Hour + time.Minute)
+	if s, _ := webhookState(again); s.State != "stopped" {
+		t.Errorf("three hours after the batch that followed the restart: state %q, want stopped", s.State)
 	}
 
 	// Written at most once a minute, however many batches arrive.
+	again.AuditWebhookReceived() // 23:02, written
 	clock = clock.Add(30 * time.Second)
-	again.AuditWebhookReceived()
-	clock = clock.Add(20 * time.Second)
 	again.AuditWebhookReceived()
 	third := NewIngestionHealth()
 	third.now = fixedClock(&clock)
 	third.LoadAuditWebhook(path)
-	if s, _ := webhookState(third); s.LastEventAt != "2026-12-29T13:00:30Z" {
-		t.Errorf("LastEventAt = %q, want the batch that was written, 13:00:30", s.LastEventAt)
+	if s, _ := webhookState(third); s.LastEventAt != "2026-12-29T23:02:00Z" {
+		t.Errorf("LastEventAt = %q, want the batch that was written, 23:02:00", s.LastEventAt)
 	}
 }
 
 // Where the audit log is read by forwarders on the nodes, they are the source
-// and the webhook nobody set up is not shown beside them. One that is being
-// sent something is, and no longer once that has stopped: the audit log
-// arrives by the forwarders, and one post refused in passing is not a day of
-// the audit log not arriving.
-func TestAuditWebhookIsShownBesideForwardersOnlyWhileItIsSentSomething(t *testing.T) {
+// and the webhook nobody set up is not shown beside them. Posts that are
+// refused do not add it, however long they go on: only batches that get in.
+func TestAuditWebhookBesideForwarders(t *testing.T) {
 	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
@@ -295,17 +444,15 @@ func TestAuditWebhookIsShownBesideForwardersOnlyWhileItIsSentSomething(t *testin
 	if s, ok := webhookState(h); ok {
 		t.Errorf("shown beside a forwarder with nothing received: %+v", s)
 	}
-	h.AuditWebhookRefused(false)
-	if s, ok := webhookState(h); !ok || s.State != "refused" {
-		t.Errorf("a post being refused beside a forwarder: shown=%v %+v, want refused", ok, s)
-	}
-	clock = clock.Add(2 * time.Minute)
-	heard()
-	if s, ok := webhookState(h); ok {
-		t.Errorf("two minutes after the one refused post, beside a forwarder: still shown, %+v", s)
+	for i := 0; i < 12; i++ {
+		clock = clock.Add(10 * time.Second)
+		heard()
+		h.AuditWebhookRefused(false)
+		if s, ok := webhookState(h); ok {
+			t.Fatalf("posts being refused beside a forwarder: shown, %+v", s)
+		}
 	}
 	h.AuditWebhookReceived()
-	clock = clock.Add(time.Hour)
 	heard()
 	if s, ok := webhookState(h); !ok || s.State != "receiving" {
 		t.Errorf("a webhook that does receive, beside a forwarder: shown=%v %+v, want receiving", ok, s)

@@ -1,6 +1,7 @@
 package security
 
 import (
+	"fmt"
 	"path/filepath"
 	"testing"
 	"time"
@@ -192,5 +193,31 @@ func TestAnUnreadableTimestampIsStampedNotDropped(t *testing.T) {
 	}
 	if got := drain(ch); len(got) != 1 {
 		t.Errorf("got %d notifications, want 1", len(got))
+	}
+}
+
+// A subscriber that stops reading and leaves does not hold up the store, which
+// waits for its subscribers: at a stop the alert dispatcher leaves while the
+// store is still storing what it had received.
+func TestASubscriberThatLeavesDoesNotHoldUpTheStore(t *testing.T) {
+	s := newTestStore(t)
+	_, leave := s.SubscribeFirstSightings()
+
+	stored := make(chan struct{})
+	go func() {
+		for i := 0; i < 280; i++ { // more than a subscriber's 256 places
+			s.Add(denial(fmt.Sprintf("10.0.0.%d:80", i), "40000"))
+		}
+		close(stored)
+	}()
+	time.Sleep(50 * time.Millisecond)
+	leave()
+	select {
+	case <-stored:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the store still waits for a subscriber that has left")
+	}
+	if got := len(s.List()); got != 280 {
+		t.Fatalf("%d of 280 events stored", got)
 	}
 }
