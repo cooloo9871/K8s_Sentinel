@@ -855,6 +855,9 @@ type statusRecorder struct {
 
 const maxHeld = 1 << 20
 
+// Unwrap lets a handler set deadlines on the connection through the recorder.
+func (s *statusRecorder) Unwrap() http.ResponseWriter { return s.ResponseWriter }
+
 func (s *statusRecorder) WriteHeader(code int) {
 	if !s.written {
 		s.status = code

@@ -70,7 +70,11 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 		}
 		// This route sits outside the session auth, so it is the one that must
 		// not let a caller choose the allocation size: what is held of a body
-		// is one event, and what was found in it so far.
+		// is one event, and what was found in it so far, and both come out of
+		// the room all requests have between them (maxHeldAuditBytes). A
+		// request that finds none is told to send again, and one that is not
+		// ended within auditReadTime is given up: its room is not its sender's
+		// to keep.
 		//
 		// What was found is stored when the body has ended, not as it is read:
 		// a sender whose connection broke sends the batch again, and what had
@@ -78,24 +82,50 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 		// maxHeldAuditEvents, more than the API server puts in a batch, the
 		// events are stored as they are read after all, and such a request
 		// broken off and sent again does store those twice.
+		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(auditReadTime))
+		taken := 0 // of the room: for the event being read and those held
+		defer func() { auditRoom.give(taken) }()
+		room := func(n int) error {
+			if !auditRoom.take(r.Context(), n, auditRoomWait) {
+				return errAuditNoRoom
+			}
+			taken += n
+			return nil
+		}
 		var held []admission.Event
+		heldSize := 0
+		storeHeld := func() {
+			for _, e := range held {
+				store.Add(e)
+			}
+			auditRoom.give(heldSize)
+			taken -= heldSize
+			held, heldSize = held[:0], 0
+		}
+		var noRoom error
 		keep := func(e admission.Event) {
 			e.Shorten()
+			n := heldBytes(e)
+			if noRoom != nil {
+				return
+			}
+			if noRoom = room(n); noRoom != nil {
+				return
+			}
+			heldSize += n
 			if held = append(held, e); len(held) >= maxHeldAuditEvents {
-				for _, e := range held {
-					store.Add(e)
-				}
-				held = held[:0]
+				storeHeld()
 			}
 		}
 		notRead := "" // why the request was not read in full, if it was not
-		err := scanAuditEvents(r.Body, maxAuditEventBytes, func(raw []byte) {
+		err := scanAuditEvents(r.Body, maxAuditEventBytes, room, func(raw []byte) error {
 			var item auditItem
 			if err := json.Unmarshal(raw, &item); err != nil {
 				notRead = "an event in it is not an audit event"
-				return
+				return nil
 			}
 			auditViolations(item, keep)
+			return noRoom
 		}, func(size int) {
 			notRead = fmt.Sprintf("an audit event of %d bytes in it is over the limit of %d", size, maxAuditEventBytes)
 		})
@@ -106,13 +136,18 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 			// is 200 all the same: Sentinel's audit forwarder sends what was
 			// not taken again, every second and without end.
 			notRead = "it could not be read to its end as audit events"
+		case errors.Is(err, errAuditNoRoom):
+			// The API server sends a batch again after any answer but a
+			// success, and so does Sentinel's audit forwarder.
+			auditSentBack.Add("", "", 1, "the requests under way left no room for what they held")
+			w.Header().Set("Retry-After", "1")
+			http.Error(w, "busy: send again", http.StatusTooManyRequests)
+			return
 		default:
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
-		for _, e := range held {
-			store.Add(e)
-		}
+		storeHeld()
 		// One for the request, however much of it was not read: how many
 		// events that was is not known.
 		if notRead != "" {

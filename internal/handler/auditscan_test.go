@@ -50,12 +50,13 @@ func auditItemsAsBefore(body []byte) ([]auditItem, error) {
 // scanned reads a body as it is read now.
 func scanned(t *testing.T, body string, max int) (items []auditItem, tooLarge []int, err error) {
 	t.Helper()
-	err = scanAuditEvents(strings.NewReader(body), max, func(raw []byte) {
+	err = scanAuditEvents(strings.NewReader(body), max, func(int) error { return nil }, func(raw []byte) error {
 		var item auditItem
 		if uerr := json.Unmarshal(raw, &item); uerr != nil {
 			t.Fatalf("handed something that is not an event: %v: %s", uerr, raw)
 		}
 		items = append(items, item)
+		return nil
 	}, func(size int) { tooLarge = append(tooLarge, size) })
 	return
 }
@@ -203,11 +204,12 @@ func TestABatchIsReadAnEventAtATime(t *testing.T) {
 	runtime.GC()
 	runtime.ReadMemStats(&before)
 	found, most := 0, uint64(0)
-	err := scanAuditEvents(body, 1<<20, func(raw []byte) {
+	err := scanAuditEvents(body, 1<<20, func(int) error { return nil }, func(raw []byte) error {
 		if found++; found%50 == 0 {
 			runtime.ReadMemStats(&after)
 			most = max(most, after.HeapAlloc)
 		}
+		return nil
 	}, func(int) { t.Fatal("an event of 300 KB was passed over") })
 	if err != nil || found != 401 {
 		t.Fatalf("found %d of 401 events, error %v", found, err)

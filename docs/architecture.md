@@ -416,6 +416,12 @@ agents', and the plain routes are the drop causes and the audit events. The
 handler is the one behind the audit webhook, which reads an `EventList`, a JSON
 array, or one event to a line alike.
 
+What the requests to that handler hold until they end, on both ports together,
+comes out of one room of 32 MiB (`maxHeldAuditBytes` in
+`internal/handler/auditroom.go`): a request that finds none is answered 429 and
+sent again by its sender, and one not ended in 30 seconds is given up
+([what Sentinel takes](audit-webhook.md#what-sentinel-takes)).
+
 ### 3.3 Ingestion health — knowing when we are blind
 
 The worst failure mode for a security console is looking like it is monitoring

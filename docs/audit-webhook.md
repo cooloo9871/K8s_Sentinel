@@ -59,6 +59,8 @@ warnings in it.
 - Either makes the request one that was not read in full. Such requests are counted, one for each whatever it held, shown on **Admission Events** in one line beside the counts, and logged
 - The events of a request are stored when its body has ended. A request whose connection breaks before that stores nothing and is answered 400, so that the batch sent again is stored once. This holds for up to 1000 events in a request (the API server sends 400, Sentinel's audit forwarder 200); a larger one is stored as it is read, and broken off and sent again it stores twice what had arrived. Sentinel cannot tell a batch sent again from a new one with the same refusals: a sender that repeats a batch which was answered 200 has its events counted twice
 - The answer is 200 in each of these cases, so that nothing is sent again that would be passed over again. A request with a wrong or missing token is answered 401
+- The requests under way have 32 MiB between them for what they hold until they end: the event each is reading and the events each has found. Three API servers that send every batch they may at once, 400 events in each, hold about a third of it. A request that finds no room waits up to 2 seconds for it and is then answered 429 with `Retry-After`, with nothing of it stored: the API server sends a batch again after any answer but a success, and so does Sentinel's audit forwarder. These requests are counted in the server log, not on the page, since nothing is lost unless the sender gives up
+- A request has 30 seconds to arrive in full, which is how long the API server waits for the answer. One that takes longer is given up as a broken connection is: nothing of it is stored and what it held is free again
 
 ## Keeping the address fixed
 

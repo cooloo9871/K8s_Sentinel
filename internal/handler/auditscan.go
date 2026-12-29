@@ -21,12 +21,14 @@ var (
 // The body is not held: the API server puts up to 400 events in a batch and
 // no limit on its bytes, and a batch was refused whole when it passed 4 MiB.
 // What is in memory here is one event, up to max bytes. An event longer than
-// that is passed over and its size given to tooLarge.
+// that is passed over and its size given to tooLarge. room is asked before
+// the memory for an event grows by n bytes, and is not told when the reading
+// is over. An error from room or from event ends the reading and is returned.
 //
 // Only where one event ends and the next begins is looked for. Whether an
 // event is sound is for whoever is handed it: raw is the event's bytes and is
 // overwritten by the next.
-func scanAuditEvents(r io.Reader, max int, event func(raw []byte), tooLarge func(size int)) error {
+func scanAuditEvents(r io.Reader, max int, room func(n int) error, event func(raw []byte) error, tooLarge func(size int)) error {
 	in := bufio.NewReaderSize(r, 64<<10)
 	var (
 		depth       int  // of objects and lists open
@@ -38,9 +40,20 @@ func scanAuditEvents(r io.Reader, max int, event func(raw []byte), tooLarge func
 		alone       bool   // the value at the top may be one event by itself
 		str, key    []byte // in such a value: its last string, and its last key
 		afterString bool
+		stopped     error // room or event said to stop
 	)
 	keep := func(c byte) {
 		if size++; len(buf) < max {
+			if len(buf) == cap(buf) {
+				more := cap(buf) + 4<<10 // to more than twice, up to max
+				if cap(buf)+more > max {
+					more = max - cap(buf)
+				}
+				if stopped = room(more); stopped != nil {
+					return
+				}
+				buf = append(make([]byte, 0, cap(buf)+more), buf...)
+			}
 			buf = append(buf, c)
 		}
 	}
@@ -48,11 +61,14 @@ func scanAuditEvents(r io.Reader, max int, event func(raw []byte), tooLarge func
 		if size > max {
 			tooLarge(size)
 		} else {
-			event(buf)
+			stopped = event(buf)
 		}
 		capturing, alone = false, false
 	}
 	for {
+		if stopped != nil {
+			return stopped
+		}
 		c, err := in.ReadByte()
 		if err == io.EOF {
 			if depth != 0 || inStr {
