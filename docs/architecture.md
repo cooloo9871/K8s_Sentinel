@@ -427,6 +427,27 @@ folds each node's ingestion state into its row so the agent view shows
 **Stream Down** when a Ready pod is not actually being ingested, and the
 dashboard raises a banner the moment any stream has failed.
 
+**The audit webhook is the one source Sentinel does not connect to.** The API
+server posts to it, so there is no stream whose state could be read, only what
+arrives. `auditWebhook` (`internal/handler/admission.go`) checks the token
+before anything of the body is read: the tokens it takes are the file
+`deploy/sentinel.yaml` mounts from the Secret `sentinel-audit-webhook`, read at
+each post so that a Secret made later needs no restart, and `AUDIT_WEBHOOK_TOKEN`
+where an earlier setup set it. With neither it refuses every post. The digests
+are compared in constant time, and the token is lifted out of the URL before
+the access logger sees the request.
+
+It tells `IngestionHealth` of every batch that got in
+(`AuditWebhookReceived`, whatever the batch held) and of every refusal
+(`AuditWebhookRefused`). The source is **refused** when the last refusal is
+later than the last batch, or less than 90 seconds old; **receiving** when a
+batch got in during the last 24 hours; otherwise **none**. The API server only
+posts when it has audit events, so a day is what separates a quiet API server
+from one that has stopped; with the policy in `docs/audit-webhook.md` an idle
+cluster posts every five seconds. The time of the last batch is written to
+`audit-webhook.json` in the data directory, at most once a minute. Beside audit
+forwarders the source is listed only when something was sent to it.
+
 ---
 
 ## 4. The topology graph
@@ -1475,8 +1496,8 @@ Persistence with `emptyDir` is a deliberate default, not a problem — mount a
 PersistentVolume (see §7 and [install.md](install.md#persistent-storage)) to keep
 data across restarts.
 
-**Resolved since first draft:** the audit webhook can now require a bearer token
-(v0.39.1), and cluster-wide `pods/exec` is gone — events are collected over the
+**Resolved since first draft:** the audit webhook takes nothing without its token
+(optional from v0.39.1; see §3.3), and cluster-wide `pods/exec` is gone — events are collected over the
 Tetragon and Hubble gRPC APIs (v0.43.0), so the ClusterRole no longer grants the
 exec that was equivalent to cluster-admin. Exec in Tetragon's namespace alone came
 back in v0.79.0, under a Role that can be removed (see §3.1, "What a process is

@@ -74,9 +74,11 @@ interface IngestSource extends RelayNodes {
   consecutiveFailures: number
   lastError?: string
   lastLostAt?: string
+  state?: string
 }
 
-const TONE_ACCENT = { loading: '#6b7280', ok: '#28a745', down: '#dc3545' }
+// A source that is missing without having failed is neither green nor red.
+const TONE_ACCENT = { loading: '#6b7280', missing: '#6b7280', ok: '#28a745', down: '#dc3545' }
 
 export function DashboardPage() {
   const navigate = useNavigate()
@@ -139,7 +141,7 @@ export function DashboardPage() {
       .then((d: { sources: IngestSource[] }) => {
         setIngestProblems((d.sources ?? []).filter(s => isIngestProblem(s) || !!s.unavailableNodes))
         setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
-        setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit'))
+        setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook'))
       })
       .catch(() => {})
       .finally(() => setFlowsAsked(true))
@@ -200,7 +202,7 @@ export function DashboardPage() {
           <ul className="mt-1.5 space-y-0.5 text-xs">
             {ingestProblems.map(s => (
               <li key={`${s.kind}:${s.name}`}>
-                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
+                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : s.kind === 'audit-webhook' ? 'Audit log' : s.kind === 'audit' ? `Audit log on ${s.name}` : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
               </li>
             ))}
           </ul>
@@ -213,8 +215,8 @@ export function DashboardPage() {
           icon={<IconBroadcast size={26} />}
           label="Event Sources"
           value={sources ? `${sources.reporting} / ${sources.total}` : '—'}
-          sub={!sources ? 'Loading…' : sources.problems.length > 0 ? sources.problems.join(' · ') : 'All reporting'}
-          accent={TONE_ACCENT[!sources ? 'loading' : sources.problems.length > 0 ? 'down' : 'ok']}
+          sub={!sources ? 'Loading…' : [...sources.problems, ...sources.missing].join(' · ') || 'All reporting'}
+          accent={TONE_ACCENT[!sources ? 'loading' : sources.problems.length > 0 ? 'down' : sources.missing.length > 0 ? 'missing' : 'ok']}
         />}
         {can('events', 'view') && <StatCard
           icon={<IconAlertTriangle size={26} />}

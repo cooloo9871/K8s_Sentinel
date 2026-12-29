@@ -50,10 +50,14 @@ type Config struct {
 	// An LDAP directory, likewise.
 	LDAP         Directory
 	LDAPSettings *auth.DirectoryStore
-	// Shared secret for the kube-apiserver audit webhook. When set, the webhook
-	// requires it as a bearer token; when empty, the endpoint stays open — the
-	// route predates the token and existing apiserver configs carry none.
-	AuditWebhookToken string
+	// The token the kube-apiserver's audit webhook must send: as it was set in
+	// the environment, and the file it is read from when a post arrives. With
+	// neither the endpoint takes nothing.
+	AuditWebhookToken     string
+	AuditWebhookTokenFile string
+	// Where the audit webhook says what it received and refused. Left out, it
+	// is the store's.
+	Ingestion *k8s.IngestionHealth
 }
 
 // New builds the HTTP handler tree.
@@ -90,11 +94,12 @@ func New(cfg Config) http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(sameOriginWrites)
 
-	// Outside the session auth — the caller is the kube-apiserver, which has no
-	// session. With AuditWebhookToken set it requires that bearer token instead;
-	// left unprotected, anything in the cluster could forge admission events and
-	// flood the retention cap until the real ones are evicted.
-	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
+	// Outside the session auth: the caller is the kube-apiserver, which has no
+	// session. It has a token instead; see auditWebhook.
+	if cfg.Ingestion == nil && cfg.Store != nil {
+		cfg.Ingestion = cfg.Store.Ingestion()
+	}
+	r.Post(webhookPath, auditWebhook(cfg.Admission, auditWebhookTokens(cfg.AuditWebhookToken, cfg.AuditWebhookTokenFile), cfg.Ingestion))
 
 	// Public auth
 	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, directories, cfg.Secret, loginLimiter, cfg.Audit))
@@ -549,8 +554,12 @@ func liftWebhookToken(next http.Handler) http.Handler {
 		// Everything after the base path is the token, slashes included — a
 		// base64 token carries them, and refusing those turned each delivery
 		// into a 404 with the secret printed in the access log on every retry.
-		if seg, ok := strings.CutPrefix(r.URL.Path, webhookPath+"/"); ok && seg != "" {
-			r.Header.Set("X-Audit-Webhook-Token", seg)
+		// A URL that ends in the slash has an empty one, and is refused as
+		// that rather than not found.
+		if seg, ok := strings.CutPrefix(r.URL.Path, webhookPath+"/"); ok {
+			if seg != "" {
+				r.Header.Set("X-Audit-Webhook-Token", seg)
+			}
 			r.URL.Path = webhookPath
 			r.URL.RawPath = ""
 			// The access logger prints the raw RequestURI, not the parsed path —

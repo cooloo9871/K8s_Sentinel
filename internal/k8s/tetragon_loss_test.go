@@ -36,7 +36,7 @@ func TestLostEventsAreCountedOnTheirSource(t *testing.T) {
 		t.Fatalf("tetragon = %+v, want 7 lost on a connected stream", st)
 	}
 	snap := h.Snapshot()
-	if hub := snap[len(snap)-1]; hub.Lost != 9 || hub.LastLostAt == "" {
+	if hub := snap[1]; hub.Lost != 9 || hub.LastLostAt == "" {
 		t.Fatalf("hubble = %+v, want 9 lost", hub)
 	}
 }

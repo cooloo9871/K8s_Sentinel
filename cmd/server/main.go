@@ -94,6 +94,7 @@ func main() {
 	go admissionStore.Run(ctx, typedClient)
 	// The port Sentinel's own agents report to: flows, and audit events.
 	store.Ingestion().LoadAuditPositions(data("audit-forwarders.json"))
+	store.Ingestion().LoadAuditWebhook(data("audit-webhook.json"))
 	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore, store.Ingestion()))
 	store.StartAgentListener(ctx)
 
@@ -218,9 +219,11 @@ func main() {
 		// Handler builds the directory itself from where its settings are kept.
 		DirectorySettings: auth.NewDirectoryStore(data("directory.json")),
 		LDAPSettings:      auth.NewLDAPStore(data("ldap.json")),
-		// Optional shared secret for the audit webhook. Unset keeps the endpoint
-		// open, matching apiserver configs written before the token existed.
-		AuditWebhookToken: os.Getenv("AUDIT_WEBHOOK_TOKEN"),
+		// The audit webhook's token: where the manifest mounts the Secret
+		// sentinel-audit-webhook, and as it was set before that Secret was
+		// mounted. With neither the endpoint is closed.
+		AuditWebhookToken:     os.Getenv("AUDIT_WEBHOOK_TOKEN"),
+		AuditWebhookTokenFile: auditWebhookTokenFile,
 	}
 
 	mux := http.NewServeMux()
@@ -280,6 +283,10 @@ func main() {
 	auditStore.Flush()
 	log.Printf("shutdown complete")
 }
+
+// auditWebhookTokenFile is the key token of the Secret sentinel-audit-webhook,
+// where deploy/sentinel.yaml mounts it.
+const auditWebhookTokenFile = "/etc/sentinel/audit-webhook/token"
 
 func envOr(name, fallback string) string {
 	if v := os.Getenv(name); v != "" {

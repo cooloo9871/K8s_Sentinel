@@ -83,6 +83,9 @@ interface IngestSource extends RelayNodes {
   lastError?: string
   lost?: number
   lastLostAt?: string
+  // The API server's audit webhook only.
+  state?: string
+  lastErrorAt?: string
 }
 
 // hubbleState maps the raw source into a display state. A "Cilium not detected"
@@ -102,6 +105,7 @@ export function TetragonStatusPage() {
   const [agents, setAgents] = useState<TetragonAgent[]>([])
   const [hubble, setHubble] = useState<IngestSource | null>(null)
   const [audit, setAudit] = useState<IngestSource[]>([])
+  const [webhook, setWebhook] = useState<IngestSource | null>(null)
   const [scan, setScan] = useState<VulnOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -119,6 +123,7 @@ export function TetragonStatusPage() {
         const ing = await fetch(withBase('/api/ingestion/health')).then(r => r.json())
         setHubble((ing.sources ?? []).find((s: IngestSource) => s.kind === 'hubble') ?? null)
         setAudit((ing.sources ?? []).filter((s: IngestSource) => s.kind === 'audit'))
+        setWebhook((ing.sources ?? []).find((s: IngestSource) => s.kind === 'audit-webhook') ?? null)
       } catch { /* leave hubble as-is */ }
       // Best-effort for the same reason.
       try { setScan(await vulnApi.overview()) } catch { /* leave as-is */ }
@@ -342,12 +347,45 @@ export function TetragonStatusPage() {
             </CardContent>
           </Card>
 
-          {/* The audit forwarders, on a cluster that reads the API server's
-              audit log from its nodes. */}
-          {audit.length > 0 && (
+          {/* The audit log: what the API server sends to the webhook, and the
+              forwarders on a cluster that reads the log from its nodes. */}
+          {(webhook || audit.length > 0) && (
             <>
               <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">Audit log</h5>
               <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+                {webhook && (
+                  <Card className={webhook.state === 'refused' ? 'border-destructive/40 bg-destructive/5' : ''}>
+                    <CardHeader className="border-b pb-3">
+                      <div className="flex items-center justify-between">
+                        <CardTitle className="text-sm font-semibold">API server</CardTitle>
+                        {webhook.state === 'refused' ? (
+                          <Badge variant="destructive" className="font-medium">Refused</Badge>
+                        ) : webhook.state === 'receiving' ? (
+                          <Badge className="bg-green-500/15 text-green-700 font-medium">Receiving</Badge>
+                        ) : (
+                          <Badge className="bg-muted text-muted-foreground font-medium">Nothing Received</Badge>
+                        )}
+                      </div>
+                    </CardHeader>
+                    <CardContent className="pt-3 text-xs space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last batch</span>
+                        <span>{webhook.lastEventAt ? formatTWTime(webhook.lastEventAt) : 'None yet'}</span>
+                      </div>
+                      {webhook.state === 'refused' && (
+                        <>
+                          <div className="flex justify-between">
+                            <span className="text-muted-foreground">Last refused</span>
+                            <span className="text-destructive font-medium">{formatTWTime(webhook.lastErrorAt)}</span>
+                          </div>
+                          <div className="mt-2 rounded bg-destructive/10 px-2 py-1 text-destructive break-words">
+                            {webhook.lastError}
+                          </div>
+                        </>
+                      )}
+                    </CardContent>
+                  </Card>
+                )}
                 {audit.map(a => (
                   <Card key={a.name} className={!a.connected ? 'border-destructive/40 bg-destructive/5' : ''}>
                     <CardHeader className="border-b pb-3">

@@ -41,6 +41,32 @@ ensure_helm() {
   HELM="${HELM_TMP}/${os}-${arch}/helm"
 }
 
+# ── Audit webhook token ───────────────────────────────────────────────────────
+
+# The audit webhook takes nothing without a token (docs/audit-webhook.md), so
+# an installation gets one: random, in a Secret the manifest mounts. Before the
+# manifest, so that Sentinel starts with it, which needs the namespace first.
+# A Secret that is already there is kept as it is, and no token is printed.
+# Each is asked on its own line, so a kubectl that failed does not read as
+# "not there".
+namespace="$(kubectl get namespace sentinel-system --ignore-not-found -o name)"
+if [ -z "$namespace" ]; then
+  kubectl create namespace sentinel-system --save-config
+fi
+audit_secret="$(kubectl get secret sentinel-audit-webhook -n sentinel-system --ignore-not-found -o name)"
+if [ -n "$audit_secret" ]; then
+  echo "[audit-webhook] the token Secret is already there, kept as it is"
+else
+  echo "[audit-webhook] making a token in the Secret sentinel-audit-webhook"
+  audit_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  if [ "${#audit_token}" -ne 48 ]; then
+    echo "[audit-webhook] could not make a random token" >&2
+    exit 1
+  fi
+  printf '%s' "$audit_token" | kubectl create secret generic sentinel-audit-webhook -n sentinel-system --from-file=token=/dev/stdin
+  unset audit_token
+fi
+
 # ── Sentinel ──────────────────────────────────────────────────────────────────
 
 # First, because the namespace is the first document in the manifest and

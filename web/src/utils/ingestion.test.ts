@@ -9,23 +9,23 @@ const flows = (over: object = {}) => ({ name: 'relay', connected: true, consecut
 describe('summarizeSources', () => {
   it('counts each kind of source once', () => {
     const s = summarizeSources([agent('n1'), agent('n2'), agent('n3')], flows(), 'ok')
-    expect(s).toEqual({ reporting: 3, total: 3, problems: [] })
+    expect(s).toEqual({ reporting: 3, total: 3, problems: [], missing: [] })
   })
 
   it('leaves out a source the cluster does not have', () => {
     const noCilium = flows({ connected: false, lastError: 'Cilium not detected' })
-    expect(summarizeSources([agent('n1')], noCilium, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
-    expect(summarizeSources([agent('n1')], null, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
+    expect(summarizeSources([agent('n1')], noCilium, 'muted')).toEqual({ reporting: 1, total: 1, problems: [], missing: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted')).toEqual({ reporting: 1, total: 1, problems: [], missing: [] })
   })
 
   it('names the nodes Tetragon is not delivering from', () => {
     const s = summarizeSources(
       [agent('n1'), agent('n2', { ingestConnected: false }), agent('n3', { ready: false })], flows(), 'ok')
-    expect(s).toEqual({ reporting: 2, total: 3, problems: ['Tetragon on n2, n3'] })
+    expect(s).toEqual({ reporting: 2, total: 3, problems: ['Tetragon on n2, n3'], missing: [] })
   })
 
   it('counts Tetragon as down when no agent is found', () => {
-    expect(summarizeSources([], flows(), 'muted')).toEqual({ reporting: 1, total: 2, problems: ['Tetragon'] })
+    expect(summarizeSources([], flows(), 'muted')).toEqual({ reporting: 1, total: 2, problems: ['Tetragon'], missing: [] })
   })
 
   it('names a failed flow stream by where the flows come from', () => {
@@ -36,7 +36,7 @@ describe('summarizeSources', () => {
 
   it('does not count a flow stream still coming up as failed', () => {
     const starting = flows({ connected: false })
-    expect(summarizeSources([agent('n1')], starting, 'muted')).toEqual({ reporting: 1, total: 1, problems: [] })
+    expect(summarizeSources([agent('n1')], starting, 'muted')).toEqual({ reporting: 1, total: 1, problems: [], missing: [] })
   })
 
   it('names a source that is connected and dropping events', () => {
@@ -46,7 +46,7 @@ describe('summarizeSources', () => {
     const s = summarizeSources(
       [agent('n1', { ingestLastLostAt: recent }), agent('n2', { ingestLastLostAt: old })],
       flows({ lastLostAt: recent }), 'muted', now)
-    expect(s).toEqual({ reporting: 0, total: 2, problems: ['Tetragon losing events on n1', 'Hubble losing flows'] })
+    expect(s).toEqual({ reporting: 0, total: 2, problems: ['Tetragon losing events on n1', 'Hubble losing flows'], missing: [] })
     expect(summarizeSources([agent('n1', { ingestLastLostAt: old })], flows({ lastLostAt: old }), 'muted', now).problems).toEqual([])
   })
 
@@ -54,7 +54,7 @@ describe('summarizeSources', () => {
     const now = Date.parse('2026-01-01T00:10:00Z')
     const missing = flows({ unavailableNodes: 1, unavailableNodeNames: ['m1'], lastLostAt: '2026-01-01T00:09:00Z' })
     expect(summarizeSources([agent('n1')], missing, 'muted', now))
-      .toEqual({ reporting: 1, total: 2, problems: ['Hubble on m1'] })
+      .toEqual({ reporting: 1, total: 2, problems: ['Hubble on m1'], missing: [] })
     expect(summarizeSources([agent('n1')], flows({ unavailableNodes: 0 }), 'muted', now).problems).toEqual([])
   })
 
@@ -62,16 +62,33 @@ describe('summarizeSources', () => {
     const now = Date.parse('2026-01-01T00:10:00Z')
     const fw = (name: string, over: object = {}) => ({ name, connected: true, ...over })
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2')]))
-      .toEqual({ reporting: 2, total: 2, problems: [] })
+      .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2', { connected: false })]).problems)
       .toEqual(['Audit log on m2'])
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1', { lastLostAt: '2026-01-01T00:09:00Z' })]).problems)
       .toEqual(['Audit log losing events on m1'])
   })
 
+  it('counts the audit log on every cluster, and one that is not sent as missing, not as a problem', () => {
+    const hook = (state: string) => ({ name: 'kube-apiserver', connected: state === 'receiving', state })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('receiving')]))
+      .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('none')]))
+      .toEqual({ reporting: 1, total: 2, problems: [], missing: ['No audit log'] })
+  })
+
+  it('counts an audit log that is refused as a source that is not delivering', () => {
+    const refused = { name: 'kube-apiserver', connected: false, state: 'refused' }
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [refused]))
+      .toEqual({ reporting: 1, total: 2, problems: ['Audit log refused'], missing: [] })
+    // Beside forwarders that report it is still one source, and still refused.
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [{ name: 'm1', connected: true }, refused]))
+      .toEqual({ reporting: 1, total: 2, problems: ['Audit log refused'], missing: [] })
+  })
+
   it('counts a scanner that is stale or unreadable as not reporting', () => {
-    expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
-    expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'] })
+    expect(summarizeSources([agent('n1')], flows(), 'warn')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'], missing: [] })
+    expect(summarizeSources([agent('n1')], flows(), 'down')).toEqual({ reporting: 2, total: 3, problems: ['Trivy Operator'], missing: [] })
   })
 })
 

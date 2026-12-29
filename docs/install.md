@@ -205,6 +205,8 @@ kubectl apply -f deploy/sentinel.yaml
 kubectl apply -n <tetragon namespace> -f deploy/tetragon-grpc-policy.yaml
 ```
 
+Options A and B also make the token the audit webhook asks for. Applied this way Sentinel has none and takes no audit log until you [make the Secret](audit-webhook.md#the-token).
+
 On a cluster without Cilium, add the flow agents, which Options A and B apply for you:
 
 ```bash
@@ -434,7 +436,7 @@ kubectl delete clustersbomreports,clusterconfigauditreports,clusterrbacassessmen
 
 Leave these alone if you read them with another tool; Sentinel does not use them.
 
-**Re-applying `deploy/sentinel.yaml` puts back what the file says.** If you changed the Deployment or the Service by editing the file (a PersistentVolumeClaim in place of the `emptyDir`, `AUDIT_WEBHOOK_TOKEN`, a pinned image tag, a `NodePort`), carry those edits into the new file before applying it, or apply your own copy. Applied as it comes, the data volume goes back to `emptyDir`, which is an empty Sentinel with the `admin` / `admin` account, and an audit webhook token set in the file is dropped. Changes made with `kubectl set env` or `kubectl patch`, and a `clusterIP` you chose, are kept.
+**Re-applying `deploy/sentinel.yaml` puts back what the file says.** If you changed the Deployment or the Service by editing the file (a PersistentVolumeClaim in place of the `emptyDir`, a pinned image tag, a `NodePort`), carry those edits into the new file before applying it, or apply your own copy. Applied as it comes, the data volume goes back to `emptyDir`, which is an empty Sentinel with the `admin` / `admin` account. Changes made with `kubectl set env` or `kubectl patch`, and a `clusterIP` you chose, are kept. The [audit webhook's token](audit-webhook.md#the-token) is in a Secret of its own and is not touched: an `AUDIT_WEBHOOK_TOKEN` that an earlier file set from the Secret `sentinel-audit-webhook` is dropped from the Deployment, and the same Secret is read through the mount the file has now.
 
 **Upgrading to v0.70.0, from any version:** re-apply `deploy/sentinel.yaml`, then restart Sentinel. The `VulnerabilityGate` kind gains what the Scanned Images rule and the Not counted list of a Vulnerability Limit read. Without it a Scanned Images policy admits everything and a limit counts every vulnerability, and Sentinel's log says the kind is older than it. From this version the kind keeps fields it does not know, so later versions will not need this step for it. Policies made before v0.70.0 are unchanged and still open in the form.
 
@@ -594,7 +596,7 @@ bash deploy/uninstall.sh --dry-run   # shows what would be removed
 bash deploy/uninstall.sh             # asks, then removes
 ```
 
-It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents and audit forwarders where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way. So does `sentinel-host-connections`, the tracing policy Sentinel keeps for itself.
+It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts and stored events included, and the flow agents and audit forwarders where they were installed), Trivy Operator with its Trivy server, Tetragon, and what the installer Job left. The audit webhook's token goes with the namespace: an install after it makes a new one, which the API server's [audit webhook file](audit-webhook.md#when-the-audit-log-does-not-arrive) has to be given. The quarantine policy and the quarantine labels go as well, because a pod left isolated with no Sentinel to release it would stay that way. So does `sentinel-host-connections`, the tracing policy Sentinel keeps for itself.
 
 | Option | Effect |
 |---|---|
@@ -722,7 +724,7 @@ volumes:
 | `FLOW_COLLECTOR_ADDR` | `:9443` | Where Sentinel listens for its own agents: the flow agents on a cluster without Cilium, and the audit forwarders on OpenShift. Closed until one of them is installed. The `sentinel-flows` Service and the agents' `TARGET_PORT` must agree with it |
 | `GOMEMLIMIT` | nine tenths of the container's memory limit | How much memory Sentinel lets itself use before it collects harder. Read from the container's limit when unset; set it only to override that. |
 | `HUBBLE_RELAY_TLS` / `TETRAGON_GRPC_TLS` | *(unset)* | Set to `true` when the endpoint serves TLS; `*_CA` names a CA file when the certificate is not signed by a system root, and `*_SERVER_NAME` names the identity to verify against (required for the Tetragon agents, which are dialed by pod IP) |
-| `AUDIT_WEBHOOK_TOKEN` | *(unset)* | Token the [audit webhook](audit-webhook.md) requires when set, carried at the end of the webhook URL; unset leaves the endpoint open |
+| `AUDIT_WEBHOOK_TOKEN` | *(unset)* | A token the [audit webhook](audit-webhook.md) takes beside the one in the Secret `sentinel-audit-webhook`, for a cluster that set its token this way with an earlier version. The Secret is the way to set it now. With neither, the audit webhook refuses every post |
 | `JWT_SECRET` | *(unset)* | Session-token signing key, at least 32 characters. Inject it from a Kubernetes Secret and sessions survive Pod restarts without a PersistentVolume; unset, the key lives in `DATA_DIR/.jwt-secret` and on an `emptyDir` regenerates on every restart, logging everyone out |
 | `TRIVY_IMAGE` | `mirror.gcr.io/aquasec/trivy:0.76.1` | The Trivy image registry scans run |
 | `TRIVY_INSECURE` | *(unset)* | `true` has registry scans verify no certificate, neither the database mirror's nor the scanned registry's. For a mirror with a certificate Trivy cannot be made to trust |

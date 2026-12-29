@@ -31,7 +31,105 @@ type IngestionHealth struct {
 	audit        map[string]*auditSource
 	auditPath    string
 	auditSavedAt time.Time
-	now          func() time.Time
+	// The API server's audit webhook: when a batch last got in, and when a
+	// post was last refused for its token.
+	webhook        webhookSource
+	webhookPath    string
+	webhookSavedAt time.Time
+	now            func() time.Time
+}
+
+type webhookSource struct {
+	receivedAt time.Time
+	refusedAt  time.Time
+	noToken    bool // the last refusal was for want of a token here
+}
+
+const (
+	// An API server sends a batch when it has audit events, so one whose
+	// policy records little is quiet for hours and still connected. One that
+	// sent nothing for a day has stopped sending.
+	webhookQuietAfter = 24 * time.Hour
+	// An API server that is refused comes back within seconds. While posts
+	// are still being refused this recently, batches that get in beside them
+	// do not end the state: one API server of several is still refused.
+	webhookRefusingFor = auditSilentAfter
+)
+
+// LoadAuditWebhook reads when the API server last got a batch in, and keeps
+// writing it there: after a restart a quiet API server is still one that was
+// heard from, not one that sends nothing.
+func (h *IngestionHealth) LoadAuditWebhook(path string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.webhookPath = path
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var saved struct {
+		ReceivedAt time.Time `json:"receivedAt"`
+	}
+	if json.Unmarshal(data, &saved) == nil {
+		h.webhook.receivedAt = saved.ReceivedAt
+	}
+}
+
+// AuditWebhookReceived records a batch from the API server, whatever was in
+// it.
+func (h *IngestionHealth) AuditWebhookReceived() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	h.webhook.receivedAt = now
+	if h.webhookPath != "" && now.Sub(h.webhookSavedAt) >= time.Minute {
+		h.webhookSavedAt = now
+		if data, err := json.Marshal(map[string]time.Time{"receivedAt": now.UTC()}); err == nil {
+			tmp := h.webhookPath + ".tmp"
+			if os.WriteFile(tmp, data, 0600) == nil {
+				os.Rename(tmp, h.webhookPath)
+			}
+		}
+	}
+}
+
+// AuditWebhookRefused records a post that was refused: for a wrong or missing
+// token, or because Sentinel has none to compare it with.
+func (h *IngestionHealth) AuditWebhookRefused(noToken bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.webhook.refusedAt, h.webhook.noToken = h.now(), noToken
+}
+
+// webhookStatus is the API server's audit webhook as Event Sources shows it.
+func (h *IngestionHealth) webhookStatus(now time.Time) SourceStatus {
+	w := h.webhook
+	st := SourceStatus{
+		Kind:        "audit-webhook",
+		Name:        "kube-apiserver",
+		State:       "none",
+		LastEventAt: rfc3339(w.receivedAt),
+	}
+	refused := !w.refusedAt.IsZero() && now.Sub(w.refusedAt) < webhookQuietAfter
+	switch {
+	case refused && (w.refusedAt.After(w.receivedAt) || now.Sub(w.refusedAt) < webhookRefusingFor):
+		st.State = "refused"
+		st.LastError = "A post with a wrong or missing token was refused"
+		if w.noToken {
+			st.LastError = "Sentinel has no audit webhook token, so every post is refused"
+		}
+		st.LastErrorAt = rfc3339(w.refusedAt)
+	case !w.receivedAt.IsZero() && now.Sub(w.receivedAt) < webhookQuietAfter:
+		st.State = "receiving"
+		st.Connected = true
+	}
+	return st
 }
 
 // auditSource is one node's audit forwarder as it last reported.
@@ -141,8 +239,10 @@ type sourceHealth struct {
 
 // SourceStatus is the outward, JSON-friendly snapshot of one source's health.
 type SourceStatus struct {
-	Kind                string `json:"kind"` // "tetragon" | "hubble"
-	Name                string `json:"name"` // node name for Tetragon, "hubble" for Hubble
+	Kind string `json:"kind"` // "tetragon" | "hubble" | "audit" | "audit-webhook"
+	Name string `json:"name"` // node name for Tetragon, "hubble" for Hubble
+	// The audit webhook only: "receiving", "none" or "refused".
+	State               string `json:"state,omitempty"`
 	Connected           bool   `json:"connected"`
 	ConsecutiveFailures int    `json:"consecutiveFailures"`
 	EventCount          uint64 `json:"eventCount"`
@@ -405,6 +505,15 @@ func (h *IngestionHealth) Snapshot() []SourceStatus {
 			st.LastError = "The audit forwarder on this node has stopped reporting"
 			st.LastErrorAt = rfc3339(a.heardAt.Add(auditSilentAfter))
 		}
+		out = append(out, st)
+	}
+	// The API server's own webhook, on every cluster. Beside forwarders, which
+	// are there because the API server cannot be given a webhook, only while
+	// something is sent to it: the audit log arrives by the forwarders there,
+	// and a post that was refused hours ago says nothing against that.
+	st := h.webhookStatus(now)
+	arriving := st.State == "receiving" || st.State == "refused" && now.Sub(h.webhook.refusedAt) < webhookRefusingFor
+	if len(nodes) == 0 || arriving {
 		out = append(out, st)
 	}
 	return out
