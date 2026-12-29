@@ -1,0 +1,39 @@
+# The agent container of deploy/flow-agent.yaml, sending to the recorder on the
+# host instead of to Sentinel. Same image, same settings; no certificate, and
+# address translation asked for outright (the nodes recorded on have nf_nat).
+apiVersion: v1
+kind: Namespace
+metadata: {name: sentinel-system}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata: {name: sentinel-flow-agent, namespace: sentinel-system}
+spec:
+  selector: {matchLabels: {app: sentinel-flow-agent}}
+  template:
+    metadata: {labels: {app: sentinel-flow-agent}}
+    spec:
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      tolerations: [{operator: Exists}]
+      containers:
+      - name: agent
+        image: quay.io/netobserv/netobserv-ebpf-agent:v2.0.2-community
+        securityContext: {privileged: true, runAsUser: 0}
+        env:
+        - {name: EXPORT, value: grpc}
+        - {name: TARGET_HOST, value: "__HOST__"}
+        - {name: TARGET_PORT, value: "__PORT__"}
+        - name: AGENT_IP
+          valueFrom: {fieldRef: {fieldPath: status.hostIP}}
+        - {name: ENABLE_PKT_DROPS, value: "true"}
+        - {name: ENABLE_DNS_TRACKING, value: "true"}
+        - {name: DNS_TRACKING_PORT, value: "53,5353"}
+        - {name: ENABLE_PKT_TRANSLATION, value: "true"}
+        - {name: CACHE_MAX_FLOWS, value: "30000"}
+        resources: {requests: {cpu: 100m, memory: 64Mi}, limits: {memory: 800Mi}}
+        volumeMounts:
+        - {name: kernel-debug, mountPath: /sys/kernel/debug, mountPropagation: Bidirectional}
+      volumes:
+      - name: kernel-debug
+        hostPath: {path: /sys/kernel/debug, type: Directory}

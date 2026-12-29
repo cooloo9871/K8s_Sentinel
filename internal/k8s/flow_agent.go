@@ -38,10 +38,15 @@ const (
 // dropped the packet. Everything else the kernel drops (a connection closing,
 // a checksum, a full queue) is not a denial, and drawing it as one would teach
 // people to ignore the colour. Only causes measured on a real cluster are
-// here: OVS_DROP_EXPLICIT is what OVN-Kubernetes and Antrea drop with.
+// here: OVS_DROP_EXPLICIT is what OVN-Kubernetes and Antrea drop with, and the
+// packet filter's is what Calico and kindnet do. A filter rule drops for other
+// ends than a policy's too, so that one counts only as deniedOpening says.
 var policyDropCauses = map[string]bool{
 	"OVS_DROP_EXPLICIT": true,
+	packetFilterDrop:    true,
 }
+
+const packetFilterDrop = "SKB_DROP_REASON_NETFILTER_DROP"
 
 // detectFlowAgent reports whether the flow agents are installed.
 func (s *Store) detectFlowAgent(ctx context.Context) bool {
@@ -62,11 +67,11 @@ type flowTranslator struct {
 	// with their names. A kernel numbers its causes as it was built, so two
 	// nodes of one cluster can disagree, and do during an upgrade.
 	causes map[string]map[uint32]string
-	// Agent address → when it last said so, which it does every fifteen
-	// seconds for as long as it runs.
-	causesAt map[string]time.Time
-	conns    map[connKey]connState
-	seen     int
+	conns  map[connKey]connState
+	// Connection, let through or dropped → the agent whose records of it are
+	// the ones kept.
+	reporters map[reportKey]reporter
+	seen      int
 	// When the address map was last read again for an unknown pod address.
 	namesRead time.Time
 }
@@ -81,8 +86,21 @@ type connState struct {
 	at        time.Time
 }
 
+type reportKey struct {
+	conn    connKey
+	dropped bool
+}
+
+type reporter struct {
+	agent string
+	// Whether its records are of the connection to a Service's address, read
+	// by their translation.
+	translated bool
+	at         time.Time
+}
+
 func newFlowTranslator() *flowTranslator {
-	return &flowTranslator{causes: map[string]map[uint32]string{}, causesAt: map[string]time.Time{}, conns: map[connKey]connState{}}
+	return &flowTranslator{causes: map[string]map[uint32]string{}, conns: map[connKey]connState{}, reporters: map[reportKey]reporter{}}
 }
 
 // setCauses records a node's numbering. all is every cause the node's kernel
@@ -97,21 +115,7 @@ func (t *flowTranslator) setCauses(agentIP string, all map[string]uint32) {
 	}
 	t.mu.Lock()
 	t.causes[agentIP] = picked
-	t.causesAt[agentIP] = time.Now()
 	t.mu.Unlock()
-}
-
-// agentOn reports whether an agent is running on the node, going by how
-// recently one there last reported.
-func (t *flowTranslator) agentOn(node string, nodes NodeIPMap, now time.Time) bool {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	for ip, at := range t.causesAt {
-		if nodes.IPToName[ip] == node && now.Sub(at) < time.Minute {
-			return true
-		}
-	}
-	return false
 }
 
 // ofCluster reports whether an address is a node's or inside a pod network.
@@ -137,7 +141,54 @@ const (
 	tcpSYNExtras = 0x20 | 0x40 | 0x80
 
 	connMemory = 10 * time.Minute
+	// How long a connection stays with the agent that reported it after that
+	// agent's last record of it. An agent reports a connection in use every
+	// few seconds.
+	reporterMemory = time.Minute
 )
+
+// firstToReport says whether a record of a connection is from the agent whose
+// records of it are kept: the first to send one that was kept.
+//
+// A connection between two nodes is seen by the agent of each, and counted
+// from both it is twice what happened. Which of the two sees it as it was is
+// not the same everywhere: with a tunnel the agent cannot read, the node a
+// connection through a Service was opened on has it with the Service's address
+// and nothing else, and the node it arrived on is the only one to have it with
+// the pod's. So no node is preferred; one is kept to.
+//
+// One agent can have a connection twice as well, to a Service's address with
+// its translation and as it went on from there, and is kept to one of the two
+// the same way. An answer is in the second form only, and counts for neither.
+func (t *flowTranslator) firstToReport(agent string, translated, reply bool, key reportKey, now time.Time) bool {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.reporters[key]
+	if ok && now.Sub(r.at) < reporterMemory {
+		if r.agent != agent || (!reply && r.translated != translated) {
+			return false
+		}
+		r.at = now
+		t.reporters[key] = r
+		return true
+	}
+	if !reply {
+		t.reporters[key] = reporter{agent: agent, translated: translated, at: now}
+	}
+	return true
+}
+
+// deniedOpening says whether what a packet filter dropped is a connection
+// being refused: the packet that opens one, with nothing of the connection let
+// through. A filter also drops packets of a connection that is open, ones its
+// connection tracking no longer knows, and those are not a policy's denial.
+// UDP and the rest open nothing, and are denied where all of it was dropped.
+func deniedOpening(r *pbflow.Record) bool {
+	if r.GetTransport().GetProtocol() == 6 {
+		return unansweredSYN(r.GetPktDropLatestFlags()) && r.GetFlags()&^(tcpSYN|tcpSYNExtras) == 0
+	}
+	return r.GetPktDropPackets() >= r.GetPackets()
+}
 
 // isReply says whether a record runs from the answering end to the opening
 // end. The topology draws the request and drops the reply, so getting this
@@ -160,6 +211,11 @@ func (t *flowTranslator) isReply(proto uint32, src, dst string, srcPort, dstPort
 		for k, c := range t.conns {
 			if now.Sub(c.at) > connMemory {
 				delete(t.conns, k)
+			}
+		}
+		for k, r := range t.reporters {
+			if now.Sub(r.at) > reporterMemory {
+				delete(t.reporters, k)
 			}
 		}
 	}
@@ -314,7 +370,17 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	// A Service address is neither end of a connection. The same connection is
 	// reported again with the pod's address once the CNI has translated it,
 	// and that is the record to keep.
+	//
+	// Not where the Service ends at something that is no pod: a node, for the
+	// API server and for pods on the host network. Past the translation that
+	// connection is seen with the node's address for the pod that opened it,
+	// or not at all. The agent says in the record to the Service's address
+	// what it was translated to, and that is taken for where it went.
 	srcInfo, dstInfo := ips[src], ips[dst]
+	translated := false
+	if to := pbAddr(r.GetXlat().GetDstAddr()); dstInfo.Kind == "service" && to != "" && ips[to].Kind == "" && r.GetPackets() > 0 {
+		dst, dstInfo, translated = to, IPInfo{}, true
+	}
 	if srcInfo.Kind == "service" || dstInfo.Kind == "service" {
 		return CiliumFlow{}, false
 	}
@@ -348,6 +414,7 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	}
 
 	proto := r.GetTransport().GetProtocol()
+	conn := connKey{a: src, b: dst, proto: proto}
 	switch proto {
 	case 6:
 		f.Protocol = "TCP"
@@ -371,34 +438,53 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	default:
 		f.SrcPort = r.GetTransport().GetSrcPort()
 		f.DstPort = r.GetTransport().GetDstPort()
-		f.IsReply = t.isReply(proto,
-			fmt.Sprintf("%s:%d", src, f.SrcPort), fmt.Sprintf("%s:%d", dst, f.DstPort),
-			f.SrcPort, f.DstPort, r.GetFlags(), now)
+		if translated {
+			f.DstPort = r.GetXlat().GetDstPort()
+		}
+		conn.a, conn.b = fmt.Sprintf("%s:%d", src, f.SrcPort), fmt.Sprintf("%s:%d", dst, f.DstPort)
+		f.IsReply = t.isReply(proto, conn.a, conn.b, f.SrcPort, f.DstPort, r.GetFlags(), now)
+	}
+	if conn.a > conn.b {
+		conn.a, conn.b = conn.b, conn.a
+	}
+
+	// A NodePort kube-proxy refuses: nothing sent there got anywhere, and the
+	// drop the kernel reports of it reads like a policy's. The record of the
+	// packet and the record of its drop do not always come as one, so both
+	// are left out here. The list of those ports is half a minute old at
+	// most, and a Service may have got its first ready pod since: what the
+	// record itself shows got through (an answer, or the translation on to
+	// another address, which is not the rewriting of the source alone) is
+	// kept whatever the list says.
+	to := pbAddr(r.GetXlat().GetDstAddr())
+	through := r.GetFlags()&^(tcpSYN|tcpSYNExtras) != 0 || (to != "" && to != dst)
+	if !through && nodes.refuses(dst, f.Protocol, f.DstPort, srcInfo.Kind == "" && !ofCluster(src, nodes)) {
+		return CiliumFlow{}, false
 	}
 
 	if r.GetPktDropPackets() > 0 {
 		t.mu.Lock()
 		name, policy := t.causes[agent][r.GetPktDropLatestDropCause()]
 		t.mu.Unlock()
-		if policy {
-			f.Verdict = "dropped"
-			// The wording IsPolicyDenial looks for, then the kernel's own name.
-			f.DropReason = "POLICY_DENIED (" + name + ")"
-		}
-	}
-
-	// A connection between pods on two nodes is reported by the agent of each,
-	// and counted twice. The one on the node of the pod that opened it is
-	// kept, as long as an agent is reporting from there. A drop is reported
-	// once, where it happened, and is always kept.
-	if f.Verdict == "allowed" && srcInfo.Kind == "pod" && dstInfo.Kind == "pod" && srcInfo.Node != dstInfo.Node {
-		opener := srcInfo
-		if f.IsReply {
-			opener = dstInfo
-		}
-		if f.NodeName != "" && opener.Node != "" && f.NodeName != opener.Node && t.agentOn(opener.Node, nodes, now) {
+		denied := policy && (name != packetFilterDrop || deniedOpening(r))
+		// The packet filter is kube-proxy's as well, and whoever else wrote
+		// a rule. A policy governs pods: with a pod at neither end it was no
+		// policy. The opening did not get through either way.
+		if denied && name == packetFilterDrop && len(ips) > 0 && srcInfo.Kind != "pod" && dstInfo.Kind != "pod" {
 			return CiliumFlow{}, false
 		}
+		if denied {
+			f.Verdict = "dropped"
+			// The wording IsPolicyDenial looks for, then the kernel's own name.
+			f.DropReason = "POLICY_DENIED (" + strings.TrimPrefix(name, "SKB_DROP_REASON_") + ")"
+		}
+	}
+	// A record of no packet on any interface is a packet the node dropped (the
+	// last of a connection that closed, one for a socket that is gone) or an
+	// address translation, each reported by itself. Nothing in it says anything
+	// got through.
+	if f.Verdict == "allowed" && r.GetPackets() == 0 {
+		return CiliumFlow{}, false
 	}
 
 	// A record of nothing but the opening packet is a connection asked for
@@ -409,6 +495,9 @@ func (t *flowTranslator) translate(r *pbflow.Record, ips map[string]IPInfo, node
 	// and turned a refused connection blue. One that is answered is reported
 	// again with the packets that followed, and is kept then.
 	if proto == 6 && f.Verdict == "allowed" && unansweredSYN(r.GetFlags()) {
+		return CiliumFlow{}, false
+	}
+	if !t.firstToReport(agent, translated, f.IsReply, reportKey{conn: conn, dropped: f.Verdict == "dropped"}, now) {
 		return CiliumFlow{}, false
 	}
 	f.Answered = proto == 6 && f.Verdict == "allowed" && r.GetFlags()&tcpSYNACK != 0

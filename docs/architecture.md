@@ -246,6 +246,50 @@ one list of names that make a flow `dropped`. Flows are not taken for the first
 20 seconds, nor from a node that has not reported: a drop that cannot be judged
 would be drawn as an allowed connection.
 
+**Two causes count, and one of them only sometimes.** `OVS_DROP_EXPLICIT` is a
+policy's and nothing else's. `SKB_DROP_REASON_NETFILTER_DROP` is what Calico,
+kindnet and every network that enforces policy with iptables or nftables drop
+with, and also what any other filter rule drops with: a packet connection
+tracking no longer knows, a Service with a source range. `deniedOpening` takes
+it for a denial where the packet dropped opens a connection (a bare SYN, with
+nothing but a SYN seen of the connection) or, for UDP and the rest, where every
+packet of the record was dropped. `AttributeFlowDenial` still has to find a
+policy that governs either end before a Security Event is made of it.
+
+**The packet filter is not only policy's.** kube-proxy refuses there too: a
+NodePort of a Service with no ready pod (`REJECT`), and one with
+`externalTrafficPolicy: Local` on a node with none of its pods (`DROP`). Both
+are the opening packet dropped with `NETFILTER_DROP`, the same as a denial, and
+for UDP the record of the packet and the record of its drop do not always come
+as one, so the packet alone reads as allowed. `ListNodeIPMap` lists both kinds
+(`refusedPorts`) from the Services and their EndpointSlices, and `translate`
+leaves out every record to a node's address on such a port: to the first kind
+whatever the source, to the second where the source is outside the cluster,
+which is what that setting is about under every way kube-proxy can be run. The
+list is as old as the node map, half a minute at most, and a Service gets its
+first ready pod in between, so a record that itself shows the connection got
+through (a TCP flag beyond the opening's, or a translation) is kept whatever
+the list says. Wrong the other way, after the last ready pod is gone, the
+refusals are recorded as they look until the list is read again: preferred to
+leaving out a connection that worked. For
+the rest of the filter (a host firewall, a source range) one rule holds without
+asking which rule it was: a policy governs pods, so a drop with a pod at
+neither end is no policy's and is left out. What is left is a pod's connection
+to a node that some other rule drops, which is still taken for a denial.
+
+**A record of no packet is not traffic.** The agent's drop hook is the kernel's
+`kfree_skb`, and it reports a drop whether or not any of its interface hooks saw
+the connection: the last packet of one that closed, a packet for a socket that
+is gone. Such a record has `pkt_drop_packets` and no `packets`, and unless the
+cause is a policy's it is left out. Kept, as it was up to v0.98.0, it was an
+allowed flow for a connection that may never have been, sometimes the wrong way
+round. An address translation is reported the same way, by itself and with no
+`packets`, and is left out the same way: one was all there was of an opening
+nobody answered that left under the node's address. The hooks are also not the
+node's alone where nodes share a kernel (kind):
+each agent reports every node's drops and translations, so a denial is kept from one agent only,
+the way a connection is.
+
 **What a record lacks, and where it comes from** (`translate`):
 
 | | From |
@@ -259,10 +303,48 @@ would be drawn as an allowed connection.
 Records to or from a Service address are skipped (the same connection is
 reported again with the pod's), as are multicast, broadcast and IPv6 link-local.
 
+**A Service that ends at a node.** The API server, and any Service of pods on
+the host network, is translated to a node's address. Past the translation the
+connection is to the node from the node (the pod's address rewritten on the way
+out), or stays inside the node where no interface carries it, so nothing reports
+it with the pod that opened it. The agents run with `ENABLE_PKT_TRANSLATION`
+where `/proc/kallsyms` has `nf_nat_manip_pkt` (asked for where it is missing,
+the agent fails to attach and does not start, so the container's command looks
+first and says in the log when it runs without),
+which hooks the kernel's `nf_nat_manip_pkt` and adds to the record of the
+connection to the Service's address what that address was translated to
+(`xlat`). Where that is no pod's address, `translate` takes the record for the
+connection to it, with the port translated to. Where it is a pod's, the record
+is skipped as before and the pod's own record is the one. kube-proxy in iptables
+and nftables mode and OVN-Kubernetes translate with that kernel function; IPVS
+does not, and there these connections are still not recorded.
+
+**One connection, one reporter** (`firstToReport`). A connection between two
+nodes is in the records of both agents. The node the connection was opened on
+used to be the one believed. That loses every connection through a Service to a
+pod on another node where the tunnel between nodes is one the agent cannot
+read: its hooks expect an Ethernet header, and an IP-in-IP device (Calico's
+default) has none. The opening node then has the connection with the Service's
+address and nothing else, the node it arrived on is the only one to have it with
+the pod's, and that record was thrown away. Now the first agent whose record of
+a connection is kept is the one whose records of it are kept, for as long as it
+goes on reporting it (a minute after its last). The same holds for the two
+forms one agent may have of a connection to a Service that ends at a node,
+translated and as it left the node; the answer comes in the second form only and
+passes either way, since it is not counted and is what `markAnswered` needs.
+`testdata/flowagent` holds what the agents of real clusters sent, one directory
+per network, and `TestRecordedClusters` replays each.
+
 `ovnNodeAddresses` reads OVN-Kubernetes' node annotations for the pod subnets,
 which that CNI does not put in `node.Spec.PodCIDR`, and names two addresses of
 each node that pod traffic carries: the second of its subnet, and its address in
-the join network.
+the join network. `calicoNodeAddresses` names the address Calico gives a node on
+each of its tunnels, which is the source of what the node itself sends to a pod
+on another node. Calico also takes pod addresses from blocks of its own, outside
+every node's `PodCIDR`, so `ListNodeIPMap` adds the range of the whole cluster
+(`GetClusterCIDR`, read once): without it no address of a Calico cluster was
+"inside a pod network", a new pod's first connections were not looked up, and
+they stood on the graph as a bare address until the address map was next read.
 
 **An unanswered SYN is no connection.** A connection a policy refuses is
 reported twice: where the SYN left the pod, untouched, and where it was dropped.

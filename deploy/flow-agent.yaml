@@ -112,6 +112,25 @@ spec:
           securityContext:
             privileged: true
             runAsUser: 0
+          # What a Service's address was translated to, said in the record of
+          # the connection to that address. A connection to the API server,
+          # or to any Service of pods on the host network, is seen nowhere
+          # else with the pod that opened it. Read from the kernel's own
+          # address translation (nf_nat), which kube-proxy (iptables and
+          # nftables) and OVN-Kubernetes use. Asked for on a node that has
+          # none, the agent does not start, so there it runs without.
+          command:
+            - /bin/sh
+            - -c
+            - |
+              if grep -q ' nf_nat_manip_pkt' /proc/kallsyms; then
+                export ENABLE_PKT_TRANSLATION=true
+              elif grep -q . /proc/kallsyms; then
+                echo 'No nf_nat_manip_pkt in /proc/kallsyms, so this node has no nf_nat: running without address translation. Connections to the API server and to Services of pods on the host network are not recorded from this node.'
+              else
+                echo 'Could not read /proc/kallsyms, so could not tell whether this node has nf_nat: running without address translation. Connections to the API server and to Services of pods on the host network are not recorded from this node.'
+              fi
+              exec /netobserv-ebpf-agent
           env:
             - name: EXPORT
               value: grpc
@@ -140,6 +159,14 @@ spec:
                   fieldPath: status.hostIP
             - name: ENABLE_PKT_DROPS
               value: "true"
+            # How many flows the agent holds between two sendings, five seconds
+            # apart. One connection is several: each direction, on each
+            # interface it crosses, before and after a Service's translation.
+            # What does not fit is not recorded. The agent's own default of
+            # 5000 kept two thirds of 420 connections a second and a quarter
+            # of 1000; this keeps all of 1000, in about 120Mi.
+            - name: CACHE_MAX_FLOWS
+              value: "30000"
             - name: ENABLE_DNS_TRACKING
               value: "true"
             # A DNS Service on port 53 is often served by pods on 5353
