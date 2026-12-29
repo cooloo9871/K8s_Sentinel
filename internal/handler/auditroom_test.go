@@ -184,14 +184,14 @@ func TestBatchesOfAPIServersAreNotMadeToWait(t *testing.T) {
 // request is given up after auditReadTime. On the agents' port as well.
 func TestASenderThatStopsDoesNotKeepItsRoom(t *testing.T) {
 	for name, handler := range map[string]func(*admission.Store) http.Handler{
-		"the webhook": func(s *admission.Store) http.Handler { return admissionWebhook(s, "") },
+		"the webhook": func(s *admission.Store) http.Handler { return admissionWebhook(s) },
 		"the agents' port": func(s *admission.Store) http.Handler {
 			return AgentAuditHandler(s, k8s.NewIngestionHealth())
 		},
 		"behind everything a request goes through": func(s *admission.Store) http.Handler {
 			dir := t.TempDir()
 			return New(Config{Users: auth.NewUserStore(filepath.Join(dir, "users.json")), Secret: []byte("0123456789abcdef0123456789abcdef"),
-				Store: k8s.NewStore(nil, nil, nil, filepath.Join(dir, "templates.json")), Security: security.NewStore(filepath.Join(dir, "security.json")), Admission: s})
+				Store: k8s.NewStore(nil, nil, nil, filepath.Join(dir, "templates.json")), Security: security.NewStore(filepath.Join(dir, "security.json")), Admission: s, AuditWebhookToken: "the-token"})
 		},
 	} {
 		setAuditRoom(t, 1<<20, 20*time.Millisecond)
@@ -208,7 +208,7 @@ func TestASenderThatStopsDoesNotKeepItsRoom(t *testing.T) {
 		}
 		t.Cleanup(func() { conn.Close() })
 		body := strings.Join(refusals(0, 20), "\n") + "\n"
-		fmt.Fprintf(conn, "POST "+webhookPath+" HTTP/1.1\r\nHost: x\r\n%s: node-1\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", k8s.AuditNodeHeader, len(body), body)
+		fmt.Fprintf(conn, "POST "+webhookPath+"/the-token HTTP/1.1\r\nHost: x\r\n%s: node-1\r\nTransfer-Encoding: chunked\r\n\r\n%x\r\n%s\r\n", k8s.AuditNodeHeader, len(body), body)
 
 		took := false
 		for end := time.Now().Add(150 * time.Millisecond); time.Now().Before(end) && !took; time.Sleep(5 * time.Millisecond) {

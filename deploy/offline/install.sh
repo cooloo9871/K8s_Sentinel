@@ -90,6 +90,51 @@ if [ -n "$RENDER_ONLY" ]; then
   exit 0
 fi
 
+# ── Audit webhook token ───────────────────────────────────────────────────────
+# As deploy/install.sh does it: a random token in a Secret the manifest
+# mounts, made before the manifest and only when there is none.
+namespace="$(kubectl get namespace sentinel-system --ignore-not-found -o name)"
+if [ -z "$namespace" ]; then
+  kubectl create namespace sentinel-system --save-config
+fi
+audit_secret="$(kubectl get secret sentinel-audit-webhook -n sentinel-system --ignore-not-found -o name)"
+if [ -n "$audit_secret" ]; then
+  echo "[audit-webhook] the token Secret is already there, kept as it is"
+  # Kept, but said: a Secret without a token under the key token leaves
+  # Sentinel without one. Counted, never read into a variable or printed.
+  if [ "$(kubectl get secret sentinel-audit-webhook -n sentinel-system -o jsonpath='{.data.token}' | base64 -d | tr -d ' \t\r\n' | wc -c)" -eq 0 ]; then
+    echo "[audit-webhook] WARNING: the Secret sentinel-audit-webhook has no token under the key token, so the audit webhook refuses every post: docs/audit-webhook.md" >&2
+  fi
+else
+  # A Sentinel that runs with AUDIT_WEBHOOK_TOKEN on its Deployment, as a value
+  # or from a Secret of another name, loses the variable when the manifest is
+  # applied below. Its token is put into the Secret instead of a new one, so
+  # the API server that sends it is not refused. Read into a variable and
+  # written from standard input: never in an argument list or the output.
+  audit_env='{.spec.template.spec.containers[*].env[?(@.name=="AUDIT_WEBHOOK_TOKEN")]'
+  audit_token="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.value}")"
+  if [ -z "$audit_token" ]; then
+    audit_from="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.valueFrom.secretKeyRef.name}")"
+    audit_key="$(kubectl get deployment sentinel -n sentinel-system --ignore-not-found -o jsonpath="$audit_env.valueFrom.secretKeyRef.key}")"
+    if [ -n "$audit_from" ] && [ -n "$audit_key" ]; then
+      audit_token="$(kubectl get secret "$audit_from" -n sentinel-system --ignore-not-found -o go-template="{{with index .data \"$audit_key\"}}{{.}}{{end}}" | base64 -d)"
+    fi
+  fi
+  if [ -n "$audit_token" ]; then
+    echo "[audit-webhook] the token this Sentinel runs with is kept: put into the Secret sentinel-audit-webhook"
+  else
+    echo "[audit-webhook] making a token in the Secret sentinel-audit-webhook"
+    echo "  an API server that sends its audit log needs it at the end of its webhook URL: docs/audit-webhook.md"
+    audit_token="$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    if [ "${#audit_token}" -ne 48 ]; then
+      echo "[audit-webhook] could not make a random token" >&2
+      exit 1
+    fi
+  fi
+  printf '%s' "$audit_token" | kubectl create secret generic sentinel-audit-webhook -n sentinel-system --from-file=token=/dev/stdin
+  unset audit_token
+fi
+
 # ── Sentinel ──────────────────────────────────────────────────────────────────
 # First: Tetragon is installed into the namespace this makes.
 echo "[sentinel] installing"

@@ -71,20 +71,34 @@ export interface SourcesSummary {
   reporting: number
   total: number
   problems: string[]
+  // Sources the cluster may do without on purpose: not delivering, and not a
+  // failure either.
+  missing: string[]
+}
+
+// The audit log as /api/ingestion/health gives it: a forwarder on a node, or
+// with a state the API server's own webhook.
+export interface AuditSource {
+  name: string
+  connected: boolean
+  lastLostAt?: string
+  state?: string
 }
 
 // How many of the cluster's event sources are delivering, each kind counted
-// once: Tetragon (every node's agent), the flow stream, the vulnerability
-// scanner. Tetragon is always counted. The other two are counted only when the
-// cluster has them, so a cluster without one is not short of a source.
+// once: Tetragon (every node's agent), the flow stream, the audit log, the
+// vulnerability scanner. Tetragon and the audit log are always counted. The
+// other two are counted only when the cluster has them, so a cluster without
+// one is not short of a source.
 export function summarizeSources(
   agents: SourceAgent[],
   flows: (IngestSourceLike & RelayNodes & { name?: string; lastLostAt?: string }) | null,
   scanner: 'ok' | 'warn' | 'down' | 'muted',
   now: number = Date.now(),
-  audit: { name: string; connected: boolean; lastLostAt?: string }[] = [],
+  audit: AuditSource[] = [],
 ): SourcesSummary {
   const problems: string[] = []
+  const missing: string[] = []
   let total = 1
   const down = agents.filter(a => !isAgentHealthy(a)).map(a => a.nodeName).sort()
   if (agents.length === 0) problems.push('Tetragon')
@@ -101,17 +115,24 @@ export function summarizeSources(
     else if (flows.unavailableNodes) problems.push(`${name} on ${missingNodes(flows)}`)
     else if (isLosing(flows.lastLostAt, now)) problems.push(`${name} losing flows`)
   }
-  // The audit forwarders, on a cluster that has them.
+  // The audit log: from the API server's webhook, or from the forwarders on a
+  // cluster that has them.
   if (audit.length > 0) {
     total++
-    const silent = audit.filter(a => !a.connected).map(a => a.name).sort()
-    const losing = audit.filter(a => isLosing(a.lastLostAt, now)).map(a => a.name).sort()
+    const webhook = audit.find(a => a.state)
+    const forwarders = audit.filter(a => !a.state)
+    const silent = forwarders.filter(a => !a.connected).map(a => a.name).sort()
+    const losing = forwarders.filter(a => isLosing(a.lastLostAt, now)).map(a => a.name).sort()
     if (silent.length > 0) problems.push(`Audit log on ${silent.join(', ')}`)
     else if (losing.length > 0) problems.push(`Audit log losing events on ${losing.join(', ')}`)
+    else if (forwarders.length > 0) { /* they deliver it, whatever is posted to the webhook */ }
+    else if (webhook?.state === 'refused') problems.push('Audit log refused')
+    else if (webhook?.state === 'stopped') problems.push('Audit log stopped')
+    else if (webhook?.state === 'none') missing.push('No audit log')
   }
   if (scanner !== 'muted') {
     total++
     if (scanner !== 'ok') problems.push('Trivy Operator')
   }
-  return { reporting: total - problems.length, total, problems }
+  return { reporting: total - problems.length - missing.length, total, problems, missing }
 }

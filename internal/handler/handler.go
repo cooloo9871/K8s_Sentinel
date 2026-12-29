@@ -50,10 +50,14 @@ type Config struct {
 	// An LDAP directory, likewise.
 	LDAP         Directory
 	LDAPSettings *auth.DirectoryStore
-	// Shared secret for the kube-apiserver audit webhook. When set, the webhook
-	// requires it as a bearer token; when empty, the endpoint stays open — the
-	// route predates the token and existing apiserver configs carry none.
-	AuditWebhookToken string
+	// The token the kube-apiserver's audit webhook must send: as it was set in
+	// the environment, and the file it is read from when a post arrives. With
+	// neither the endpoint takes nothing.
+	AuditWebhookToken     string
+	AuditWebhookTokenFile string
+	// Where the audit webhook says what it received and refused. Left out, it
+	// is the store's.
+	Ingestion *k8s.IngestionHealth
 }
 
 // New builds the HTTP handler tree.
@@ -84,17 +88,20 @@ func New(cfg Config) http.Handler {
 	loginLimiter := auth.NewLoginLimiter(5, time.Minute)
 	// Before the access logger, so the token never reaches the log.
 	r.Use(liftWebhookToken)
+	webhookTokens := auditWebhookTokens(cfg.AuditWebhookToken, cfg.AuditWebhookTokenFile)
+	r.Use(hideWebhookTokens(webhookTokens, r))
 	r.Use(unreadBodies)
 	r.Use(securityHeaders)
 	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(sameOriginWrites)
 
-	// Outside the session auth — the caller is the kube-apiserver, which has no
-	// session. With AuditWebhookToken set it requires that bearer token instead;
-	// left unprotected, anything in the cluster could forge admission events and
-	// flood the retention cap until the real ones are evicted.
-	r.Post(webhookPath, admissionWebhook(cfg.Admission, cfg.AuditWebhookToken))
+	// Outside the session auth: the caller is the kube-apiserver, which has no
+	// session. It has a token instead; see auditWebhook.
+	if cfg.Ingestion == nil && cfg.Store != nil {
+		cfg.Ingestion = cfg.Store.Ingestion()
+	}
+	r.Post(webhookPath, auditWebhook(cfg.Admission, webhookTokens, cfg.Ingestion))
 
 	// Public auth
 	r.Post("/api/auth/login", loginHandler(cfg.Users, cfg.Roles, directories, cfg.Secret, loginLimiter, cfg.Audit))
@@ -551,8 +558,12 @@ func liftWebhookToken(next http.Handler) http.Handler {
 		// Everything after the base path is the token, slashes included — a
 		// base64 token carries them, and refusing those turned each delivery
 		// into a 404 with the secret printed in the access log on every retry.
-		if seg, ok := strings.CutPrefix(r.URL.Path, webhookPath+"/"); ok && seg != "" {
-			r.Header.Set("X-Audit-Webhook-Token", seg)
+		// A URL that ends in the slash has an empty one, and is refused as
+		// that rather than not found.
+		if seg, ok := strings.CutPrefix(r.URL.Path, webhookPath+"/"); ok {
+			if seg != "" {
+				r.Header.Set("X-Audit-Webhook-Token", seg)
+			}
 			r.URL.Path = webhookPath
 			r.URL.RawPath = ""
 			// The access logger prints the raw RequestURI, not the parsed path —
@@ -564,6 +575,76 @@ func liftWebhookToken(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// hideWebhookTokens keeps the audit webhook's token out of the access log
+// where liftWebhookToken does not find it: in an address mistyped before the
+// token, which is not this route and would be printed whole at every try of
+// the API server, and in a query. The logger prints RequestURI; nothing is
+// routed by it.
+func hideWebhookTokens(tokens func() []string, routes chi.Routes) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			path := r.URL.Path
+			switch {
+			case path == webhookPath:
+				// Nothing is read from this route's query, and a token is the
+				// likeliest thing to have been put there.
+				r.RequestURI = webhookPath
+			case (strings.HasPrefix(strings.ToLower(path), "/api/") || r.Method != http.MethodGet && r.Method != http.MethodHead) &&
+				!routes.Match(chi.NewRouteContext(), r.Method, path):
+				// No route of the API: what the sender got wrong shows in the
+				// first parts of the path, and the rest may be a token that
+				// is not the one known here, or most of it.
+				r.RequestURI = unroutedPath(path)
+				fallthrough
+			default:
+				for _, token := range tokens() {
+					r.RequestURI = hideToken(r.RequestURI, token)
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
+	}
+}
+
+// unroutedPath is as much of a path that is no route as the access log
+// prints: its first three parts as long as they are plain words, as the parts
+// of a route are and a token is not, and nothing of a query.
+func unroutedPath(path string) string {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	kept := ""
+	for i, part := range parts {
+		if i == 3 || !plainWord(part) {
+			return kept + "/…"
+		}
+		kept += "/" + part
+	}
+	return kept
+}
+
+func plainWord(s string) bool {
+	if s == "" || len(s) > 24 {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func hideToken(uri, token string) string {
+	const hidden = "<token>"
+	for _, spelt := range []string{token, url.PathEscape(token), url.QueryEscape(token)} {
+		uri = strings.ReplaceAll(uri, spelt, hidden)
+	}
+	// Escaped in some other way: printed unescaped then.
+	if plain, err := url.PathUnescape(uri); err == nil && strings.Contains(plain, token) {
+		uri = strings.ReplaceAll(plain, token, hidden)
+	}
+	return uri
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

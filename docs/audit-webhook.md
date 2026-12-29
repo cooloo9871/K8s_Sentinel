@@ -5,6 +5,33 @@ which only cover violations that raise one. Pointing the kube-apiserver audit
 webhook at Sentinel gives complete coverage, including requests rejected
 straight from `kubectl apply`.
 
+Sentinel takes the audit log only from a sender that has its token, so the
+token comes first.
+
+## The token
+
+The installers (`deploy/install.sh`, `deploy/install-job.yaml` and the offline
+bundle's `install.sh`) make a random token and keep it in the Secret
+`sentinel-audit-webhook` in `sentinel-system`, under the key `token`. Read it:
+
+```bash
+kubectl -n sentinel-system get secret sentinel-audit-webhook -o jsonpath='{.data.token}' | base64 -d
+```
+
+A Sentinel installed by applying `deploy/sentinel.yaml` alone has no such
+Secret. Make it, and Sentinel takes it without a restart, within a minute or
+two: that is how often the kubelet brings a Secret into a running pod.
+
+```bash
+kubectl -n sentinel-system create secret generic sentinel-audit-webhook \
+  --from-literal=token="$(openssl rand -hex 24)"
+```
+
+`secrets "sentinel-audit-webhook" already exists` means there is a token
+already: read it as above and leave it.
+
+## The API server
+
 ```yaml
 # /etc/kubernetes/audit-policy.yaml
 apiVersion: audit.k8s.io/v1
@@ -20,6 +47,8 @@ rules:
       - RequestReceived
 ```
 
+The token goes at the **end of the server URL**:
+
 ```yaml
 # /etc/kubernetes/audit-webhook.yaml
 apiVersion: v1
@@ -27,7 +56,7 @@ kind: Config
 clusters:
   - name: sentinel
     cluster:
-      server: http://<sentinel-clusterip>/api/admission-events/webhook
+      server: http://<sentinel-clusterip>/api/admission-events/webhook/<token>
 users:
   - name: sentinel
 contexts:
@@ -38,6 +67,8 @@ contexts:
 current-context: default
 ```
 
+The file holds the token, so let only root read it (`chmod 600`).
+
 Add to the kube-apiserver flags:
 
 ```
@@ -45,6 +76,34 @@ Add to the kube-apiserver flags:
 --audit-webhook-config-file=/etc/kubernetes/audit-webhook.yaml
 --audit-webhook-batch-max-wait=5s
 ```
+
+On a cluster made with kubeadm the API server is a static pod and sees
+neither file until its manifest mounts them. Without the mounts it does not
+start again. So in `/etc/kubernetes/manifests/kube-apiserver.yaml`, put the
+three flags under `command:` and add, in the same edit:
+
+```yaml
+    volumeMounts:
+    - mountPath: /etc/kubernetes/audit-policy.yaml
+      name: audit-policy
+      readOnly: true
+    - mountPath: /etc/kubernetes/audit-webhook.yaml
+      name: audit-webhook
+      readOnly: true
+  volumes:
+  - name: audit-policy
+    hostPath:
+      path: /etc/kubernetes/audit-policy.yaml
+      type: File
+  - name: audit-webhook
+    hostPath:
+      path: /etc/kubernetes/audit-webhook.yaml
+      type: File
+```
+
+Both lists are there already: add the entries to them. Write both files before
+saving the manifest. The kubelet starts the API server again when the manifest
+is saved; `kubectl` answers again within a minute.
 
 ### What Sentinel takes
 
@@ -93,107 +152,147 @@ kubectl apply -f sentinel-service.yaml
 
 Keep this Service in a file of your own, applied after `deploy/sentinel.yaml`: re-applying the manifest with a Service that has a different or no `clusterIP` is refused or leaves yours in place, never silently moved. The range differs per cluster (`kubectl cluster-info dump | grep -m1 service-cluster-ip-range`), which is why the manifest does not set one.
 
-## Protecting the endpoint
+## Restarting the API server
 
-The apiserver posts audit batches to Sentinel's ClusterIP, so this endpoint sits
-outside the session auth — the apiserver has no session. Left open, anything in
-the cluster could forge admission events, and since retention evicts the oldest
-first, flooding fakes can push the real ones out. Protect it with a shared
-token:
-
-```bash
-kubectl -n sentinel-system create secret generic sentinel-audit-webhook \
-  --from-literal=token="$(openssl rand -hex 24)"
-```
-
-Give Sentinel the token as an environment variable, in the container spec of
-`deploy/sentinel.yaml`:
-
-```yaml
-        env:
-        - name: AUDIT_WEBHOOK_TOKEN
-          valueFrom:
-            secretKeyRef:
-              name: sentinel-audit-webhook
-              key: token
-```
-
-Then put the same value at the **end of the server URL** in the audit-webhook
-kubeconfig:
-
-```yaml
-# /etc/kubernetes/audit-webhook.yaml
-apiVersion: v1
-kind: Config
-clusters:
-  - name: sentinel
-    cluster:
-      server: http://<sentinel-clusterip>/api/admission-events/webhook/<the same value>
-users:
-  - name: sentinel
-contexts:
-  - name: default
-    context:
-      cluster: sentinel
-      user: sentinel
-current-context: default
-```
-
-In the URL, not as a kubeconfig `user.token` — **client-go silently refuses to
-send bearer tokens to a plain-HTTP server**. No error is raised anywhere: the
-apiserver just posts without the token and every delivery is rejected. The URL
-is sent as-is, so the token always arrives; Sentinel strips it before access
-logging, so it does not end up in its own logs. (A `user.token` does work if
-Sentinel is served over TLS — the endpoint accepts it as a bearer token too.)
-
-The apiserver reads this file at startup, so restart it after the change —
-editing the webhook kubeconfig alone does not restart the static pod; move its
-manifest out and back:
+The API server reads both files at startup. After changing its flags it
+restarts itself (a static pod). After changing only
+`/etc/kubernetes/audit-webhook.yaml` it does not: move its manifest out and
+back.
 
 ```bash
 sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/ && sleep 5 && \
   sudo mv /tmp/kube-apiserver.yaml /etc/kubernetes/manifests/
 ```
 
-With `AUDIT_WEBHOOK_TOKEN` unset the endpoint stays open, so existing setups
-keep working — but set it anywhere the cluster runs workloads you do not fully
-trust.
+Events start arriving within a few seconds; the **Source** filter on Admission
+Events shows which pipeline each event came from. On a cluster with several
+control-plane nodes, each API server has the two files and is restarted in
+turn.
 
-## When the tokens do not match
+## What the token protects
 
-If Sentinel has the token but the audit-webhook kubeconfig does not (or carries
-a different value), the apiserver's audit events are rejected and **silently
-stop appearing** — the Admission Events page just shows nothing new from the
-`audit` source. Two places say why:
+The API server posts audit batches to Sentinel's ClusterIP, so this endpoint
+sits outside the session sign-in: the API server has no session. Open, it let
+anything in the cluster forge Admission Events, and since retention evicts the
+oldest first, a flood of fakes pushed the real ones out. So:
 
-Sentinel's own log prints an explicit line, at most once a minute:
+- **A post without the token is refused**, with `401`, before its body is read, and nothing of it is stored. There is no setting that opens the endpoint
+- **A Sentinel that has no token refuses every post.** That is the state after `kubectl apply -f deploy/sentinel.yaml` with no Secret, and it ends when the Secret is made
+- **In the URL, not as a kubeconfig `user.token`.** client-go silently refuses to send bearer tokens to a plain-HTTP server. No error is raised anywhere: the API server posts without the token and every delivery is refused. The URL is sent as it is, so the token always arrives; Sentinel strips it before access logging, so it is in none of its logs. A `user.token` does work where Sentinel is reached over TLS, behind an ingress for one: the endpoint takes it as a bearer token too
+- **The installers never replace a Secret that is there**, and never print the token. Running one again, or upgrading, keeps the token the API server already has. A Secret that is there without a token under the key `token` is kept too, and the installer says so in one line: Sentinel then has no token
+- **Uninstalling removes the Secret** with the namespace. An install after it makes a new token, and unless the [address is fixed](#keeping-the-address-fixed) a new address: the API server's file needs both
+- **To change the token**, delete the Secret, make it again as [above](#the-token), put the new value in the URL on every control-plane node and restart each API server. Between the first step and the last the audit log is refused
+- **`AUDIT_WEBHOOK_TOKEN`**, the environment variable of earlier versions, is still taken, beside the token in the Secret. The manifest no longer sets it, and applying the manifest takes the variable off a Deployment whose own file had it. What then keeps its token is the Secret: see [upgrading](#upgrading-from-v0980-or-earlier)
+- **Not in Sentinel's log either way.** The token is taken off the address before the request is logged. Sent to an address mistyped before the token, or in a query, it is logged as `<token>` or not at all
+
+## When the audit log does not arrive
+
+**Event Sources** has the audit log as a source on every cluster, under **Audit
+log**, and says which of four things is the case:
+
+| State | Meaning |
+|---|---|
+| **Receiving** | Batches with the token arrive. Every batch counts, with a refusal in it or not; **Last batch** says when the last one came |
+| **Stopped** | Batches were arriving and none has come for longer than this API server is ever quiet. Something stopped them: the address in the API server's file is wrong (mistyped, or Sentinel's Service was made again with another address), the flags were lost in a control-plane upgrade, a NetworkPolicy is in the way. Admission Events is missing refusals from **Last batch** on |
+| **Refused** | Posts arrive with a wrong or missing token, or Sentinel has no token, and none gets in; the card says which, and when |
+| **Nothing Received** | No batch in the last 24 hours, or ever. The audit webhook is not set up. Admission Events then has only what raises a Warning Event |
+
+- **How long quiet is too long** is taken from the API server itself, since one whose policy records little posts seldom: three times its usual gap between two batches, at least 5 minutes and at most 24 hours. With the policy above an idle cluster posts every few seconds, so **Stopped** shows after 5 minutes
+- **Its usual gap is the second longest of the last eight days**: a gap counts once it has come twice. A cluster that posts once an hour shows **Stopped** in its first two hours, until the next batch each time, and is allowed three hours from its third hour on. A cluster that is only worked on by day shows **Stopped** in its first two nights and then no more; what was learnt of the nights is kept over the weekend, a long one included. The one time the audit log really was cut off changes nothing, however long that was: the next stop shows as soon as before. A second one within eight days does: the allowance is then three times the shorter of the two, until the first is nine days old
+- **Where the usual gap is eight hours or more**, as on that cluster, the allowance is the full 24 hours, and a quiet of 24 hours is **Nothing Received**: its weekends read **Receiving** for a day and then **Nothing Received**, in grey, and a real stop there reads the same, never **Stopped**. Sentinel goes by the gaps, not by the time of day
+- **Sentinel's own time down is not counted.** What it knows of the batches is kept in its data directory, with a [persistent volume](install.md#persistent-storage) over a restart of the pod as well. After a start the quiet is counted from the start
+- **Refused means nothing gets in.** It begins once posts were refused and no batch arrived for as long as this API server's batches are apart anyway (at least 30 seconds, at most 2 minutes), and it ends with the first batch that gets in, or 5 minutes after the last refused post; the card is then what it would have been without them
+- **A refused post beside batches that arrive changes nothing but a line**: the state stays **Receiving** and the card shows **Last refused**, for a day. Anything in the cluster can post to the endpoint without the token, and that is not the audit log failing. The cost: of several API servers, one that is refused while the others get in shows as **Last refused** only, not in red. Its own log says so, see below
+- **On a cluster that sends no audit log**, posts without the token that keep coming do read as **Refused**: Sentinel cannot tell them from an API server whose file lacks the token
+- **Where audit forwarders deliver the log** (OpenShift) the **API server** card is shown only while batches arrive at the webhook. Posts that are refused add no card and no red
+
+The Dashboard's **Event Sources** card counts the audit log as one of the
+cluster's sources: red, with **Audit log refused** or **Audit log stopped**,
+in those two states, and not counted as delivering, in grey with **No audit
+log**, when nothing is received.
+
+Two logs say the same as **Refused**. Sentinel's own, at most one line a
+minute:
 
 ```bash
 kubectl -n sentinel-system logs deploy/sentinel | grep audit-webhook
-# audit-webhook: rejected a request whose bearer token is missing or wrong —
-# AUDIT_WEBHOOK_TOKEN is set here, so the kube-apiserver's audit-webhook config
-# must carry the same value in its user token (see docs/audit-webhook.md);
-# its audit events are NOT being recorded
+# audit-webhook: rejected a request whose token is wrong or missing: the
+# kube-apiserver's audit-webhook config must carry the token of the Secret
+# sentinel-audit-webhook at the end of its server URL, ... its audit events
+# are NOT being recorded
 ```
 
-The kube-apiserver logs the failed deliveries on its side (a static pod, so on
-the control-plane node):
+And the API server's, a static pod, so on the control-plane node:
 
 ```bash
-kubectl -n kube-system logs kube-apiserver-<node> | grep -i audit
-# ... Failed to send audit events ... the server has asked for the client to
-# provide credentials
+kubectl -n kube-system logs kube-apiserver-<node> | grep "audit plugin"
+# Error in audit plugin 'webhook' affecting 12 audit events: the server has
+# asked for the client to provide credentials
 ```
 
-After fixing the token in `/etc/kubernetes/audit-webhook.yaml`, restart the
-kube-apiserver the same way as above — the audit-webhook kubeconfig is read at
-startup. The most common cause of a mismatch is carrying the token as a
-kubeconfig `user.token` instead of in the server URL: over plain HTTP,
-client-go silently drops bearer tokens, so the apiserver posts with no token
-at all and no error anywhere says why. After
-changing the flags, the kube-apiserver restarts itself (static pod) and events
-start arriving within a few seconds; the **Source** filter on Admission Events
-shows which pipeline each event came from.
+The most common cause is the token as a kubeconfig `user.token` instead of in
+the server URL, then a token that was changed or reinstalled on one side only.
+After fixing `/etc/kubernetes/audit-webhook.yaml`,
+[restart the API server](#restarting-the-api-server).
+
+### What the API server does with a refused batch
+
+It keeps the batch and sends it again four times, after about 10, 15, 22 and
+34 seconds (`--audit-webhook-initial-backoff`, 10 seconds, grows by half each
+time). After those 80 seconds it gives the batch up: its events are added to
+the metric `apiserver_audit_error_total{plugin="webhook"}`, and the API server
+writes the line above to its own log, followed by **every event of the batch,
+one `AUDIT:` line each**, about 450 bytes at the `Metadata` level. At 50
+audited requests a second that is 2 GB a day through the kubelet's log
+rotation, which then keeps only the last minutes of the API server's log. A request to the API server is never
+held up by this: in the default `batch` mode the events wait in a queue of
+10,000, apart from the request that caused them, and when the queue is full
+further events are dropped.
+
+What a refused API server holds in memory is therefore its last 80 seconds of
+audit events, and no more. On a kind cluster (Kubernetes 1.37, one API server)
+under 460 audited requests a second it used 600 MiB while every batch was
+refused, against 380 MiB while they were accepted: it rose for the first 80
+seconds and stayed there for the rest of five minutes. A quieter cluster holds
+correspondingly less. The
+latency of a write and the time the API server takes to restart were the same
+in both. Sentinel answers a refused post without reading it.
+
+It ends when the token is right. Nothing has to be cleared on either side, and
+what was given up in the meantime is not sent again.
+
+## Upgrading from v0.98.0 or earlier
+
+Up to v0.98.0 the endpoint was open unless `AUDIT_WEBHOOK_TOKEN` was set. An
+API server that sends its audit log **without a token** is refused from the
+moment Sentinel is upgraded, and Admission Events records nothing of it until
+the token is in the API server's file. Done in this order nothing is missed,
+because the version before takes a URL that ends in a token as well:
+
+1. **Make the Secret**, while the old version still runs: the `kubectl create secret` in [The token](#the-token). The old version does not read it. If it answers `already exists`, there is one: go on
+2. **Put the token at the end of the URL** in `/etc/kubernetes/audit-webhook.yaml` on every control-plane node and [restart each API server](#restarting-the-api-server). The old version goes on recording
+3. **Upgrade Sentinel.** It reads the Secret, which the installers keep as it is, and the batches already carry its token
+
+Then **Event Sources** shows **Receiving** under **Audit log**. Upgraded first,
+it shows **Refused** and the Dashboard's Event Sources card is red until steps
+1 and 2 are done (step 1 only if the installer has not made the Secret
+already); what the API server sent in between is not recorded.
+
+A cluster that **already sends a token**, set as `AUDIT_WEBHOOK_TOKEN`:
+
+- **Upgraded by `deploy/install.sh`, the installer Job or the offline bundle's `install.sh`**: nothing to do. Where there is no Secret `sentinel-audit-webhook` the installer puts the token the running Sentinel has into it, whether the variable held the value itself or took it from a Secret of any name, and makes no new one
+- **Upgraded by `kubectl apply -f deploy/sentinel.yaml`**, with the variable taken from the Secret `sentinel-audit-webhook` as this page used to say: nothing to do, the manifest mounts that Secret
+- **Upgraded by `kubectl apply -f deploy/sentinel.yaml`**, with the variable written into your copy of the manifest as a value or from another Secret: the apply takes the variable off and Sentinel is left without that token. Put it into the Secret first:
+
+  ```bash
+  kubectl -n sentinel-system create secret generic sentinel-audit-webhook \
+    --from-literal=token='<the value of AUDIT_WEBHOOK_TOKEN>'
+  ```
+
+- A variable set with `kubectl set env` stays through all of these
+
+Nothing is needed on a cluster that never set the audit webhook up (**Nothing
+Received**, as before but now said), or on OpenShift.
 
 ## OpenShift
 
@@ -208,7 +307,8 @@ kubectl apply -f deploy/audit-forwarder.yaml
 
 - **What it installs.** A DaemonSet, `sentinel-audit-forwarder`, on the control-plane nodes in `sentinel-system`. Each pod follows `/var/log/kube-apiserver/audit.log` and `/var/log/openshift-apiserver/audit.log`, the second for the resources that are OpenShift's own, a `Route` for one
 - **What leaves the node.** Only the requests an admission policy refused or warned about. The rest of the log, which is nearly all of it, is read and dropped where it is
-- **How it reaches Sentinel.** Over the port Sentinel's flow agents use, which takes a caller only with the certificate Sentinel issues them. `AUDIT_WEBHOOK_TOKEN` plays no part
+- **How it reaches Sentinel.** Over the port Sentinel's flow agents use, which takes a caller only with the certificate Sentinel issues them. The token above plays no part: the forwarders work with or without the Secret
+- **What Event Sources shows.** A card for each node's forwarder under **Audit log**. The **API server** card of the webhook is not there beside them, since nothing is meant to post to it; it appears only while batches with the token arrive there
 - **What it needs.** Root, to read a file only root may read, and on a node with SELinux the unconfined type. It has no capabilities, cannot gain any, and mounts the two log directories read only
 - **What it does not catch.** A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can; what it had to give up beyond that is counted, and **Event Sources** shows the count on that node's card under **Audit log**. A forwarder that starts again goes on from where it had read to, which Sentinel keeps for each node: requests refused while it was not running are still in the log and are passed on. They are missed only when the log was rotated in that time (what is in the rotated file is not read), or when Sentinel has no record of the node, as on a first install or after Sentinel's own data was lost: then the forwarder starts at the end of the log. A forwarder that has not reported for 90 seconds is shown as **Not Reporting**
 

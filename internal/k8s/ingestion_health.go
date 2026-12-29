@@ -31,7 +31,223 @@ type IngestionHealth struct {
 	audit        map[string]*auditSource
 	auditPath    string
 	auditSavedAt time.Time
-	now          func() time.Time
+	// The API server's audit webhook: when a batch last got in, how far apart
+	// its batches have been, and the posts refused for their token.
+	webhook        webhookSource
+	webhookPath    string
+	webhookSavedAt time.Time
+	// When this Sentinel began to listen: its own time down is not the audit
+	// log's silence.
+	started time.Time
+	now     func() time.Time
+}
+
+type webhookSource struct {
+	receivedAt time.Time
+	// Whether receivedAt is of this start: the gap to a batch from before it
+	// has Sentinel's time down in it and is not learnt.
+	heard bool
+	// The two longest gaps between batches of each of the last days.
+	gaps []webhookGaps
+	// The refusals now going on: when they began and the last of them.
+	refusedSince time.Time
+	refusedAt    time.Time
+	noToken      bool // the last refusal was for want of a token here
+}
+
+// webhookGaps is the two longest gaps between batches that ended on a day.
+type webhookGaps struct {
+	Day     time.Time     `json:"day"`
+	Longest time.Duration `json:"longest"`
+	Second  time.Duration `json:"second,omitempty"`
+}
+
+const (
+	// An API server posts when it has audit events, so how long it may be
+	// quiet is taken from how it has been posting: three times its usual
+	// gap, between these two bounds. Quiet beyond that, an audit log that was
+	// arriving has stopped.
+	webhookQuietFactor = 3
+	webhookQuietMin    = 5 * time.Minute
+	// Its usual gap is the second longest of these days: a gap counts once it
+	// has come twice. The nights of a cluster that is only worked on by day
+	// do, and are remembered over a week with a long weekend in it; the one
+	// time its audit log was cut off does not, however long that was.
+	webhookGapDays = 8
+	// After a day without a batch it is a cluster that sends no audit log.
+	webhookQuietAfter = 24 * time.Hour
+	// An API server that is refused comes back within the minute. Refusals
+	// older than this are over.
+	webhookRefusalsEnd = 5 * time.Minute
+	// A post anything in the cluster made is refused as the API server's is.
+	// So refusals count against the audit log only once no batch got in for
+	// longer than batches are apart here anyway: at least this long, and at
+	// most the two minutes below, since an API server gives a refused batch up
+	// after 80 seconds and one that posts seldom is then not heard refused
+	// again until its next.
+	webhookRefusedAfter    = 30 * time.Second
+	webhookRefusedAfterMax = 2 * time.Minute
+)
+
+// webhookSaved is what is kept of the audit webhook over a restart.
+type webhookSaved struct {
+	ReceivedAt time.Time     `json:"receivedAt"`
+	Gaps       []webhookGaps `json:"gaps,omitempty"`
+}
+
+// LoadAuditWebhook reads when the API server last got a batch in and how far
+// apart its batches were, and keeps writing them there: after a restart a
+// quiet API server is still one that was heard from, and is allowed the
+// quiet it had before.
+func (h *IngestionHealth) LoadAuditWebhook(path string) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	h.webhookPath = path
+	h.started = h.now()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	var saved webhookSaved
+	if json.Unmarshal(data, &saved) == nil {
+		w := &h.webhook
+		w.receivedAt, w.gaps = saved.ReceivedAt, saved.Gaps
+	}
+}
+
+// AuditWebhookReceived records a batch from the API server, whatever was in
+// it.
+func (h *IngestionHealth) AuditWebhookReceived() {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	now := h.now()
+	w := &h.webhook
+	// The gap this batch ends, before anything of the days is dropped. Not
+	// one in which it was being refused: that is not how it posts.
+	refused := w.refusedSince.After(w.receivedAt) && now.Sub(w.refusedAt) < webhookRefusalsEnd
+	if w.heard && !refused {
+		w.learn(now, min(now.Sub(w.receivedAt), webhookQuietAfter))
+	}
+	w.receivedAt, w.heard = now, true
+	path, save := h.webhookPath, h.webhookPath != "" && now.Sub(h.webhookSavedAt) >= time.Minute
+	if save {
+		h.webhookSavedAt = now
+	}
+	saved := webhookSaved{ReceivedAt: now.UTC()}
+	if save {
+		saved.Gaps = append(saved.Gaps, w.gaps...)
+	}
+	h.mu.Unlock()
+	// Written outside the lock, which every reader of the page waits for.
+	if save {
+		if data, err := json.Marshal(saved); err == nil {
+			tmp := path + ".tmp"
+			if os.WriteFile(tmp, data, 0600) == nil {
+				os.Rename(tmp, path)
+			}
+		}
+	}
+}
+
+// AuditWebhookRefused records a post that was refused: for a wrong or missing
+// token, or because Sentinel has none to compare it with.
+func (h *IngestionHealth) AuditWebhookRefused(noToken bool) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	now := h.now()
+	w := &h.webhook
+	// They begin anew after a pause, and after a batch that got in.
+	if w.refusedSince.IsZero() || now.Sub(w.refusedAt) >= webhookRefusalsEnd || w.receivedAt.After(w.refusedSince) {
+		w.refusedSince = now
+	}
+	w.refusedAt, w.noToken = now, noToken
+}
+
+// learn takes a gap that ended now into the day's two longest, and drops
+// the days that are too old.
+func (w *webhookSource) learn(now time.Time, gap time.Duration) {
+	day := now.UTC().Truncate(24 * time.Hour)
+	for len(w.gaps) > 0 && day.Sub(w.gaps[0].Day) >= webhookGapDays*24*time.Hour {
+		w.gaps = w.gaps[1:]
+	}
+	if n := len(w.gaps); n == 0 || !w.gaps[n-1].Day.Equal(day) {
+		w.gaps = append(w.gaps, webhookGaps{Day: day})
+	}
+	g := &w.gaps[len(w.gaps)-1]
+	switch {
+	case gap > g.Longest:
+		g.Longest, g.Second = gap, g.Longest
+	case gap > g.Second:
+		g.Second = gap
+	}
+}
+
+// usual is the second longest gap between batches of the last days.
+func (w webhookSource) usual(now time.Time) time.Duration {
+	var longest, second time.Duration
+	for _, g := range w.gaps {
+		if now.Sub(g.Day) >= (webhookGapDays+1)*24*time.Hour {
+			continue
+		}
+		for _, gap := range []time.Duration{g.Longest, g.Second} {
+			switch {
+			case gap > longest:
+				longest, second = gap, longest
+			case gap > second:
+				second = gap
+			}
+		}
+	}
+	return second
+}
+
+// quiet is how long this API server may be quiet between two batches.
+func (w webhookSource) quiet(now time.Time) time.Duration {
+	return min(max(webhookQuietFactor*w.usual(now), webhookQuietMin), webhookQuietAfter)
+}
+
+// webhookStatus is the API server's audit webhook as Event Sources shows it.
+func (h *IngestionHealth) webhookStatus(now time.Time) SourceStatus {
+	w := h.webhook
+	st := SourceStatus{
+		Kind:        "audit-webhook",
+		Name:        "kube-apiserver",
+		State:       "none",
+		LastEventAt: rfc3339(w.receivedAt),
+	}
+	if now.Sub(w.refusedAt) < webhookQuietAfter {
+		st.LastRefusedAt = rfc3339(w.refusedAt)
+	}
+	// Since the last batch, or since this Sentinel could have been sent one.
+	silent := now.Sub(w.receivedAt)
+	if h.started.After(w.receivedAt) {
+		silent = now.Sub(h.started)
+	}
+	refusedFor := min(max(w.usual(now), webhookRefusedAfter), webhookRefusedAfterMax)
+	switch {
+	case !w.refusedAt.IsZero() && now.Sub(w.refusedAt) < webhookRefusalsEnd &&
+		!w.receivedAt.After(w.refusedSince) && now.Sub(w.refusedSince) >= refusedFor:
+		st.State = "refused"
+		st.LastError = "Every post is refused: the token is wrong or missing"
+		if w.noToken {
+			st.LastError = "Every post is refused: Sentinel has no audit webhook token"
+		}
+		st.LastErrorAt = rfc3339(w.refusedAt)
+	case w.receivedAt.IsZero() || silent >= webhookQuietAfter:
+	case silent >= w.quiet(now):
+		st.State = "stopped"
+		st.LastError = "The API server has stopped sending its audit log"
+		st.LastErrorAt = rfc3339(now.Add(-silent).Add(w.quiet(now)))
+	default:
+		st.State = "receiving"
+		st.Connected = true
+	}
+	return st
 }
 
 // auditSource is one node's audit forwarder as it last reported.
@@ -141,8 +357,12 @@ type sourceHealth struct {
 
 // SourceStatus is the outward, JSON-friendly snapshot of one source's health.
 type SourceStatus struct {
-	Kind                string `json:"kind"` // "tetragon" | "hubble"
-	Name                string `json:"name"` // node name for Tetragon, "hubble" for Hubble
+	Kind string `json:"kind"` // "tetragon" | "hubble" | "audit" | "audit-webhook"
+	Name string `json:"name"` // node name for Tetragon, "hubble" for Hubble
+	// The audit webhook only: "receiving", "stopped", "none" or "refused",
+	// and the last post refused for its token, whatever the state.
+	State               string `json:"state,omitempty"`
+	LastRefusedAt       string `json:"lastRefusedAt,omitempty"`
 	Connected           bool   `json:"connected"`
 	ConsecutiveFailures int    `json:"consecutiveFailures"`
 	EventCount          uint64 `json:"eventCount"`
@@ -405,6 +625,13 @@ func (h *IngestionHealth) Snapshot() []SourceStatus {
 			st.LastError = "The audit forwarder on this node has stopped reporting"
 			st.LastErrorAt = rfc3339(a.heardAt.Add(auditSilentAfter))
 		}
+		out = append(out, st)
+	}
+	// The API server's own webhook, on every cluster. Beside forwarders, which
+	// are there because the API server cannot be given a webhook, only while
+	// its batches arrive: the audit log comes by the forwarders there, and a
+	// post that was refused says nothing against that.
+	if st := h.webhookStatus(now); len(nodes) == 0 || st.State == "receiving" {
 		out = append(out, st)
 	}
 	return out

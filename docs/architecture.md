@@ -447,6 +447,37 @@ folds each node's ingestion state into its row so the agent view shows
 **Stream Down** when a Ready pod is not actually being ingested, and the
 dashboard raises a banner the moment any stream has failed.
 
+**The audit webhook is the one source Sentinel does not connect to.** The API
+server posts to it, so there is no stream whose state could be read, only what
+arrives. `auditWebhook` (`internal/handler/admission.go`) checks the token
+before anything of the body is read: the tokens it takes are the file
+`deploy/sentinel.yaml` mounts from the Secret `sentinel-audit-webhook`, read at
+each post so that a Secret made later needs no restart, and `AUDIT_WEBHOOK_TOKEN`
+where an earlier setup set it. With neither it refuses every post. The digests
+are compared in constant time. The token is lifted out of the URL before the
+access logger sees the request (`liftWebhookToken`), and `hideWebhookTokens`
+takes it out of what the logger prints for every other request: an address
+mistyped before the token is not this route and would be logged whole. The
+check is in front of the read deadline and of the room audit requests hold
+between them, so a refused request takes none of either.
+
+It tells `IngestionHealth` of every batch that got in
+(`AuditWebhookReceived`, whatever the batch held, and before it is read: a
+batch told `429` for want of room is the API server sending all the same) and
+of every refusal (`AuditWebhookRefused`). From those the source is one of four
+(`webhookStatus`):
+
+- **refused**: refusals in the last 5 minutes, no batch since they began, and that for at least as long as batches are apart here (the longest gap, between 30 seconds and 2 minutes). A refused post beside batches that arrive is therefore only a time on the source, `lastRefusedAt`: anything in the cluster can post without the token
+- **none**: no batch ever, or none for 24 hours
+- **stopped**: none for longer than this API server may be quiet, which is three times its usual gap between two batches, between 5 minutes and 24 hours. The usual gap is the second longest of the last eight days (`webhookGaps`, the two longest of each day): a gap counts once it has come twice, so the nights of a cluster worked on by day are learnt in two and kept over a long weekend, and one outage teaches nothing. A gap is measured before old days are dropped. A gap in which posts were refused is not learnt, nor the one across a restart
+- **receiving** otherwise
+
+The quiet is counted from the last batch or from Sentinel's start, whichever
+is later: its own time down is not the audit log's silence. The time of the
+last batch and the gaps are written to `audit-webhook.json` in the data
+directory, at most once a minute and outside the lock. Beside audit forwarders
+the source is listed only while it is receiving.
+
 ---
 
 ## 4. The topology graph
@@ -1578,8 +1609,8 @@ Persistence with `emptyDir` is a deliberate default, not a problem — mount a
 PersistentVolume (see §7 and [install.md](install.md#persistent-storage)) to keep
 data across restarts.
 
-**Resolved since first draft:** the audit webhook can now require a bearer token
-(v0.39.1), and cluster-wide `pods/exec` is gone — events are collected over the
+**Resolved since first draft:** the audit webhook takes nothing without its token
+(optional from v0.39.1; see §3.3), and cluster-wide `pods/exec` is gone — events are collected over the
 Tetragon and Hubble gRPC APIs (v0.43.0), so the ClusterRole no longer grants the
 exec that was equivalent to cluster-admin. Exec in Tetragon's namespace alone came
 back in v0.79.0, under a Role that can be removed (see §3.1, "What a process is

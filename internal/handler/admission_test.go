@@ -15,7 +15,7 @@ import (
 
 func postAudit(store *admission.Store, body io.Reader) *httptest.ResponseRecorder {
 	w := httptest.NewRecorder()
-	admissionWebhook(store, "")(w, httptest.NewRequest("POST", "/api/admission-events/webhook", body))
+	admissionWebhook(store)(w, httptest.NewRequest("POST", "/api/admission-events/webhook", body))
 	return w
 }
 

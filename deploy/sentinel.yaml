@@ -354,6 +354,11 @@ spec:
               mountPath: /data/sentinel
             - name: tmp
               mountPath: /tmp
+            # The token the kube-apiserver's audit webhook must send; see
+            # docs/audit-webhook.md.
+            - name: audit-webhook-token
+              mountPath: /etc/sentinel/audit-webhook
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -372,6 +377,14 @@ spec:
           emptyDir: {}
         - name: tmp
           emptyDir: {}
+        # The installers make this Secret, with a random token. Without it
+        # Sentinel starts all the same and the audit webhook takes nothing;
+        # made later, it is read without a restart, within a minute or two.
+        - name: audit-webhook-token
+          secret:
+            secretName: sentinel-audit-webhook
+            optional: true
+            defaultMode: 0440
 ---
 apiVersion: v1
 kind: Service

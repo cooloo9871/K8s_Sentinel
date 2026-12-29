@@ -1,12 +1,14 @@
 package handler
 
 import (
+	"crypto/sha256"
 	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net/http"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -21,53 +23,107 @@ var auditReject struct {
 	last time.Time
 }
 
-func logAuditReject() {
+// logAuditReject says what is being dropped and why, never with the token
+// that was sent or the one expected. The likeliest caller is a kube-apiserver
+// whose audit-webhook config is missing the token: without this line its
+// events stop and the access log shows only a bare 401. Throttled: the API
+// server sends a refused batch again every few seconds, and one line a minute
+// carries the same information.
+func logAuditReject(noToken bool) {
 	auditReject.mu.Lock()
 	defer auditReject.mu.Unlock()
 	if time.Since(auditReject.last) < time.Minute {
 		return
 	}
 	auditReject.last = time.Now()
-	log.Printf("audit-webhook: rejected a request whose token is missing or wrong — " +
-		"AUDIT_WEBHOOK_TOKEN is set here, so the kube-apiserver's audit-webhook config " +
-		"must carry the same value at the end of its server URL, " +
+	if noToken {
+		log.Printf("audit-webhook: rejected a request because Sentinel has no token for the audit webhook, " +
+			"and takes nothing without one: create the Secret sentinel-audit-webhook with a key token " +
+			"(see docs/audit-webhook.md); audit events are NOT being recorded")
+		return
+	}
+	log.Printf("audit-webhook: rejected a request whose token is wrong or missing: " +
+		"the kube-apiserver's audit-webhook config must carry the token of the Secret " +
+		"sentinel-audit-webhook at the end of its server URL, " +
 		"e.g. server: http://<sentinel>/api/admission-events/webhook/<token> " +
 		"(see docs/audit-webhook.md); its audit events are NOT being recorded")
 }
 
-// admissionWebhook receives K8s audit events from the kube-apiserver audit webhook.
-// Only VAP violation events (message contains "ValidatingAdmissionPolicy") are stored.
-func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
+// auditWebhook is the kube-apiserver's audit webhook: admissionWebhook behind
+// a token. The route sits outside the session auth, so without a token
+// anything in the cluster could forge Admission Events and push the real ones
+// out. A Sentinel that has no token takes nothing.
+//
+// The token arrives as the webhook URL's last path segment (lifted into
+// X-Audit-Webhook-Token before logging), the one place a kubeconfig can
+// reliably carry a secret to a plain-HTTP server, because client-go silently
+// refuses to send bearer tokens over http. A bearer token is accepted too,
+// for a Sentinel served over TLS.
+func auditWebhook(store *admission.Store, tokens func() []string, health *k8s.IngestionHealth) http.HandlerFunc {
+	take := admissionWebhook(store)
 	return func(w http.ResponseWriter, r *http.Request) {
-		// The token arrives as the webhook URL's last path segment (lifted into
-		// X-Audit-Webhook-Token before logging) — the one place a kubeconfig can
-		// reliably carry a secret to a plain-HTTP server, because client-go
-		// silently refuses to send bearer tokens over http. A bearer token is
-		// accepted too, for a Sentinel served over TLS. Compared in constant
-		// time: a timing oracle on a secret-guarding check is the classic way to
-		// leak it byte by byte.
-		if token != "" {
-			got := r.Header.Get("X-Audit-Webhook-Token")
-			if got == "" {
-				got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
-			}
-			if subtle.ConstantTimeCompare([]byte(got), []byte(token)) != 1 {
-				// Say what is being dropped and why. The likeliest caller is a
-				// kube-apiserver whose audit-webhook config is missing the
-				// token — without this line, its events silently stop and the
-				// access log shows only a bare 401. Throttled: the apiserver
-				// retries batches every few seconds, and one line a minute
-				// carries the same information.
-				logAuditReject()
-				http.Error(w, "unauthorized", http.StatusUnauthorized)
-				return
-			}
-			// It is the API server's, then, and not to be closed to make room
-			// for a connection: see Conn.
-			if c := ConnOf(r.Context()); c != nil {
-				c.Serve(apiServer)
+		got := r.Header.Get("X-Audit-Webhook-Token")
+		if got == "" {
+			got = strings.TrimPrefix(r.Header.Get("Authorization"), "Bearer ")
+		}
+		// Refused before anything of the body is read. Compared in constant
+		// time, and as digests so that the time does not tell the length
+		// either: a timing oracle on a secret-guarding check is the classic
+		// way to leak it byte by byte.
+		expected := tokens()
+		sent, ok := sha256.Sum256([]byte(got)), 0
+		for _, token := range expected {
+			want := sha256.Sum256([]byte(token))
+			ok |= subtle.ConstantTimeCompare(sent[:], want[:])
+		}
+		if ok != 1 {
+			logAuditReject(len(expected) == 0)
+			health.AuditWebhookRefused(len(expected) == 0)
+			http.Error(w, "unauthorized", http.StatusUnauthorized)
+			return
+		}
+		// It is the API server's, then, and not to be closed to make room
+		// for a connection: see Conn.
+		if c := ConnOf(r.Context()); c != nil {
+			c.Serve(apiServer)
+		}
+		// Every batch counts, with a violation in it or not: it is the API
+		// server sending.
+		health.AuditWebhookReceived()
+		take(w, r)
+	}
+}
+
+// auditWebhookTokens gives the tokens the audit webhook takes, read when a
+// post arrives: the one in the file the manifest mounts from the Secret
+// sentinel-audit-webhook, which may be made after Sentinel started, and the
+// one set as AUDIT_WEBHOOK_TOKEN, which the API server of a cluster that set
+// it that way still sends. Both without the space around them: one of spaces
+// is no token.
+func auditWebhookTokens(env, file string) func() []string {
+	env = strings.TrimSpace(env)
+	return func() []string {
+		var tokens []string
+		if env != "" {
+			tokens = append(tokens, env)
+		}
+		if file != "" {
+			if data, err := os.ReadFile(file); err == nil {
+				if token := strings.TrimSpace(string(data)); token != "" {
+					tokens = append(tokens, token)
+				}
 			}
 		}
+		return tokens
+	}
+}
+
+// admissionWebhook takes K8s audit events, from the kube-apiserver's audit
+// webhook or from Sentinel's audit forwarders. Whether the caller may send
+// them is for whoever serves it to have settled.
+// Only VAP violation events (message contains "ValidatingAdmissionPolicy") are stored.
+func admissionWebhook(store *admission.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
 		// This route sits outside the session auth, so it is the one that must
 		// not let a caller choose the allocation size: what is held of a body
 		// is one event, and what was found in it so far, and both come out of
@@ -244,7 +300,7 @@ func auditViolations(item auditItem, keep func(admission.Event)) {
 // down as having read, and has what it reports of itself recorded once the
 // events it sent are taken.
 func AgentAuditHandler(store *admission.Store, health *k8s.IngestionHealth) http.Handler {
-	take := admissionWebhook(store, "")
+	take := admissionWebhook(store)
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		node := r.Header.Get(k8s.AuditNodeHeader)
 		if node == "" {
