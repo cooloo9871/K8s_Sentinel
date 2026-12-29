@@ -240,8 +240,8 @@ It keeps the batch and sends it again four times, after about 10, 15, 22 and
 time). After those 80 seconds it gives the batch up: its events are added to
 the metric `apiserver_audit_error_total{plugin="webhook"}`, and the API server
 writes the line above to its own log, followed by **every event of the batch,
-one `AUDIT:` line each**, about 420 bytes at the `Metadata` level. At 50
-audited requests a second that is 1.8 GB a day through the kubelet's log
+one `AUDIT:` line each**, about 450 bytes at the `Metadata` level. At 50
+audited requests a second that is 2 GB a day through the kubelet's log
 rotation, which then keeps only the last minutes of the API server's log. A request to the API server is never
 held up by this: in the default `batch` mode the events wait in a queue of
 10,000, apart from the request that caused them, and when the queue is full
