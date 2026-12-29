@@ -17,5 +17,7 @@ describe('breadcrumbs', () => {
   it('name Internal Networks and Audit Log', () => {
     expect(trail('/settings/networks')).toBe('Home / Settings / Internal Networks')
     expect(trail('/settings/audit')).toBe('Home / Settings / Audit Log')
+    expect(trail('/settings/directories')).toBe('Home / Settings / Active Directory / LDAP')
+    expect(trail('/settings/directories/ldap')).toBe('Home / Settings / Active Directory / LDAP / LDAP')
   })
 })

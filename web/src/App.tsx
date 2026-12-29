@@ -9,7 +9,7 @@ import { AuthProvider, useAuth } from './layout/AuthContext'
 import type { Area } from './api/client'
 import { basePath, withBase } from './utils/base'
 import { RolesPage } from './pages/RolesPage'
-import { DirectoryPage } from './pages/DirectoryPage'
+import { DirectoriesPage } from './pages/DirectoriesPage'
 import { LoginPage } from './pages/LoginPage'
 import { ForcePasswordChangePage } from './pages/ForcePasswordChangePage'
 import { DashboardPage } from './pages/DashboardPage'
@@ -100,8 +100,10 @@ function AppRoutes() {
           <Route path="/security/rsyslog" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/new" element={page('notifications', <RsyslogPage />, true)} />
           <Route path="/security/rsyslog/:id/edit" element={page('notifications', <RsyslogPage />, true)} />
-          <Route path="/settings/directory" element={page('system', <DirectoryPage kind="ad" />, true)} />
-          <Route path="/settings/ldap" element={page('system', <DirectoryPage kind="ldap" />, true)} />
+          <Route path="/settings/directories/:kind?" element={page('system', <DirectoriesPage />, true)} />
+          {/* Where each had a page of its own. */}
+          <Route path="/settings/directory" element={<Navigate to="/settings/directories/ad" replace />} />
+          <Route path="/settings/ldap" element={<Navigate to="/settings/directories/ldap" replace />} />
           <Route path="/settings/retention" element={page('system', <SecurityRetentionPage />, true)} />
           <Route path="/settings/networks" element={page('system', <InternalNetworksPage />, true)} />
           <Route path="/settings/audit" element={page('system', <AuditLogPage />, true)} />

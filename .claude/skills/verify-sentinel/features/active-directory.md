@@ -12,7 +12,7 @@ People sign in on the ordinary sign-in form with an Active Directory name and pa
 
 ## How to get to it (user POV)
 
-- Sidebar, **Settings**, **Active Directory**: `/settings/directory`. Fields: Server URL, Certificate name, CA certificate, Bind account, Bind password, Base DN; **Group access** rows (group, role, namespaces); **Test** with an optional username; **Save**.
+- Sidebar, **Settings**, **Active Directory / LDAP**, tab **Active Directory**: `/settings/directories/ad` (`/settings/directory` lands there). Fields: Server URL, Certificate name, CA certificate with **Get from server** (shows names, issuer, expiry and SHA-256, then **Trust** fills in the CA certificate and the name), Bind account, Bind password, Base DN; **Group access** rows (group, role, then **Whole cluster** or **Selected namespaces** with a tick per namespace; the group `Access of group N`); **Test** with an optional username; **Save**.
 - Sidebar, **Settings**, **Users**, **+ New User**, **Active Directory**: `/settings/users/new`. Fields: Active Directory username, Role, Access.
 - The sign-in form, `/login`, is the same one.
 

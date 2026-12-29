@@ -634,15 +634,15 @@ Default credentials are `admin` / `admin`. The first login is forced to a passwo
 
 ## Sign-in with Active Directory
 
-Optional, and set up in the UI under **Settings → Active Directory** after the install; see [features.md](features.md#settings). It adds no image and no pod, so an offline install is the same with or without it. What it needs from outside the cluster:
+Optional, and set up in the UI under **Settings → Active Directory / LDAP** after the install; see [features.md](features.md#settings). It adds no image and no pod, so an offline install is the same with or without it. What it needs from outside the cluster:
 
 | From | What |
 |---|---|
 | The network | The Sentinel pod reaches a domain controller on **TCP 636** (LDAPS). Plain LDAP on 389 is not used |
 | The AD administrator | An ordinary domain account for Sentinel to read the directory with (no special rights, a password that does not expire), and the base DN to search under |
-| The AD administrator | The certificate of the CA that issued the domain controller's LDAPS certificate, as PEM. A domain controller has such a certificate once the domain runs a certificate authority (AD CS) or one was installed on it by hand; without one it does not answer on 636 |
+| The AD administrator | The certificate of the CA that issued the domain controller's LDAPS certificate, as PEM; or the SHA-256 fingerprint of that CA certificate or of the domain controller's own certificate, to compare with what **Get from server** shows before it is trusted: it shows the fingerprint of the server's certificate, and of the CA when a CA is what is trusted. A domain controller has such a certificate once the domain runs a certificate authority (AD CS) or one was installed on it by hand; without one it does not answer on 636 |
 
-The domain controller's certificate carries its DNS name, not its address. If the cluster's DNS does not resolve that name, put the address in the server URL and the name in **Certificate name**. The certificate is always checked.
+The domain controller's certificate carries its DNS name, not its address. If the cluster's DNS does not resolve that name, put the address in the server URL and the name in **Certificate name**. **Get from server** fills in both the CA certificate and that name from what the server presents, once you have looked at the fingerprint and pressed **Trust**; when the server sends no CA certificate, it is the server's own certificate that is trusted, and it is fetched again when the server gets a new one. The certificate is always checked.
 
 One server URL is used, and one domain is searched: the one the base DN names. Sentinel does not try a second domain controller when the first is down, and does not follow a referral to another domain; a base DN the server is not the authority for is answered with the referral as an error. For several domain controllers, give a name that reaches whichever is up (a load balancer, or the domain's own DNS name where the certificate carries it). AD itself refuses to sign in an account that is in more than about a thousand groups.
 
@@ -650,13 +650,13 @@ Keep a local account with the Admin role: it is how you sign in when the domain 
 
 ## Sign-in with LDAP
 
-Optional as well, under **Settings → LDAP**, for a general LDAP directory (OpenLDAP, 389 Directory Server, FreeIPA); see [features.md](features.md#settings). It can be switched on beside Active Directory. What it needs from outside the cluster:
+Optional as well, on the same page with **LDAP** chosen, for a general LDAP directory (OpenLDAP, 389 Directory Server, FreeIPA); see [features.md](features.md#settings). It can be switched on beside Active Directory. What it needs from outside the cluster:
 
 | From | What |
 |---|---|
 | The network | The Sentinel pod reaches the LDAP server on **TCP 636** (LDAPS) or **TCP 389** (StartTLS). Nothing is sent unencrypted on either |
 | The directory's administrator | An account for Sentinel to read the directory with, by its DN (it needs to read and search the people and the groups, not their passwords), and the base DN both are under |
-| The directory's administrator | The certificate of the CA that issued the server's certificate, as PEM |
+| The directory's administrator | The certificate of the CA that issued the server's certificate, as PEM, or the SHA-256 fingerprint of that CA certificate or of the server's own certificate, to compare with what **Get from server** shows (the server certificate's, and the CA's when a CA is what is trusted) |
 
 Most directories need nothing else set: accounts are found by `uid` among entries of class `person`, and groups by the DNs they list in `member` or `uniqueMember`. That suits OpenLDAP with `groupOfNames` or `groupOfUniqueNames`, 389 Directory Server and FreeIPA (base DN `cn=accounts,dc=...`, or the whole suffix). For `posixGroup` groups choose **Members by name**. A group in **Group access** is kept as its DN: a name typed there is looked up when the settings are saved and must be exactly one group under the group base DN, so the directory has to answer for that save; set **Group base DN** to the branch the groups are in when a name is more than one group under the base DN. The certificate's name and the server URL work as for Active Directory, and so do the single server URL, the local account to keep, and the bind password, which is kept in `ldap.json`.
 
@@ -681,8 +681,8 @@ The bundled manifests mount `/data/sentinel` as an `emptyDir`, which needs no St
 | File | Contents |
 |---|---|
 | `users.json` | Accounts and session settings |
-| `directory.json` | The **Settings → Active Directory** settings, with the bind account's password. Readable by Sentinel's user only |
-| `ldap.json` | The **Settings → LDAP** settings, likewise |
+| `directory.json` | The Active Directory settings (**Settings → Active Directory / LDAP**), with the bind account's password. Readable by Sentinel's user only |
+| `ldap.json` | The LDAP settings, likewise |
 | `.jwt-secret` | JWT signing secret (skipped entirely when `JWT_SECRET` is set, which keeps sessions valid across restarts even on an `emptyDir`) |
 | `templates.json` | Custom policy templates |
 | `internal-networks.json` | The internal networks of **Settings → Internal Networks** |

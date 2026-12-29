@@ -427,7 +427,7 @@ func TestAuditOfEveryFeature(t *testing.T) {
 
 	t.Run("Active Directory", func(t *testing.T) {
 		cfg := map[string]any{"enabled": true, "url": "ldaps://dc.example.com", "bindDN": "CN=svc,DC=example,DC=com", "bindPassword": "Bind-Password-1", "baseDN": "DC=example,DC=com",
-			"mappings": []map[string]any{{"group": "k8s-admins", "role": "admin"}}}
+			"mappings": []map[string]any{{"group": "k8s-admins", "role": "admin", "wholeCluster": true}}}
 		s.want(s.do(http.MethodPut, "/api/settings/directory", cfg), kindDirectory, verbChange, "", "",
 			"enabled: false → true", "url: ∅ → ldaps://dc.example.com", "bindPassword: ∅ → ∅ (set)", "mappings[0].group: ∅ → k8s-admins", "mappings[0].role: ∅ → admin")
 		cfg["bindPassword"] = ""

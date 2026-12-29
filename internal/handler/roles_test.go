@@ -207,7 +207,7 @@ func TestARoleAGroupIsMappedToIsNotDeleted(t *testing.T) {
 			t.Fatalf("save mappings: %d %s", w.Code, w.Body.String())
 		}
 	}
-	save(`{"group":"Net Ops","role":"netops"},{"group":"Net Ops EU","role":"netops"},{"group":"Audit","role":"auditor"}`)
+	save(`{"group":"Net Ops","role":"netops","wholeCluster":true},{"group":"Net Ops EU","role":"netops","wholeCluster":true},{"group":"Audit","role":"auditor","wholeCluster":true}`)
 
 	if w := do(h, root, http.MethodDelete, "/api/roles/netops", ""); w.Code != http.StatusConflict || !strings.Contains(w.Body.String(), "2 Active Directory groups have this role. Give them another role first.") {
 		t.Errorf("delete a role two groups have: %d %s", w.Code, w.Body.String())
@@ -222,7 +222,7 @@ func TestARoleAGroupIsMappedToIsNotDeleted(t *testing.T) {
 	}
 
 	// With the groups given another role, it goes.
-	save(`{"group":"Net Ops","role":"viewer"},{"group":"Audit","role":"auditor"}`)
+	save(`{"group":"Net Ops","role":"viewer","wholeCluster":true},{"group":"Audit","role":"auditor","wholeCluster":true}`)
 	if w := do(h, root, http.MethodDelete, "/api/roles/netops", ""); w.Code != http.StatusNoContent {
 		t.Errorf("delete a role no group has: %d %s", w.Code, w.Body.String())
 	}
@@ -256,7 +256,7 @@ func rolesAndGroups(t *testing.T) (http.Handler, *http.Cookie, *auth.RoleStore, 
 // move the groups first, an administrator would do so and be refused again.
 func TestABuiltInRoleIsRefusedAsBuiltInWhoeverHasIt(t *testing.T) {
 	h, root, _, _ := rolesAndGroups(t)
-	if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"Readers","role":"viewer"}]}`); w.Code != http.StatusNoContent {
+	if w := do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"Readers","role":"viewer","wholeCluster":true}]}`); w.Code != http.StatusNoContent {
 		t.Fatalf("save mappings: %d %s", w.Code, w.Body.String())
 	}
 	for _, name := range []string{"viewer", "admin"} {
@@ -300,7 +300,7 @@ func TestAMappingSavedWhileItsRoleIsDeletedLeavesNoGroupOnAMissingRole(t *testin
 		go func() {
 			defer wg.Done()
 			<-start
-			mapped = do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"G","role":"racer"}]}`).Code
+			mapped = do(h, root, http.MethodPut, "/api/settings/directory", `{"enabled":false,"mappings":[{"group":"G","role":"racer","wholeCluster":true}]}`).Code
 		}()
 		go func() {
 			defer wg.Done()
@@ -411,4 +411,8 @@ func (everyoneIsThere) Lookup(_ context.Context, _ auth.DirectoryConfig, usernam
 
 func (everyoneIsThere) Settle(_ context.Context, c auth.DirectoryConfig) (auth.DirectoryConfig, error) {
 	return c, nil
+}
+
+func (everyoneIsThere) Certificate(context.Context, string) (auth.ServerCertificate, error) {
+	return auth.ServerCertificate{}, nil
 }

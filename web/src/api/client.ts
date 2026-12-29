@@ -451,8 +451,9 @@ export interface DirectoryMapping {
   // The group's name or its DN.
   group: string
   role: string
-  // Empty is the whole cluster.
+  // What is ticked. Read and sent, the whole cluster is said and has none.
   namespaces: string[]
+  wholeCluster: boolean
 }
 
 export interface DirectorySettings {
@@ -488,6 +489,30 @@ export interface DirectoryTestResult {
   }
 }
 
+// The certificate a directory server presented, and what trusting it puts in
+// the settings. With a problem it cannot be trusted.
+export interface ServerCertificate {
+  subject: string
+  names: string[]
+  issuer: string
+  notBefore: string
+  notAfter: string
+  // SHA-256.
+  fingerprint: string
+  // The host of the server URL it was fetched from.
+  host: string
+  problem?: string
+  // 'ca': a CA, the one the server sent or its own certificate that is one;
+  // 'server': its own certificate and no other; 'system': nothing, a CA that
+  // is trusted already issued it.
+  trusts?: 'ca' | 'server' | 'system'
+  trustedSubject?: string
+  // SHA-256 of the certificate that is trusted.
+  trustedFingerprint?: string
+  caCert: string
+  tlsServerName: string
+}
+
 export const directoryApi = (kind: DirectoryKind) => {
   const at = `/settings/${DIRECTORIES[kind].path}`
   return {
@@ -496,6 +521,10 @@ export const directoryApi = (kind: DirectoryKind) => {
     // Tries the settings as they are on the form, saved or not.
     test: (config: DirectorySettings, username: string): Promise<DirectoryTestResult> =>
       api.post(`${at}/test`, { config, username }).then((r) => r.data),
+    // What the server at a URL presents. Nothing is saved, and the server is
+    // sent no account and no password.
+    certificate: (url: string): Promise<ServerCertificate> =>
+      api.post(`${at}/certificate`, { url }).then((r) => r.data),
   }
 }
 
