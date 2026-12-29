@@ -469,7 +469,7 @@ of every refusal (`AuditWebhookRefused`). From those the source is one of four
 
 - **refused**: refusals in the last 5 minutes, no batch since they began, and that for at least as long as batches are apart here (the longest gap, between 30 seconds and 2 minutes). A refused post beside batches that arrive is therefore only a time on the source, `lastRefusedAt`: anything in the cluster can post without the token
 - **none**: no batch ever, or none for 24 hours
-- **stopped**: none for longer than this API server may be quiet, which is three times the longest gap between two of its batches, between 5 minutes and 24 hours. The longest gap is kept for the day being counted and the one before, so it is forgotten after two days at most. A gap in which posts were refused is not learnt, nor the one across a restart, and of a gap longer than the API server may be quiet only twice that much, since it may have been a stop
+- **stopped**: none for longer than this API server may be quiet, which is three times its usual gap between two batches, between 5 minutes and 24 hours. The usual gap is the second longest of the last eight days (`webhookGaps`, the two longest of each day): a gap counts once it has come twice, so the nights of a cluster worked on by day are learnt in two and kept over a long weekend, and one outage teaches nothing. A gap is measured before old days are dropped. A gap in which posts were refused is not learnt, nor the one across a restart
 - **receiving** otherwise
 
 The quiet is counted from the last batch or from Sentinel's start, whichever

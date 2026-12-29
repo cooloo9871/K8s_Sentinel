@@ -234,28 +234,22 @@ func TestAuditWebhookThatStops(t *testing.T) {
 	}
 }
 
-// How long an API server may be quiet is taken from how it posts: one whose
-// policy records little and that posts once an hour is not stopped after two.
-// Three times its longest gap, and never more than a day.
+// How long an API server may be quiet is taken from how it posts: three
+// times its usual gap, which is a gap that has come twice. One whose policy
+// records little and that posts once an hour is believed from its third hour.
 func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
 	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
 	h := NewIngestionHealth()
 	h.now = fixedClock(&clock)
-	batches(h, &clock, time.Hour, 2)
-	// The first hour may have been a stop: ten minutes of it are learnt, and
-	// half an hour allowed.
-	clock = clock.Add(29 * time.Minute)
-	if s, _ := webhookState(h); s.State != "receiving" {
-		t.Errorf("29 minutes after the first gap of an hour: state %q, want receiving", s.State)
-	}
-	clock = clock.Add(2 * time.Minute)
-	if s, _ := webhookState(h); s.State != "stopped" {
-		t.Errorf("31 minutes after the first gap of an hour: state %q, want stopped", s.State)
-	}
-	// The second is believed.
-	clock = clock.Add(29 * time.Minute)
 	h.AuditWebhookReceived()
-
+	for hour := 1; hour <= 2; hour++ {
+		clock = clock.Add(6 * time.Minute)
+		if s, _ := webhookState(h); s.State != "stopped" {
+			t.Errorf("hour %d of an hourly API server, six minutes in: state %q, want stopped", hour, s.State)
+		}
+		clock = clock.Add(54 * time.Minute)
+		h.AuditWebhookReceived()
+	}
 	clock = clock.Add(2*time.Hour + 59*time.Minute)
 	if s, _ := webhookState(h); s.State != "receiving" {
 		t.Errorf("an hourly API server, quiet for under three hours: state %q, want receiving", s.State)
@@ -265,17 +259,17 @@ func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
 		t.Errorf("an hourly API server, quiet for over three hours: state %q, want stopped", s.State)
 	}
 
-	// A gap is forgotten after two days of shorter ones.
+	// The gaps are forgotten after nine days of shorter ones.
 	h.AuditWebhookReceived()
-	batches(h, &clock, time.Minute, 49*60)
-	clock = clock.Add(6 * time.Minute)
+	batches(h, &clock, 10*time.Minute, 10*24*6)
+	clock = clock.Add(31 * time.Minute)
 	if s, _ := webhookState(h); s.State != "stopped" {
-		t.Errorf("two days of a batch a minute, then six quiet minutes: state %q, want stopped", s.State)
+		t.Errorf("ten days of a batch every ten minutes, then 31 quiet minutes: state %q, want stopped", s.State)
 	}
 
 	// Never more than a day, whatever the gaps were.
 	h.AuditWebhookReceived()
-	batches(h, &clock, 20*time.Hour, 6)
+	batches(h, &clock, 20*time.Hour, 3)
 	clock = clock.Add(23 * time.Hour)
 	if s, _ := webhookState(h); s.State != "receiving" {
 		t.Errorf("23 hours after a batch, the gaps 20 hours: state %q, want receiving", s.State)
@@ -283,6 +277,103 @@ func TestAuditWebhookQuietIsLearntFromTheGaps(t *testing.T) {
 	clock = clock.Add(2 * time.Hour)
 	if s, _ := webhookState(h); s.State != "none" {
 		t.Errorf("25 hours after a batch: state %q, want none", s.State)
+	}
+}
+
+// webhookDays steps a clock a minute at a time from start to end, with act
+// saying what happens in each, and gives the minutes of each day (by its
+// number from start) that the audit webhook was in each state.
+func webhookDays(h *IngestionHealth, clock *time.Time, start, end time.Time, act func(now time.Time)) []map[string]int {
+	var days []map[string]int
+	for *clock = start; clock.Before(end); *clock = clock.Add(time.Minute) {
+		act(*clock)
+		day := int(clock.Sub(start) / (24 * time.Hour))
+		for len(days) <= day {
+			days = append(days, map[string]int{})
+		}
+		s, _ := webhookState(h)
+		days[day][s.State]++
+	}
+	return days
+}
+
+// A cluster whose audit policy records only what people do: a batch every
+// five minutes from 08:00 to 18:00, Monday to Friday, none at night or over
+// the weekend. Its first two nights show as stopped, since a gap counts once
+// it has come twice. After that it is never stopped again, in any week, the
+// one with a Monday off included: what was learnt of the nights is not lost
+// over the days nothing arrives.
+func TestAuditWebhookOnAClusterWorkedOnInWorkingHours(t *testing.T) {
+	monday := time.Date(2027, 1, 4, 0, 0, 0, 0, time.UTC)
+	holiday := monday.AddDate(0, 0, 14) // the Monday of the third week
+	office := func(now time.Time) bool {
+		day := now.Truncate(24 * time.Hour)
+		return now.Weekday() >= time.Monday && now.Weekday() <= time.Friday && !day.Equal(holiday) &&
+			now.Hour() >= 8 && now.Hour() < 18
+	}
+	var clock time.Time
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	h.LoadAuditWebhook(t.TempDir() + "/audit-webhook.json")
+	days := webhookDays(h, &clock, monday, monday.AddDate(0, 0, 28), func(now time.Time) {
+		if office(now) && now.Minute()%5 == 0 {
+			h.AuditWebhookReceived()
+		}
+	})
+	stopped := 0
+	for day, states := range days {
+		t.Logf("day %2d %s: %v", day+1, monday.AddDate(0, 0, day).Format("Mon"), states)
+		if day >= 3 && states["stopped"] > 0 {
+			t.Errorf("day %d (%s): stopped for %d minutes on a cluster where nothing is wrong",
+				day+1, monday.AddDate(0, 0, day).Format("Mon"), states["stopped"])
+		}
+		stopped += states["stopped"]
+	}
+	// The two nights it had to see: from 18:05 and from 18:15 to 08:00.
+	if want := (13*60 + 55) + (13*60 + 45); stopped != want {
+		t.Errorf("stopped for %d minutes in all, want the first two nights, %d", stopped, want)
+	}
+	// The weekend is a day of receiving and then no audit log, in grey.
+	if sunday := days[6]; sunday["none"] != 24*60 {
+		t.Errorf("the first Sunday: %v, want none all day", sunday)
+	}
+}
+
+// The one time the audit log was cut off does not make the next stop show
+// late, however long it was: on the documented policy a stop shows after five
+// minutes before it and after it. A second one within the eight days does.
+func TestAuditWebhookAfterAnOutage(t *testing.T) {
+	clock := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	stopsAfter := func() time.Duration {
+		was := clock
+		defer func() { clock = was }()
+		for {
+			if s, _ := webhookState(h); s.State != "receiving" {
+				return clock.Sub(was)
+			}
+			clock = clock.Add(5 * time.Second)
+		}
+	}
+	batches(h, &clock, 5*time.Second, 720)
+	if got := stopsAfter(); got != 5*time.Minute {
+		t.Errorf("a batch every 5 s, then none: not receiving after %v, want 5m", got)
+	}
+	clock = clock.Add(8 * time.Hour) // cut off for eight hours
+	batches(h, &clock, 5*time.Second, 720)
+	if got := stopsAfter(); got != 5*time.Minute {
+		t.Errorf("after one outage of 8 h: the next stop shows after %v, want 5m", got)
+	}
+	clock = clock.Add(2 * time.Hour) // and again, for two
+	batches(h, &clock, 5*time.Second, 720)
+	if got := stopsAfter(); got != 6*time.Hour {
+		t.Errorf("after outages of 8 h and 2 h: the next stop shows after %v, want 6h", got)
+	}
+	// Forgotten nine days after the first of them.
+	batches(h, &clock, time.Minute, 9*24*60)
+	if got := stopsAfter(); got != 5*time.Minute {
+		t.Errorf("nine days after the outages: a stop shows after %v, want 5m", got)
 	}
 }
 

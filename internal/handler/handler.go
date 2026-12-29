@@ -89,7 +89,7 @@ func New(cfg Config) http.Handler {
 	// Before the access logger, so the token never reaches the log.
 	r.Use(liftWebhookToken)
 	webhookTokens := auditWebhookTokens(cfg.AuditWebhookToken, cfg.AuditWebhookTokenFile)
-	r.Use(hideWebhookTokens(webhookTokens))
+	r.Use(hideWebhookTokens(webhookTokens, r))
 	r.Use(unreadBodies)
 	r.Use(securityHeaders)
 	r.Use(middleware.Logger)
@@ -582,14 +582,23 @@ func liftWebhookToken(next http.Handler) http.Handler {
 // token, which is not this route and would be printed whole at every try of
 // the API server, and in a query. The logger prints RequestURI; nothing is
 // routed by it.
-func hideWebhookTokens(tokens func() []string) func(http.Handler) http.Handler {
+func hideWebhookTokens(tokens func() []string, routes chi.Routes) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Path == webhookPath {
+			path := r.URL.Path
+			switch {
+			case path == webhookPath:
 				// Nothing is read from this route's query, and a token is the
 				// likeliest thing to have been put there.
 				r.RequestURI = webhookPath
-			} else {
+			case (strings.HasPrefix(strings.ToLower(path), "/api/") || r.Method != http.MethodGet && r.Method != http.MethodHead) &&
+				!routes.Match(chi.NewRouteContext(), r.Method, path):
+				// No route of the API: what the sender got wrong shows in the
+				// first parts of the path, and the rest may be a token that
+				// is not the one known here, or most of it.
+				r.RequestURI = unroutedPath(path)
+				fallthrough
+			default:
 				for _, token := range tokens() {
 					r.RequestURI = hideToken(r.RequestURI, token)
 				}
@@ -597,6 +606,33 @@ func hideWebhookTokens(tokens func() []string) func(http.Handler) http.Handler {
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// unroutedPath is as much of a path that is no route as the access log
+// prints: its first three parts as long as they are plain words, as the parts
+// of a route are and a token is not, and nothing of a query.
+func unroutedPath(path string) string {
+	parts := strings.Split(strings.TrimPrefix(path, "/"), "/")
+	kept := ""
+	for i, part := range parts {
+		if i == 3 || !plainWord(part) {
+			return kept + "/…"
+		}
+		kept += "/" + part
+	}
+	return kept
+}
+
+func plainWord(s string) bool {
+	if s == "" || len(s) > 24 {
+		return false
+	}
+	for _, c := range s {
+		if (c < 'a' || c > 'z') && (c < 'A' || c > 'Z') && c != '-' {
+			return false
+		}
+	}
+	return true
 }
 
 func hideToken(uri, token string) string {

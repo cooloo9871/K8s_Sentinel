@@ -56,6 +56,11 @@ fi
 audit_secret="$(kubectl get secret sentinel-audit-webhook -n sentinel-system --ignore-not-found -o name)"
 if [ -n "$audit_secret" ]; then
   echo "[audit-webhook] the token Secret is already there, kept as it is"
+  # Kept, but said: a Secret without a token under the key token leaves
+  # Sentinel without one. Counted, never read into a variable or printed.
+  if [ "$(kubectl get secret sentinel-audit-webhook -n sentinel-system -o jsonpath='{.data.token}' | base64 -d | tr -d ' \t\r\n' | wc -c)" -eq 0 ]; then
+    echo "[audit-webhook] WARNING: the Secret sentinel-audit-webhook has no token under the key token, so the audit webhook refuses every post: docs/audit-webhook.md" >&2
+  fi
 else
   # A Sentinel that runs with AUDIT_WEBHOOK_TOKEN on its Deployment, as a value
   # or from a Secret of another name, loses the variable when the manifest is

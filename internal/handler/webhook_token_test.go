@@ -400,3 +400,59 @@ func TestNoAccessLogLineCarriesTheToken(t *testing.T) {
 		}
 	}
 }
+
+// On a path that is no route the token may not be the one known here: one
+// character short, in upper case, cut in two. Nothing after the first parts
+// of such a path is printed, and they say what was got wrong. A route is
+// printed as it was asked for.
+func TestTheAccessLogCutsAPathThatIsNoRoute(t *testing.T) {
+	var out bytes.Buffer
+	was := middleware.DefaultLogger
+	middleware.DefaultLogger = middleware.RequestLogger(&middleware.DefaultLogFormatter{Logger: log.New(&out, "", 0), NoColor: true})
+	defer func() { middleware.DefaultLogger = was }()
+	const token = "0123456789abcdef0123456789abcdef0123456789abcdef"
+	h := New(Config{Admission: admission.NewStore(""), AuditWebhookToken: token})
+	for target, want := range map[string]string{
+		"/api/admission-event/webhook/" + token[1:] + "?timeout=30s":      "/api/admission-event/webhook/… ",
+		"/api/admission-event/webhook/" + token[:47]:                      "/api/admission-event/webhook/… ",
+		"/api/admission-event/webhook/" + strings.ToUpper(token):          "/api/admission-event/webhook/… ",
+		"/api/admission-event/webhook/" + token[:24] + "%2F" + token[24:]: "/api/admission-event/webhook/… ",
+		"/api/admission-event/webhook/" + token[:24] + "/" + token[24:]:   "/api/admission-event/webhook/… ",
+		"/api/admission-events/webhok/" + token[:47]:                      "/api/admission-events/webhok/… ",
+		"/api/admission-events/webhook-" + token[:47]:                     "/api/admission-events/… ",
+		"/api/admission-events/" + token[:47]:                             "/api/admission-events/… ",
+		"/API/admission-events/webhook/" + token[:47]:                     "/API/admission-events/webhook/… ",
+		"/api/" + token[:47]:                        "/api/… ",
+		"/webhook/" + token[:47]:                    "/webhook/… ",
+		"/api/admission-events?token=" + token[:47]: "/api/admission-events ",
+		"/api/nothing/here?token=" + token[:47]:     "/api/nothing/here ",
+		"/api/admission-event/webhook/" + token:     "/api/admission-event/webhook/… ",
+	} {
+		out.Reset()
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPost, target, strings.NewReader("{}")))
+		line := out.String()
+		if !strings.Contains(line, want) {
+			t.Errorf("POST %s: logged %q, want %q in it", strings.ReplaceAll(target, token[:24], "<half>"), line, want)
+		}
+		for _, part := range []string{token[:8], token[40:], strings.ToUpper(token[:8]), "timeout"} {
+			if strings.Contains(line, part) {
+				t.Errorf("POST %s: the line carries %q: %q", target, part, line)
+			}
+		}
+	}
+	// Routes, with what was asked of them.
+	for _, target := range []string{
+		"/api/auth/login?next=1", "/api/admission-events?source=audit&limit=20", "/api/tetragon/agents",
+		"/assets/index-abc123.js", "/cluster/tetragon?tab=1",
+	} {
+		out.Reset()
+		method := http.MethodGet
+		if strings.HasPrefix(target, "/api/auth/") {
+			method = http.MethodPost
+		}
+		h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(method, target, strings.NewReader("{}")))
+		if line := out.String(); !strings.Contains(line, target+" ") {
+			t.Errorf("%s %s: logged %q, want the request as it was", method, target, line)
+		}
+	}
+}
