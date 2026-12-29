@@ -85,8 +85,10 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 		_ = http.NewResponseController(w).SetReadDeadline(time.Now().Add(auditReadTime))
 		taken := 0 // of the room: for the event being read and those held
 		defer func() { auditRoom.give(taken) }()
+		patience := auditRoomWait
 		room := func(n int) error {
-			if !auditRoom.take(r.Context(), n, auditRoomWait) {
+			ok, left := auditRoom.take(r.Context(), n, patience)
+			if patience = left; !ok {
 				return errAuditNoRoom
 			}
 			taken += n

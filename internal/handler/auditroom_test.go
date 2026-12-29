@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"context"
 	"fmt"
 	"io"
 	"net"
@@ -224,5 +225,37 @@ func TestASenderThatStopsDoesNotKeepItsRoom(t *testing.T) {
 		if n := len(store.List()); n != 0 {
 			t.Fatalf("%s: %d events of a request that was not ended are stored", name, n)
 		}
+	}
+}
+
+// The short time is for the request, not for each event in it: where room
+// comes free a little at a time, a request does not wait that long over and
+// over.
+func TestAnAuditRequestWaitsForRoomOnceInAll(t *testing.T) {
+	setAuditRoom(t, 1<<20, 100*time.Millisecond)
+	store := auditStore(t)
+	auditRoom.take(context.Background(), 1<<20, 0)
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() { // room for one more event every 30 ms
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(30 * time.Millisecond):
+				auditRoom.give(6000)
+			}
+		}
+	}()
+	start := time.Now()
+	p := openAudit(store)
+	go io.WriteString(p.body, strings.Join(refusals(0, 40), "\n")+"\n")
+	select {
+	case w := <-p.answer:
+		if w.Code != http.StatusTooManyRequests {
+			t.Fatalf("answered %d after %v", w.Code, time.Since(start))
+		}
+	case <-time.After(time.Second):
+		t.Fatalf("a request that may wait 100ms for room is still waiting after a second")
 	}
 }

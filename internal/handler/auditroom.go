@@ -23,7 +23,8 @@ const maxHeldAuditBytes = 32 << 20
 
 var (
 	auditRoom = newByteRoom(maxHeldAuditBytes)
-	// How long a request waits for room before it is told to send again.
+	// How long a request waits for room, in all, before it is told to send
+	// again.
 	auditRoomWait = 2 * time.Second
 	// How long a request's body may take. The API server gives its own
 	// request up after 30 seconds.
@@ -47,29 +48,34 @@ func newByteRoom(bytes int) *byteRoom {
 }
 
 // take takes n bytes, waiting up to wait for others to give theirs back, and
-// is false when there were not n by then or ctx ended first.
-func (b *byteRoom) take(ctx context.Context, n int, wait time.Duration) bool {
+// is false when there were not n by then or ctx ended first. left is what
+// remains of wait.
+func (b *byteRoom) take(ctx context.Context, n int, wait time.Duration) (ok bool, left time.Duration) {
 	var late <-chan time.Time
+	var since time.Time
 	for {
 		b.mu.Lock()
 		if b.free >= n {
 			b.free -= n
 			b.mu.Unlock()
-			return true
+			if late != nil {
+				wait -= time.Since(since)
+			}
+			return true, wait
 		}
 		given := b.given
 		b.mu.Unlock()
 		if late == nil {
 			t := time.NewTimer(wait)
 			defer t.Stop()
-			late = t.C
+			late, since = t.C, time.Now()
 		}
 		select {
 		case <-given:
 		case <-late:
-			return false
+			return false, 0
 		case <-ctx.Done():
-			return false
+			return false, 0
 		}
 	}
 }
