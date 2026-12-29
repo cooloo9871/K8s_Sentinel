@@ -1,15 +1,16 @@
 package admission
 
 import (
+	"container/list"
 	"context"
-	"encoding/json"
 	"log"
-	"os"
 	"regexp"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/eventfile"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/watch"
@@ -38,40 +39,11 @@ type Event struct {
 	RawMessage   string `json:"rawMessage,omitempty"`
 }
 
-func sameViolation(a, b Event) bool {
-	return a.PolicyName == b.PolicyName &&
-		a.Namespace == b.Namespace &&
-		a.Name == b.Name &&
-		a.InvolvedName == b.InvolvedName &&
-		a.Operation == b.Operation &&
-		a.Source == b.Source &&
-		// A request refused and one let through with a warning are two outcomes.
-		a.Severity == b.Severity
-}
-
 func parseTime(s string) (time.Time, error) {
 	if t, err := time.Parse(time.RFC3339Nano, s); err == nil {
 		return t, nil
 	}
 	return time.Parse(time.RFC3339, s)
-}
-
-func timeDiffSecs(t1, t2 string) float64 {
-	d1, err1 := parseTime(t1)
-	d2, err2 := parseTime(t2)
-	if err1 != nil || err2 != nil {
-		return 9999
-	}
-	diff := d1.Sub(d2)
-	if diff < 0 {
-		diff = -diff
-	}
-	return diff.Seconds()
-}
-
-type eventFile struct {
-	Events    []Event          `json:"events"`
-	Retention *storedRetention `json:"retention,omitempty"`
 }
 
 // RetentionConfig holds configurable retention for admission events.
@@ -112,28 +84,65 @@ func (r storedRetention) config() RetentionConfig {
 	return cfg
 }
 
-// Store holds VAP violation events in a ring buffer with file persistence.
+// violation is what makes two events one violation, as a value to look a row
+// up by.
+type violation struct {
+	policy, namespace, name, involvedName, operation, source, severity string
+}
+
+func violationOf(e Event) violation {
+	// A request refused and one let through with a warning are two outcomes.
+	return violation{e.PolicyName, e.Namespace, e.Name, e.InvolvedName, e.Operation, e.Source, e.Severity}
+}
+
+// row is an event in the list, with what finding it again needs.
+type row struct {
+	Event
+	at  time.Time // Event.Time, read once
+	seq uint64    // among rows of one time, the later one stored is the higher
+	el  *list.Element
+}
+
+// above reports whether r is shown above o: the later time, and of two rows of
+// one time the one stored later.
+func (r *row) above(o *row) bool {
+	return r.at.After(o.at) || (r.at.Equal(o.at) && r.seq > o.seq)
+}
+
+// Store holds VAP violation events with file persistence.
+//
+// The list is kept as two, the warnings and everything else, each in order of
+// time: the list shown is the two merged. The oldest of a severity is then the
+// tail of its own list, a new event goes in at or near the head, and a repeat
+// is found by what makes it one, so that storing an event costs the same
+// whatever the lists hold. Kept as one slice, the time of every stored event
+// was read again, and the slice moved, for each event that arrived.
 type Store struct {
-	mu     sync.RWMutex
-	events []Event
-	seen   map[string]struct{}     // deduplicate by event ID
-	subs   map[chan Event]struct{} // per-subscriber channels for fanout
-	path   string                  // file path for persistence
-	cfg    RetentionConfig
+	mu                  sync.RWMutex
+	warnings, criticals *list.List           // of *row, newest first
+	same                map[violation][]*row // the rows of one violation
+	seq                 uint64
+	seen                map[string]struct{}     // deduplicate by event ID
+	subs                map[chan Event]struct{} // per-subscriber channels for fanout
+	path                string                  // file path for persistence
+	cfg                 RetentionConfig
 	// A write to disk is under way, and the list has changed since it began.
 	flushing, flushAgain bool
 	// Flushes still in flight, for a test to wait for.
 	flushWG sync.WaitGroup
+	// One write of the file at a time: the writer's, or Flush's.
+	writeMu sync.Mutex
 }
 
 func NewStore(path string) *Store {
-	cfg := DefaultRetentionConfig()
 	s := &Store{
-		events: make([]Event, 0, cfg.MaxWarnings+cfg.MaxCriticals),
-		seen:   make(map[string]struct{}),
-		subs:   make(map[chan Event]struct{}),
-		path:   path,
-		cfg:    cfg,
+		warnings:  list.New(),
+		criticals: list.New(),
+		same:      make(map[violation][]*row),
+		seen:      make(map[string]struct{}),
+		subs:      make(map[chan Event]struct{}),
+		path:      path,
+		cfg:       DefaultRetentionConfig(),
 	}
 	s.load()
 	return s
@@ -156,73 +165,108 @@ func (s *Store) GetRetention() RetentionConfig {
 }
 
 func (s *Store) load() {
-	data, err := os.ReadFile(s.path)
+	var retention *storedRetention
+	events, err := eventfile.Read[Event](s.path, &retention)
 	if err != nil {
 		return
 	}
-	var f eventFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		return
-	}
-	if f.Retention != nil {
-		s.cfg = f.Retention.config()
+	if retention != nil {
+		s.cfg = retention.config()
 	}
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	for _, e := range f.Events {
+	rows := make([]*row, 0, len(events))
+	for _, e := range events {
 		if _, exists := s.seen[e.ID]; exists {
 			continue
 		}
-		// Skip TTL-expired events
-		if t, err2 := parseTime(e.Time); err2 == nil && t.Before(cutoff) {
+		// Skip TTL-expired events, and one whose time cannot be read: it has
+		// no place in a list kept in order of time.
+		t, err := parseTime(e.Time)
+		if err != nil || t.Before(cutoff) {
 			continue
 		}
 		s.seen[e.ID] = struct{}{}
-		s.events = append(s.events, e)
+		rows = append(rows, &row{Event: e, at: t})
 	}
-	sortEventsDesc(s.events)
+	// Newest first, and rows of one time as the file has them.
+	sort.SliceStable(rows, func(i, j int) bool { return rows[i].at.After(rows[j].at) })
+	s.seq = uint64(len(rows))
+	for i, r := range rows {
+		r.seq = s.seq - uint64(i)
+		r.el = s.listOf(r.Severity).PushBack(r)
+		s.same[violationOf(r.Event)] = append(s.same[violationOf(r.Event)], r)
+	}
 	s.capBySeverityLocked()
 }
 
-// sortEventsDesc sorts events newest-first in place using Go sort.
-func sortEventsDesc(events []Event) {
-	// Simple insertion sort (list is typically nearly sorted)
-	for i := 1; i < len(events); i++ {
-		key := events[i]
-		keyT, err := parseTime(key.Time)
-		if err != nil {
-			continue
+// listOf is the list a severity's events are in. "warning" is a warning and
+// everything else is counted as critical: no event is outside both.
+func (s *Store) listOf(severity string) *list.List {
+	if severity == "warning" {
+		return s.warnings
+	}
+	return s.criticals
+}
+
+// insertSorted puts a row in its list at its time: above the rows of that time
+// and of earlier ones. New events are the newest, so that is at or near the
+// head.
+func (s *Store) insertSorted(r *row) {
+	s.seq++
+	r.seq = s.seq
+	l := s.listOf(r.Severity)
+	el := l.Front()
+	for el != nil && r.at.Before(el.Value.(*row).at) {
+		el = el.Next()
+	}
+	if el == nil {
+		r.el = l.PushBack(r)
+	} else {
+		r.el = l.InsertBefore(r, el)
+	}
+	key := violationOf(r.Event)
+	s.same[key] = append(s.same[key], r)
+}
+
+// remove takes a row out of its list. The row is not forgotten by its ID:
+// that is the caller's to decide.
+func (s *Store) remove(r *row) {
+	s.listOf(r.Severity).Remove(r.el)
+	key := violationOf(r.Event)
+	rows := s.same[key]
+	for i := range rows {
+		if rows[i] == r {
+			rows[i] = rows[len(rows)-1]
+			rows = rows[:len(rows)-1]
+			break
 		}
-		j := i - 1
-		for j >= 0 {
-			jT, err2 := parseTime(events[j].Time)
-			if err2 != nil || !keyT.After(jT) {
-				break
-			}
-			events[j+1] = events[j]
-			j--
-		}
-		events[j+1] = key
+	}
+	if len(rows) == 0 {
+		delete(s.same, key)
+	} else {
+		s.same[key] = rows
 	}
 }
 
-// insertSorted inserts evt into s.events maintaining newest-first order.
-func (s *Store) insertSorted(evt Event) {
-	evtT, err := parseTime(evt.Time)
-	if err != nil {
-		s.events = append([]Event{evt}, s.events...)
-		return
-	}
-	for i, existing := range s.events {
-		exT, err2 := parseTime(existing.Time)
-		if err2 != nil || !evtT.Before(exT) {
-			// Insert at position i
-			s.events = append(s.events, Event{})
-			copy(s.events[i+1:], s.events[i:])
-			s.events[i] = evt
-			return
+// repeated folds an event into the row of the same violation within the
+// window, the one shown highest, and returns that row as it then is. The
+// caller holds s.mu.
+func (s *Store) repeated(e Event, t time.Time) (Event, bool) {
+	var hit *row
+	for _, r := range s.same[violationOf(e)] {
+		if t.Sub(r.at).Abs() < dedupWindowSecs*time.Second && (hit == nil || r.above(hit)) {
+			hit = r
 		}
 	}
-	s.events = append(s.events, evt)
+	if hit == nil {
+		return Event{}, false
+	}
+	// Removed from its place and put where its new time belongs.
+	s.remove(hit)
+	hit.Count++
+	hit.Time, hit.at = e.Time, t
+	s.insertSorted(hit)
+	return hit.Event, true
 }
 
 // flushLocked has the events written to disk. The caller holds s.mu.
@@ -245,19 +289,7 @@ var flushPause = time.Second
 func (s *Store) writeUntilCurrent() {
 	defer s.flushWG.Done()
 	for {
-		s.mu.RLock()
-		snapshot := make([]Event, len(s.events))
-		copy(snapshot, s.events)
-		cfgSnap := s.cfg
-		s.mu.RUnlock()
-
-		if data, err := json.Marshal(eventFile{Events: snapshot, Retention: stored(cfgSnap)}); err != nil {
-			log.Printf("admission-store: flush marshal error: %v", err)
-		} else if err := os.WriteFile(s.path+".tmp", data, 0600); err != nil {
-			log.Printf("admission-store: flush write error: %v", err)
-		} else if err := os.Rename(s.path+".tmp", s.path); err != nil {
-			log.Printf("admission-store: flush rename error: %v", err)
-		}
+		s.write()
 
 		s.mu.Lock()
 		if !s.flushAgain {
@@ -269,6 +301,26 @@ func (s *Store) writeUntilCurrent() {
 		s.mu.Unlock()
 		time.Sleep(flushPause)
 	}
+}
+
+// write puts the list as it is now on disk.
+func (s *Store) write() {
+	s.writeMu.Lock()
+	defer s.writeMu.Unlock()
+	s.mu.RLock()
+	snapshot := s.list()
+	cfgSnap := s.cfg
+	s.mu.RUnlock()
+	if err := eventfile.Write(s.path, snapshot, stored(cfgSnap)); err != nil {
+		log.Printf("admission-store: flush error: %v", err)
+	}
+}
+
+// Flush writes the list to disk and returns when it is there. For stopping:
+// the writer that follows the events is at most a second behind them, and a
+// process that ends does not wait for it.
+func (s *Store) Flush() {
+	s.write()
 }
 
 // Subscribe returns a per-subscriber channel and an unsubscribe function.
@@ -379,28 +431,7 @@ func (s *Store) addFromK8sEvent(e *corev1.Event) {
 		Source:       "k8s-event",
 	}
 
-	// Content-based dedup within 30s (K8s may create new UIDs for the same retry)
-	for i, existing := range s.events {
-		if sameViolation(existing, evt) && timeDiffSecs(evt.Time, existing.Time) < dedupWindowSecs {
-			updated := existing
-			updated.Count++
-			updated.Time = evt.Time
-			// Remove from current position, then re-insert at sorted position
-			s.events = append(s.events[:i], s.events[i+1:]...)
-			s.insertSorted(updated)
-			s.flushLocked()
-			s.mu.Unlock()
-			s.broadcast(updated)
-			return
-		}
-	}
-
-	s.insertSorted(evt)
-	s.applyRetentionLocked()
-	s.flushLocked()
-	s.mu.Unlock()
-
-	s.broadcast(evt)
+	s.addLocked(evt)
 }
 
 // Add appends a new event (from audit webhook) with 30s deduplication.
@@ -413,25 +444,35 @@ func (s *Store) Add(e Event) {
 		s.mu.Unlock()
 		return
 	}
-	// Dedup: if same violation within dedupWindowSecs, increment count and move to top
-	for i, existing := range s.events {
-		if sameViolation(existing, e) && timeDiffSecs(e.Time, existing.Time) < dedupWindowSecs {
-			updated := existing
-			updated.Count++
-			updated.Time = e.Time
-			updated.Operation = e.Operation // update to latest verb
-			// Remove from current position, then re-insert at sorted position
-			s.events = append(s.events[:i], s.events[i+1:]...)
-			s.insertSorted(updated)
+	s.addLocked(e)
+}
+
+// addLocked stores an event whose ID has not been seen: folded into the row of
+// the same violation within dedupWindowSecs, or as a row of its own. It is
+// called with s.mu held and returns with it released.
+func (s *Store) addLocked(e Event) {
+	t, err := parseTime(e.Time)
+	if err != nil {
+		// No place in a list kept in order of time: shown to who is
+		// watching, and not kept.
+		s.mu.Unlock()
+		s.broadcast(e)
+		return
+	}
+	if updated, ok := s.repeated(e, t); ok {
+		// A Kubernetes Event comes again under its UID and must not be
+		// counted again. An audit event's ID is never seen twice: remembering
+		// each one folded into a row grew without end.
+		if e.Source != "audit" {
 			s.seen[e.ID] = struct{}{}
-			s.flushLocked()
-			s.mu.Unlock()
-			s.broadcast(updated)
-			return
 		}
+		s.flushLocked()
+		s.mu.Unlock()
+		s.broadcast(updated)
+		return
 	}
 	s.seen[e.ID] = struct{}{}
-	s.insertSorted(e)
+	s.insertSorted(&row{Event: e, at: t})
 	s.applyRetentionLocked()
 	s.flushLocked()
 	s.mu.Unlock()
@@ -440,48 +481,56 @@ func (s *Store) Add(e Event) {
 
 // applyRetentionLocked applies TTL and the caps of each severity. Caller must hold s.mu.Lock().
 func (s *Store) applyRetentionLocked() {
-	// TTL eviction first, then count cap
+	// TTL eviction first, then count cap. The lists are in order of time, so
+	// what has aged out is at their tails.
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	kept := s.events[:0]
-	for _, e := range s.events {
-		if t, err := parseTime(e.Time); err != nil || t.Before(cutoff) {
-			delete(s.seen, e.ID)
-			continue
+	for _, l := range []*list.List{s.warnings, s.criticals} {
+		for l.Len() > 0 && l.Back().Value.(*row).at.Before(cutoff) {
+			s.forget(l.Back().Value.(*row))
 		}
-		kept = append(kept, e)
 	}
-	s.events = kept
 	s.capBySeverityLocked()
 }
 
 // capBySeverityLocked keeps the newest of each severity, up to its number, so
-// that neither can push the other out. "warning" is a warning and everything
-// else is counted as critical: no event is outside both numbers.
+// that neither can push the other out.
 func (s *Store) capBySeverityLocked() {
-	warnSlots, critSlots := s.cfg.MaxWarnings, s.cfg.MaxCriticals
-	kept := s.events[:0]
-	for _, e := range s.events {
-		slots := &critSlots
-		if e.Severity == "warning" {
-			slots = &warnSlots
-		}
-		if *slots == 0 {
-			delete(s.seen, e.ID)
-			continue
-		}
-		*slots--
-		kept = append(kept, e)
+	for s.warnings.Len() > s.cfg.MaxWarnings {
+		s.forget(s.warnings.Back().Value.(*row))
 	}
-	s.events = kept
+	for s.criticals.Len() > s.cfg.MaxCriticals {
+		s.forget(s.criticals.Back().Value.(*row))
+	}
+}
+
+// forget removes a row for good.
+func (s *Store) forget(r *row) {
+	s.remove(r)
+	delete(s.seen, r.ID)
+}
+
+// list is the events as shown, newest first: the two lists merged. The caller
+// holds s.mu.
+func (s *Store) list() []Event {
+	out := make([]Event, 0, s.warnings.Len()+s.criticals.Len())
+	w, c := s.warnings.Front(), s.criticals.Front()
+	for w != nil || c != nil {
+		if c == nil || (w != nil && w.Value.(*row).above(c.Value.(*row))) {
+			out = append(out, w.Value.(*row).Event)
+			w = w.Next()
+		} else {
+			out = append(out, c.Value.(*row).Event)
+			c = c.Next()
+		}
+	}
+	return out
 }
 
 // List returns all stored events (newest first).
 func (s *Store) List() []Event {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	cp := make([]Event, len(s.events))
-	copy(cp, s.events)
-	return cp
+	return s.list()
 }
 
 var vapPattern = regexp.MustCompile(`ValidatingAdmissionPolicy '([^']+)' with binding '([^']+)'`)
