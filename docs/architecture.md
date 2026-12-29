@@ -841,24 +841,56 @@ moment a policy is added or changed until its sensors are built, and answers
 measured. A list that waited for the answer was held that long after every
 save, with every other reader of it behind the first. So:
 
-- The agents are asked in a round of its own, one at a time, with a limit of
-  10 seconds, ended when Sentinel stops. Its answer is reused for 10 seconds.
+- The agents are asked in a round of its own, one round at a time, ended when
+  Sentinel stops. A round is started by a read of the list when the last
+  asking is 10 seconds old, or one second old while something is pending. It
+  asks every agent, 10 seconds at most, and while something is pending asks
+  once more a second later.
 - The read that starts a round waits up to 300 ms for it, which agents with
   nothing to do answer within. Every other read is answered at once with what
-  the last round heard.
-- A policy first seen changed (its UID or generation) is not asked about for
-  one second, since an agent that has not heard of the change answers at once
-  for the policy as it was; and what a round asked earlier than that said of
-  it is not said of it now.
+  is known.
 
-A policy is marked (`inactive`) when any agent reports `LOAD_ERROR` or `ERROR`
-for it. One whose state is not known is `pending`: an agent is still loading
-it or does not list it yet, or it changed since the agents were asked. The
-page shows nothing for it, as for a policy in force, and reads the list again
-by itself: five seconds after a save, a delete or a mode switch, then every
-three seconds while anything is pending, four times at most. An agent that
-does not answer says nothing of any policy, and nothing is pending or marked
-when none answers.
+**Which version an answer is about.** Tetragon's answer carries no generation
+or UID, and an agent takes one policy of a kind at a time: a policy changed
+while it is busy with another is listed in its old state until its turn comes,
+which is as long as the queue before it. So an agent is believed about a
+policy as it is stored now only on proof. Tetragon v1.8.0 takes a change by
+reading the policy as it is at that moment, dropping it from its list,
+unloading it, and adding it again under a new id; it answers nothing while it
+builds the sensors, and then lists the policy as loading. Sentinel notes when
+it first saw each policy as it is (its UID and generation), gives the agents
+one second to hear of it, and after that takes two things as proof:
+
+- **A new id.** The agent lists the policy under an id other than the one it
+  still listed when it was asked after that second. It read the policy after
+  it was asked, so what it loaded is the stored version.
+- **Nothing to do.** The agent gives the same answer twice, the first asked
+  after that second, with every stored policy in it and none of them loading.
+  It did nothing between the two, so no change was waiting, and what it lists
+  is the stored version. An agent is not taken to be idle for 10 seconds after
+  it stops listing a policy, or after Sentinel first hears from it: it unloads
+  a deleted policy outside its list, which no answer shows.
+
+A policy that comes back into an agent's list is no proof by itself, since the
+agent read it before it dropped it.
+
+What this rests on: an agent hears of a change within a second of Sentinel
+seeing it, and the unloading of a deleted policy takes less than 10 seconds.
+An agent slower than that could still be believed about an older version.
+
+A policy is marked (`inactive`) when an agent that is believed reports
+`LOAD_ERROR` or `ERROR` for it. One whose state is not known is `pending`: an
+agent that answered is still loading it, does not list it, or is not yet
+believed about it. So is every policy after an asking no agent answered,
+which knows nothing. An agent that does not answer while others do says
+nothing of any policy.
+
+The page shows nothing for a pending policy, as for a policy in force, and
+reads the list again by itself: five seconds after a save, a delete or a mode
+switch, and then while anything is pending after 3, 4, 6, 8, 10, 15, 20 and
+three times 30 seconds, and twice 60, which is 13 reads in 281 seconds. A
+state still pending then stays without a mark until the page is read again.
+An answer to an older read than the newest is dropped.
 
 A policy that failed for want of room is not tried again when room is made
 (measured: six deleted, the five that had failed stayed failed).

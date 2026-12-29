@@ -5,7 +5,7 @@ import type { PolicyRecord } from '../api/types'
 
 // The server: what the list answers with, read by read. The last answer is
 // repeated. Every read is counted.
-const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0 }))
+const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0 }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -14,6 +14,7 @@ vi.mock('../api/client', async (actual) => ({
     list: async () => {
       const answer = server.answers[Math.min(server.reads, server.answers.length - 1)]
       server.reads++
+      if (server.hold) await new Promise(done => setTimeout(done, server.hold))
       if (answer instanceof Error) throw answer
       return structuredClone(answer)
     },
@@ -47,6 +48,7 @@ beforeEach(() => {
   vi.useFakeTimers()
   server.answers = []
   server.reads = 0
+  server.hold = 0
   toast.error.mockClear()
 })
 afterEach(() => {
@@ -101,15 +103,29 @@ describe('the policy list after a save', () => {
     expect(server.reads).toBe(2)
   })
 
-  it('reads a few more times while a state is not known, and then stops', async () => {
+  // Tetragon takes one policy at a time, so the last of several applied
+  // together is known long after the first: the page goes on reading, less
+  // and less often, and after some five minutes leaves it at that.
+  it('goes on reading while a state is not known, less and less often, and then stops', async () => {
     server.answers = [[policy({ pending: true })]]
     await open(true)
-    await pass(5000)
-    expect(server.reads).toBe(2)
-    await pass(3000)
-    expect(server.reads).toBe(3)
-    await pass(120_000)
-    expect(server.reads).toBe(5)
+    const at: number[] = []
+    for (let s = 1; s <= 600; s++) {
+      const before = server.reads
+      await pass(1000)
+      if (server.reads > before) at.push(s)
+    }
+    expect(at).toEqual([5, 8, 12, 18, 26, 36, 51, 71, 101, 131, 161, 221, 281])
+    // Still not known at the end: no mark, as before.
+    expect(document.querySelectorAll('[data-slot="badge"]')).toHaveLength(2)
+  })
+
+  it('stops reading once every state is known', async () => {
+    server.answers = [[policy({ pending: true })], [policy({ pending: true })], [policy({ pending: true })], [policy({ inactive: 'no room' })]]
+    await open(true)
+    await pass(600_000)
+    expect(server.reads).toBe(4)
+    expect(screen.getByText('Not active')).toBeTruthy()
   })
 
   it('says nothing when a read of its own fails, and keeps the list', async () => {
@@ -166,6 +182,28 @@ describe('a change made on the list', () => {
     expect(server.reads).toBe(after + 1)
     await pass(60_000)
     expect(server.reads).toBe(after + 1)
+  })
+
+  // A read of the page's own may be answered after the read that follows a
+  // delete, with the list as it was before it.
+  it('is not undone by a late answer to an earlier read', async () => {
+    server.answers = [[policy({ pending: true }), policy({ name: 'other' })]]
+    await open()
+    server.answers = [[policy({ pending: true }), policy({ name: 'other' })], [policy({ pending: true })], [policy()]]
+    server.reads = 0
+    server.hold = 2500 // the page's own read at 5 s is answered at 7.5 s
+    await pass(5000)
+    server.hold = 0
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[1])
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Delete' }).slice(-1)[0]) })
+    await pass(0)
+    expect(screen.queryByText('other')).toBeNull()
+    await pass(3000)
+    expect(screen.queryByText('other')).toBeNull()
+    // And the reads that follow the delete are still made.
+    await pass(5000)
+    expect(server.reads).toBe(3)
+    expect(screen.queryByText('other')).toBeNull()
   })
 
   it('stops reading when the page is left', async () => {

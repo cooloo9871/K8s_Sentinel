@@ -25,10 +25,11 @@ import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import type { PolicyRecord } from '../api/types'
 
-// The list does not wait for Tetragon, which takes seconds to load a policy.
-// After a change, and while a policy's state is not known, the page reads
-// again by itself: after each of these waits, and no more often than that.
-const READ_AGAIN = [5000, 3000, 3000, 3000]
+// The list does not wait for Tetragon, which takes seconds to load a policy
+// and one policy at a time. After a change, and while a policy's state is not
+// known, the page reads again by itself: after each of these waits, less and
+// less often, for some five minutes in all.
+const READ_AGAIN = [5, 3, 4, 6, 8, 10, 15, 20, 30, 30, 30, 60, 60].map(s => s * 1000)
 
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
@@ -99,17 +100,21 @@ export function PolicyListPage() {
 
   const again = useRef<ReturnType<typeof setTimeout>>(undefined)
   const left = useRef(false)
+  // The number of the newest read. An answer to an older one is dropped: it
+  // may come after the newer one's, with a list from before a change.
+  const reads = useRef(0)
 
   // A read of the page's own: no skeleton, and nothing said if it fails.
   const readAgain = (n = 0) => {
     clearTimeout(again.current)
     if (n >= READ_AGAIN.length) return
     again.current = setTimeout(async () => {
+      const read = ++reads.current
       let list: PolicyRecord[] | undefined
       try {
         list = await policyApi.list()
       } catch { /* the list stays as it is */ }
-      if (left.current) return
+      if (left.current || read !== reads.current) return
       if (list) setPolicies(list)
       if (!list || list.some(p => p.pending)) readAgain(n + 1)
     }, READ_AGAIN[n])
@@ -117,12 +122,15 @@ export function PolicyListPage() {
 
   const fetchPolicies = async (showSpinner = false, changed = false) => {
     if (showSpinner) setLoading(true)
+    const read = ++reads.current
     try {
       const list = await policyApi.list()
+      if (read !== reads.current) return
       setPolicies(list)
       hasLoaded.current = true
       if (changed || list.some(p => p.pending)) readAgain()
     } catch {
+      if (read !== reads.current) return
       toast.error('Failed to load policies')
     } finally {
       setLoading(false)
