@@ -130,7 +130,7 @@ type Store struct {
 	// Subscribers that want only the events that opened a new row. The SSE feed
 	// needs every update so the count ticks; alerting and syslog want one
 	// notification per distinct event, which is what the list shows.
-	firstSubs map[chan k8s.TetragonEvent]struct{}
+	firstSubs map[chan k8s.TetragonEvent]chan struct{} // with what is closed when it leaves
 	path      string
 	// A write to disk is under way, and the list has changed since it began.
 	flushing, flushAgain bool
@@ -149,7 +149,7 @@ func NewStore(path string) *Store {
 		criticals: list.New(),
 		byFP:      make(map[string][]*row),
 		subs:      make(map[chan Event]struct{}),
-		firstSubs: make(map[chan k8s.TetragonEvent]struct{}),
+		firstSubs: make(map[chan k8s.TetragonEvent]chan struct{}),
 		path:      path,
 		cfg:       DefaultRetentionConfig(),
 	}
@@ -468,11 +468,12 @@ func (s *Store) Subscribe() (<-chan Event, func()) {
 // for it, and a subscriber that acted on every occurrence would report a volume
 // the events list contradicts.
 func (s *Store) SubscribeFirstSightings() (<-chan k8s.TetragonEvent, func()) {
-	ch := make(chan k8s.TetragonEvent, 256)
+	ch, gone := make(chan k8s.TetragonEvent, 256), make(chan struct{})
 	s.mu.Lock()
-	s.firstSubs[ch] = struct{}{}
+	s.firstSubs[ch] = gone
 	s.mu.Unlock()
 	return ch, func() {
+		close(gone) // lets go of a broadcast that is waiting on this one
 		s.mu.Lock()
 		delete(s.firstSubs, ch)
 		s.mu.Unlock()
@@ -486,8 +487,11 @@ func (s *Store) SubscribeFirstSightings() (<-chan k8s.TetragonEvent, func()) {
 func (s *Store) broadcastFirst(e k8s.TetragonEvent) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-	for ch := range s.firstSubs {
-		ch <- e
+	for ch, gone := range s.firstSubs {
+		select {
+		case ch <- e:
+		case <-gone:
+		}
 	}
 }
 

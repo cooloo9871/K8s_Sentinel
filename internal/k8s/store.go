@@ -188,7 +188,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		lineage:      newContainerLineage(),
 		hostConns:    newHostConns(),
 		agentFlows:   make(chan CiliumFlow, 512),
-		tetragonLost: eventloss.New("security events"),
+		tetragonLost: eventloss.New("security events not recorded"),
 		ciliumSubs:   make(map[chan CiliumFlow]struct{}),
 		ciliumTopo:   make(map[string]CiliumTopoEntry),
 		openings:     make(map[string]opening),

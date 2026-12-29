@@ -39,7 +39,7 @@ type writerFunc func([]byte) (int, error)
 func (f writerFunc) Write(p []byte) (int, error) { return f(p) }
 
 func TestNothingLostIsNothingToShow(t *testing.T) {
-	c := New("security events")
+	c := New("security events not recorded")
 	if got := c.Counts(); got != (Counts{}) {
 		t.Fatalf("a counter nothing was added to reads %+v", got)
 	}
@@ -47,7 +47,7 @@ func TestNothingLostIsNothingToShow(t *testing.T) {
 
 func TestLossesAreCountedBySeverity(t *testing.T) {
 	now := time.Date(2026, 12, 29, 10, 0, 0, 0, time.UTC)
-	c := New("security events")
+	c := New("security events not recorded")
 	c.now = func() time.Time { return now }
 	c.Add("warning", 3, "more arrived than could be stored")
 	now = now.Add(time.Minute)
@@ -67,7 +67,7 @@ func TestABurstOfLossesIsOneLogLine(t *testing.T) {
 	logAfter = 20 * time.Millisecond
 	defer func() { logAfter = old }()
 
-	c := New("security events")
+	c := New("security events not recorded")
 	got := lines(t, func() {
 		for i := 0; i < 1900; i++ {
 			c.Add("critical", 1, "more arrived than could be stored")
@@ -77,7 +77,7 @@ func TestABurstOfLossesIsOneLogLine(t *testing.T) {
 	if len(got) != 1 {
 		t.Fatalf("%d lines logged, want 1:\n%s", len(got), strings.Join(got, "\n"))
 	}
-	for _, part := range []string{"security events", "1900 critical", "40 warning", "more arrived than could be stored"} {
+	for _, part := range []string{"security events not recorded: 1900 critical", "40 warning", "more arrived than could be stored"} {
 		if !strings.Contains(got[0], part) {
 			t.Errorf("the line does not say %q: %s", part, got[0])
 		}

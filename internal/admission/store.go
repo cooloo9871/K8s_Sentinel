@@ -125,8 +125,11 @@ type Store struct {
 	seq                 uint64
 	seen                map[string]struct{}     // deduplicate by event ID
 	subs                map[chan Event]struct{} // per-subscriber channels for fanout
-	path                string                  // file path for persistence
-	cfg                 RetentionConfig
+	// Subscribers that are handed every event, none left out: what sends
+	// them on. Each with what is closed when it leaves.
+	every map[chan Event]chan struct{}
+	path  string // file path for persistence
+	cfg   RetentionConfig
 	// A write to disk is under way, and the list has changed since it began.
 	flushing, flushAgain bool
 	// Flushes still in flight, for a test to wait for.
@@ -144,9 +147,10 @@ func NewStore(path string) *Store {
 		same:      make(map[violation][]*row),
 		seen:      make(map[string]struct{}),
 		subs:      make(map[chan Event]struct{}),
+		every:     make(map[chan Event]chan struct{}),
 		path:      path,
 		cfg:       DefaultRetentionConfig(),
-		lost:      eventloss.New("admission events"),
+		lost:      eventloss.New("admission events not recorded"),
 	}
 	s.load()
 	return s
@@ -349,7 +353,27 @@ func (s *Store) Subscribe() (<-chan Event, func()) {
 	}
 }
 
-// broadcast sends the event to all registered subscribers (non-blocking).
+// SubscribeEvery delivers every event and every repeat, and leaves none out:
+// for alerting and syslog, where an event left out is an alert nobody is sent.
+// The store waits for such a subscriber, so it has to take what it is handed
+// without waiting on anything itself.
+func (s *Store) SubscribeEvery() (<-chan Event, func()) {
+	ch, gone := make(chan Event, 256), make(chan struct{})
+	s.mu.Lock()
+	s.every[ch] = gone
+	s.mu.Unlock()
+	return ch, func() {
+		close(gone) // lets go of a broadcast that is waiting on this one
+		s.mu.Lock()
+		delete(s.every, ch)
+		s.mu.Unlock()
+		close(ch)
+	}
+}
+
+// broadcast sends the event to all registered subscribers: without waiting to
+// the pages' streams, which read the list again, and waiting for those that
+// asked for every event.
 func (s *Store) broadcast(e Event) {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
@@ -357,6 +381,12 @@ func (s *Store) broadcast(e Event) {
 		select {
 		case ch <- e:
 		default:
+		}
+	}
+	for ch, gone := range s.every {
+		select {
+		case ch <- e:
+		case <-gone:
 		}
 	}
 }

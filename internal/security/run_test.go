@@ -24,7 +24,7 @@ func critical(i int) k8s.TetragonEvent {
 func TestABurstOfCriticalsIsStoredWhole(t *testing.T) {
 	for _, burst := range []int{2200, 10000} {
 		cluster := k8s.NewStore(nil, nil, nil, filepath.Join(t.TempDir(), "templates.json"))
-		s := NewStore(filepath.Join(t.TempDir(), "events.json"))
+		s := newTestStore(t)
 		s.SetRetention(RetentionConfig{MaxWarnings: 5000, MaxCriticals: 5000, TTLDays: 7})
 		for i := 0; i < 10000; i++ { // full lists
 			e := critical(-1 - i)
@@ -70,6 +70,7 @@ func TestStoppingKeepsWhatWasReceived(t *testing.T) {
 	cluster := k8s.NewStore(nil, nil, nil, filepath.Join(t.TempDir(), "templates.json"))
 	path := filepath.Join(t.TempDir(), "events.json")
 	s := NewStore(path)
+	t.Cleanup(s.WaitForFlush)
 	s.SetRetention(RetentionConfig{MaxWarnings: 5000, MaxCriticals: 5000, TTLDays: 7})
 
 	ctx, cancel := context.WithCancel(context.Background())

@@ -25,7 +25,7 @@ func (c Counts) total() uint64 { return c.Critical + c.Warning + c.Other }
 
 // Counter counts the losses of one list.
 type Counter struct {
-	name string // what the log line calls the events
+	what string // what the log line says of them: "security events not recorded"
 
 	mu          sync.Mutex
 	n           Counts
@@ -36,9 +36,10 @@ type Counter struct {
 	now         func() time.Time
 }
 
-// New returns a counter whose log lines call the events name.
-func New(name string) *Counter {
-	return &Counter{name: name, now: time.Now}
+// New returns a counter whose log lines begin with what, which says what was
+// lost and how: "security events not recorded".
+func New(what string) *Counter {
+	return &Counter{what: what, now: time.Now}
 }
 
 // logAfter is how long after a loss the log line is written, with every loss
@@ -76,8 +77,8 @@ func (c *Counter) log() {
 	n, was, why := c.n, c.logged, c.why
 	c.logged, c.pending = c.n, false
 	c.mu.Unlock()
-	log.Printf("%s: %s not recorded (%s); since Sentinel started: %s",
-		c.name, describe(Counts{Critical: n.Critical - was.Critical, Warning: n.Warning - was.Warning, Other: n.Other - was.Other}), why, describe(n))
+	log.Printf("%s: %s (%s); since Sentinel started: %s",
+		c.what, describe(Counts{Critical: n.Critical - was.Critical, Warning: n.Warning - was.Warning, Other: n.Other - was.Other}), why, describe(n))
 }
 
 func describe(n Counts) string {
