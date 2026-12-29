@@ -19,7 +19,7 @@ import {
 import { NamespaceSelect } from '../components/NamespaceSelect'
 import { RelativeTime } from '../components/RelativeTime'
 import { TrafficSteps } from '../components/TrafficSteps'
-import { formatCount, formatTWDate, formatTWShort } from '../utils/time'
+import { formatCount, formatTWDate, formatTWTime } from '../utils/time'
 import { defaultSelection, preview, rulesOf, toForm, whyNotKnown, writable, type Outcome } from '../utils/trafficPolicy'
 
 const RANGES: { value: TrafficRange; label: string }[] = [
@@ -120,7 +120,7 @@ function HourGrid({ proposal }: { proposal: TrafficProposal }) {
     // "2026/12/28 14:00:00" in the console's time: the day and the hour of it.
     const day = formatTWDate(h.hour)
     if (!days.has(day)) days.set(day, Array(24).fill(null))
-    days.get(day)![Number(formatTWShort(h.hour).slice(6, 8))] = h
+    days.get(day)![Number(formatTWTime(h.hour).slice(11, 13))] = h
   }
   const shade = (flows: number) => {
     const share = Math.log1p(flows) / Math.log1p(max)
@@ -174,7 +174,7 @@ function Summary({ proposal, children }: { proposal: TrafficProposal; children?:
         {proposal.alsoSelects.length > 0 && (
           <Mark color="amber">Also selects {proposal.alsoSelects.map(w => w.name).join(', ')}</Mark>
         )}
-        <span className="text-muted-foreground">{formatTWShort(proposal.from)} – {formatTWShort(proposal.to)}</span>
+        <span className="text-muted-foreground">{formatTWTime(proposal.from)} – {formatTWTime(proposal.to)}</span>
         <span className={proposal.hoursRecorded < 24 ? 'text-amber-600' : 'text-muted-foreground'}>
           {proposal.hoursRecorded} / {proposal.hoursTotal} hours
         </span>
@@ -510,7 +510,7 @@ export function TrafficPolicyPage() {
                           <TableCell className="font-mono text-xs">{portLabel(r)}</TableCell>
                           <TableCell className="text-right tabular-nums">{formatCount(r.flows)}</TableCell>
                           <TableCell><Spread values={r.spread} /></TableCell>
-                          <TableCell className="whitespace-nowrap text-xs">{formatTWShort(r.firstSeen)}</TableCell>
+                          <TableCell className="whitespace-nowrap text-xs">{formatTWTime(r.firstSeen)}</TableCell>
                           <TableCell><RelativeTime iso={r.lastSeen} /></TableCell>
                           <TableCell><Marks row={r} proposal={proposal} kind={kind} /></TableCell>
                         </TableRow>

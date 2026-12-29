@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import * as time from './time'
 import { formatCount, formatTWDate, formatTWTime, parseTWTime } from './time'
 
 // The console is English whatever the browser's language is. What follows the
@@ -41,6 +42,14 @@ describe('the console is English only', () => {
     expect(formatTWDate('2026-12-27T16:05:09Z')).toBe('2026/12/28')
     expect(formatTWDate(undefined)).toBe('—')
     expect(formatCount(1234567)).toBe('1,234,567')
+  })
+
+  it('writes every date with its year first', () => {
+    const writers = Object.entries(time).filter(([name]) => name.startsWith('formatTW'))
+    expect(writers.length).toBeGreaterThan(1)
+    for (const [name, write] of writers) {
+      expect((write as (iso: string) => string)('2026-12-27T16:05:09Z'), name).toMatch(/^2026\/12\/28\b/)
+    }
   })
 
   it('reads a typed time as Taipei time', () => {
