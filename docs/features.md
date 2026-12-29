@@ -508,9 +508,9 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 - **Export CSV**
 - Default retention: 500 warnings, 300 criticals, 7-day TTL (adjustable in Settings)
 - **An event that was received is stored.** Events wait for the list in the order they came, and storing one costs the same whatever the list holds. What waits is at most 16 MiB, tens of thousands of events. Beyond that the oldest waiting Warnings are given up to make room, and a Critical only when nothing but Criticals is waiting
-- **When events were lost the page says so**, in one line beside the counts: `Lost since 2026/12/29 10:02:39: 1,922 critical, 12 warning`. It is counted since Sentinel started and is not there when nothing was lost. The server log has one line for a burst of losses, not one for each event
+- **When events were lost the page says so**, in one line beside the counts: `Lost since 2026/12/29 10:02:39: 1,922 critical, 12 warning`. It is counted since Sentinel started and is not there when nothing was lost. The server log has one line for a burst of losses, not one for each event. An account limited to some namespaces is told what was lost in those, as it is shown the events of those, and nothing of the rest of the cluster
 - **A text without a limit of its own is kept cut.** A binary, its arguments, its parent and a file path are kept up to 4096 bytes each, the other texts up to 1024. A longer one ends in `… [truncated]`
-- **A stop keeps what was received.** When Sentinel is stopped or restarted in the ordinary way, the events it had received are stored and written to the data directory before it exits. A process that is killed, or that runs out of memory, loses the events still waiting and up to a second of the list's last changes
+- **A stop keeps what was received.** When Sentinel is stopped or restarted in the ordinary way, the events it had received are stored and written to the data directory before it exits. A process that is killed, or that runs out of memory, loses the events still waiting and up to a second of the list's last changes. **No line says so afterwards**: the count of what was lost is kept in memory and goes with the process. What does say it is the Pod, whose restart count has gone up and whose last state reads `OOMKilled` or `Error` (`kubectl -n sentinel-system get pod`, `describe pod`)
 
 > **Alerts and syslog fire once per event, matching this list.** All three used to
 > read the raw event stream and each decide for itself what counted as distinct, so
@@ -527,6 +527,15 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 > When its queue is full the oldest waiting Warnings are given up before any
 > Critical; what was given up is counted in the server log, and for a webhook on
 > the **Alerts** page as a failed delivery.
+>
+> **What waits is judged again when its turn comes.** An alert rule or a syslog
+> destination that was deleted or disabled sends nothing more of what waited
+> for it. One that was changed sends what it would send as it is now: its
+> severities, namespaces, policies and event types are asked of each waiting
+> event again. A syslog line goes to the address the destination has then. An
+> alert that waited for a webhook URL its rule no longer has is dropped, not
+> sent to the new URL, and an alert that is sent carries the rule name it was
+> made with.
 
 ### Admission Events
 
@@ -535,7 +544,7 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 - Sourced from Kubernetes Warning Events (no setup) or the **kube-apiserver audit webhook** (full coverage, [setup required](audit-webhook.md)). On OpenShift, where the API server cannot be given a webhook, the installers add [audit forwarders](audit-webhook.md#openshift) that read its audit log instead
 - 30-second deduplication, persisted; a refusal and a warning for the same object are kept apart; default retention: 500 warnings, 500 criticals, 30-day TTL (adjustable in Settings)
 - Storing an event costs the same whatever the list holds. A policy's message is kept up to 5120 bytes and the other texts up to 1024; a longer one ends in `… [truncated]`
-- **When audit events could not be taken the page says so**, in one line beside the counts, as on Security Events: an event over 4 MiB, or a request that could not be read as audit events. See [what Sentinel takes](audit-webhook.md#what-sentinel-takes)
+- **When an audit request was not read in full the page says so**, in one line beside the counts: `Not read in full since 2026/12/29 11:28:59: 2 audit requests`. The count is of requests, since what was in the part not read, and how many events, is not known: a request with an event over 4 MiB in it, or one that could not be read to its end as audit events. Only an account of the whole cluster is shown it, the namespace of what was not read being unknown. See [what Sentinel takes](audit-webhook.md#what-sentinel-takes)
 
 ## Dashboard
 

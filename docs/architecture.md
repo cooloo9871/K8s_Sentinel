@@ -75,7 +75,10 @@ When the queue is full the oldest waiting warnings are given up for the event
 coming in, and a critical only when no warning is waiting. What was given up is
 counted by severity (`internal/eventloss`), logged once for a burst, added to the
 node's count on **Event Sources**, and served to the Security Events page by
-`GET /api/security-events/lost`. On a stop the streams end first, the store takes
+`GET /api/security-events/lost`. The count is also kept by the namespace of the
+event given up, and an account limited to namespaces is answered with the count
+of its own (`CountsIn`), by the same `scope` its event list is filtered with. The
+counts are in memory: a process that is killed takes them with it. On a stop the streams end first, the store takes
 what is left on the queue (`LastSecurityEvents`) and writes its file before the
 process exits.
 

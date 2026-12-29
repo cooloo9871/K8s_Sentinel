@@ -56,7 +56,8 @@ warnings in it.
 
 - An event over 4 MiB is passed over. The API server takes no request over 3 MiB, so the event of a refused request stays under that at every audit level
 - A request that cannot be read to its end as audit events gives the events before that point
-- Either is counted, shown on **Admission Events** in one line beside the counts, and logged
+- Either makes the request one that was not read in full. Such requests are counted, one for each whatever it held, shown on **Admission Events** in one line beside the counts, and logged
+- The events of a request are stored when its body has ended. A request whose connection breaks before that stores nothing and is answered 400, so that the batch sent again is stored once. This holds for up to 1000 events in a request (the API server sends 400, Sentinel's audit forwarder 200); a larger one is stored as it is read, and broken off and sent again it stores twice what had arrived. Sentinel cannot tell a batch sent again from a new one with the same refusals: a sender that repeats a batch which was answered 200 has its events counted twice
 - The answer is 200 in each of these cases, so that nothing is sent again that would be passed over again. A request with a wrong or missing token is answered 401
 
 ## Keeping the address fixed
