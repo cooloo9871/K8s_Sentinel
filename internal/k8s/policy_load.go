@@ -44,8 +44,8 @@ var (
 	// is still not known.
 	policyLoadAgain = time.Second
 	// policyLoadUnload is how long an agent that has stopped listing a policy
-	// is not taken to be idle: it unloads a deleted policy outside its list,
-	// with nothing to show for it, and others wait behind that.
+	// is not taken to be idle: it unloads a deleted or changed policy outside
+	// its list, with nothing to show for it, and others wait behind that.
 	policyLoadUnload = 10 * time.Second
 )
 
@@ -162,10 +162,10 @@ func (s *Store) askAgents(ctx context.Context) (answers []agentAnswer, ok bool) 
 //
 //   - A new id for a policy, after an id that the agent still listed when it
 //     was asked at that moment: it read the policy after that.
-//   - The same answer twice, with every stored policy in it and none of them
-//     loading: the agent did nothing between the two, so it had no work
-//     waiting at the first, and everything it lists is as new as that. Not
-//     while it may be unloading a deleted policy, which no answer shows.
+//   - The same answer twice, with no policy in it loading: the agent did
+//     nothing between the two, so it had no work waiting at the first, and
+//     everything it lists is as new as that. Not while it may be unloading
+//     a policy it has dropped from its list, which no answer shows.
 //   - A new id for another policy of the same kind, in place of one that was
 //     itself proven as of that moment: that policy had no turn waiting then,
 //     so the turn the agent has now taken was asked for later, and every turn
@@ -215,9 +215,6 @@ func (a *agentLoads) hear(answer []*tetragon.TracingPolicyStatus, asked time.Tim
 			was.listed = false
 			policies[key] = was
 		}
-	}
-	for key := range stored {
-		idle = idle && policies[key].listed
 	}
 	if first {
 		a.lost = asked

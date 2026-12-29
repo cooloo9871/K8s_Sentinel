@@ -542,10 +542,38 @@ func TestAnAgentThatIsNeverIdleIsBelievedByTheOrderOfItsWork(t *testing.T) {
 	}
 }
 
+// An agent that never lists some policy (it does not handle that kind, or
+// could not take it) is not thereby busy for good: the policy is pending, and
+// the others are known as they would be.
+func TestAPolicyAnAgentNeverListsDoesNotKeepTheOthersPending(t *testing.T) {
+	shortLoadTimes(t)
+	s, a := agentsSaying(t, loaded("p", 1, tpEnabled, ""))
+	ghost := func(r PolicyRecord) bool { return r.Name == "ghost" && (isMarked(r) || !r.Pending) }
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if got := read(s, stored("p", 1), stored("ghost", 1)); !got[0].Pending {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("p stays pending because the agents do not list another policy")
+		}
+	}
+	a.now(loaded("p", 2, tpFailed, "bad hook"))
+	for end := time.Now().Add(3 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if got := read(s, stored("p", 2), stored("ghost", 1)); got[0].Inactive == "bad hook" {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("p, changed, stays pending because the agents do not list another policy")
+		}
+	}
+	readFor(t, s, 3*policyLoadSettle, ghost, stored("p", 2), stored("ghost", 1))
+}
+
 // A policy that comes back into an agent's list was read by the agent before
 // it left the list, which may be before the change: no proof by itself.
 func TestAPolicyBackInTheListIsNotProofByItself(t *testing.T) {
 	shortLoadTimes(t)
+	policyLoadUnload = time.Second // the unloading below is within its time
 	s, a := agentsSaying(t, loaded("a", 1, tpEnabled, ""), loaded("b", 2, tpEnabled, ""))
 	known(t, s, stored("a", 1), stored("b", 1))
 	b := func(r PolicyRecord) bool { return r.Name == "b" && (isMarked(r) || !r.Pending) }

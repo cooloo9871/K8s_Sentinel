@@ -865,11 +865,11 @@ one second to hear of it, and after that takes three things as proof:
   still listed when it was asked after that second. It read the policy after
   it was asked, so what it loaded is the stored version.
 - **Nothing to do.** The agent gives the same answer twice, the first asked
-  after that second, with every stored policy in it and none of them loading.
-  It did nothing between the two, so no change was waiting, and what it lists
-  is the stored version. An agent is not taken to be idle for 10 seconds after
-  it stops listing a policy, or after Sentinel first hears from it: it unloads
-  a deleted policy outside its list, which no answer shows.
+  after that second, with no policy in it loading. It did nothing between the
+  two, so no change was waiting, and what it lists is the stored version. An
+  agent is not taken to be idle for 10 seconds after it stops listing a
+  policy, or after Sentinel first hears from it: it unloads a deleted or
+  changed policy outside its list, which no answer shows.
 
 - **A later turn taken.** The agent lists another policy of the same kind
   (cluster-wide, or of a namespace) under a new id, in place of one that was
@@ -882,7 +882,7 @@ A policy that comes back into an agent's list is no proof by itself, since the
 agent read it before it dropped it.
 
 What this rests on: an agent hears of a change within a second of Sentinel
-seeing it, the unloading of a deleted policy takes less than 10 seconds, and
+seeing it, the unloading of a policy takes less than 10 seconds, and
 an agent takes the changes of one kind in order. An agent that does otherwise
 could still be believed about an older version. Until one of the three is
 seen the policy stays pending, however long that is.
