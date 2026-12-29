@@ -70,16 +70,34 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 		}
 		// This route sits outside the session auth, so it is the one that must
 		// not let a caller choose the allocation size: what is held of a body
-		// is one event.
+		// is one event, and what was found in it so far.
+		//
+		// What was found is stored when the body has ended, not as it is read:
+		// a sender whose connection broke sends the batch again, and what had
+		// been stored of the broken one would be stored twice. Past
+		// maxHeldAuditEvents, more than the API server puts in a batch, the
+		// events are stored as they are read after all, and such a request
+		// broken off and sent again does store those twice.
+		var held []admission.Event
+		keep := func(e admission.Event) {
+			e.Shorten()
+			if held = append(held, e); len(held) >= maxHeldAuditEvents {
+				for _, e := range held {
+					store.Add(e)
+				}
+				held = held[:0]
+			}
+		}
+		notRead := "" // why the request was not read in full, if it was not
 		err := scanAuditEvents(r.Body, maxAuditEventBytes, func(raw []byte) {
 			var item auditItem
 			if err := json.Unmarshal(raw, &item); err != nil {
-				store.Refused(1, "not an audit event")
+				notRead = "an event in it is not an audit event"
 				return
 			}
-			storeAuditItem(store, item)
+			auditViolations(item, keep)
 		}, func(size int) {
-			store.Refused(1, fmt.Sprintf("an audit event of %d bytes, over the limit of %d", size, maxAuditEventBytes))
+			notRead = fmt.Sprintf("an audit event of %d bytes in it is over the limit of %d", size, maxAuditEventBytes)
 		})
 		switch {
 		case err == nil:
@@ -87,23 +105,36 @@ func admissionWebhook(store *admission.Store, token string) http.HandlerFunc {
 			// Read to its end, and the same if it were sent again. The answer
 			// is 200 all the same: Sentinel's audit forwarder sends what was
 			// not taken again, every second and without end.
-			store.Refused(1, "the rest of a request that could not be read as audit events")
+			notRead = "it could not be read to its end as audit events"
 		default:
 			http.Error(w, "read error", http.StatusBadRequest)
 			return
 		}
+		for _, e := range held {
+			store.Add(e)
+		}
+		// One for the request, however much of it was not read: how many
+		// events that was is not known.
+		if notRead != "" {
+			store.Refused(1, notRead)
+		}
 		w.WriteHeader(http.StatusOK)
 	}
 }
+
+// maxHeldAuditEvents is how many events found in a request are held until its
+// body has ended. The API server sends 400 in a batch unless it is told
+// otherwise, and Sentinel's audit forwarder 200.
+const maxHeldAuditEvents = 1000
 
 // maxAuditEventBytes is the longest audit event that is read. The API server
 // takes no request over 3 MiB, so the event of a refused request, which has
 // the request in it at most, is under it at every audit level.
 const maxAuditEventBytes = 4 << 20
 
-// storeAuditItem stores the violations of ValidatingAdmissionPolicies that an
-// audit event tells of.
-func storeAuditItem(store *admission.Store, item auditItem) {
+// auditViolations hands on the violations of ValidatingAdmissionPolicies that
+// an audit event tells of.
+func auditViolations(item auditItem, keep func(admission.Event)) {
 	t := item.RequestReceivedTimestamp
 	if t == "" {
 		t = time.Now().UTC().Format(time.RFC3339)
@@ -119,7 +150,7 @@ func storeAuditItem(store *admission.Store, item auditItem) {
 	msg := item.ResponseStatus.Message
 	if strings.Contains(msg, "ValidatingAdmissionPolicy") {
 		policy, binding, violation := admission.ParseVAPMessage(msg)
-		store.Add(admission.Event{
+		keep(admission.Event{
 			ID:          fmt.Sprintf("%s-deny-%d", item.AuditID, time.Now().UnixNano()),
 			Time:        t,
 			Namespace:   item.ObjectRef.Namespace,
@@ -149,7 +180,7 @@ func storeAuditItem(store *admission.Store, item auditItem) {
 		if err := json.Unmarshal([]byte(annVal), &violations); err == nil {
 			for i, v := range violations {
 				vmsg := v.Message
-				store.Add(admission.Event{
+				keep(admission.Event{
 					ID:          fmt.Sprintf("%s-audit-%d-%d", item.AuditID, i, time.Now().UnixNano()),
 					Time:        t,
 					Namespace:   item.ObjectRef.Namespace,
@@ -219,11 +250,23 @@ func listAdmissionEvents(store *admission.Store) http.HandlerFunc {
 	}
 }
 
-// lostAdmissionEvents answers how many audit events were sent to Sentinel and
-// refused, since it started.
+// lostAdmissionEvents answers how many requests of audit events were sent to
+// Sentinel and not read in full, since it started. What was not read is of no
+// namespace Sentinel knows, so an account limited to namespaces is told of
+// none.
 func lostAdmissionEvents(store *admission.Store) http.HandlerFunc {
+	type notRead struct {
+		Requests uint64 `json:"requests"`
+		Since    string `json:"since,omitempty"`
+		LastAt   string `json:"lastAt,omitempty"`
+	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		writeJSON(w, http.StatusOK, store.Lost())
+		if !scopeOf(r).cluster() {
+			writeJSON(w, http.StatusOK, notRead{})
+			return
+		}
+		lost := store.Lost()
+		writeJSON(w, http.StatusOK, notRead{Requests: lost.Other, Since: lost.Since, LastAt: lost.LastAt})
 	}
 }
 

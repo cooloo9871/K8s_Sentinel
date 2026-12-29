@@ -3,10 +3,14 @@ import { lostEventsApi, type LostEvents as Lost } from '../api/client'
 import { formatCount, formatTWTime } from '../utils/time'
 
 export function lostLine(lost: Lost): string {
+  // Audit requests of which not all could be read: what was in the rest, and
+  // how many events, is not known.
+  if (lost.requests) {
+    return `Not read in full since ${formatTWTime(lost.since)}: ${formatCount(lost.requests)} audit ${lost.requests === 1 ? 'request' : 'requests'}`
+  }
   const parts: string[] = []
   if (lost.critical) parts.push(`${formatCount(lost.critical)} critical`)
   if (lost.warning) parts.push(`${formatCount(lost.warning)} warning`)
-  if (lost.other) parts.push(`${formatCount(lost.other)} unreadable`)
   if (parts.length === 0) return ''
   return `Lost since ${formatTWTime(lost.since)}: ${parts.join(', ')}`
 }
@@ -26,7 +30,7 @@ export function LostEvents({ list }: { list: 'security' | 'admission' }) {
   const line = lost ? lostLine(lost) : ''
   if (!lost || !line) return null
   return (
-    <span role="status" className={`ml-auto ${lost.critical ? 'text-destructive' : 'text-amber-700'}`}>
+    <span role="status" className={`ml-auto ${lost.critical || lost.requests ? 'text-destructive' : 'text-amber-700'}`}>
       {line}
     </span>
   )

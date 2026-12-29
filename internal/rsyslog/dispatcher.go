@@ -116,7 +116,7 @@ func (d *Dispatcher) queue(m message) {
 		if lost.critical {
 			severity = "critical"
 		}
-		d.notSent.Add(severity, 1, "more waited for a syslog server than there is room for")
+		d.notSent.Add("", severity, 1, "more waited for a syslog server than there is room for")
 		d.health.Failed(lost.id, "More messages than could be sent: the send queue was full")
 	}
 }

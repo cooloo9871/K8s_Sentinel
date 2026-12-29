@@ -131,18 +131,75 @@ func (b *brokenBody) Read(p []byte) (int, error) {
 	return copy(p, `{"kind":"EventList","items":[`+vapRefusal(1, "a")+`,`), nil
 }
 
-// A sender that went away in the middle is not told all is well: it has more
-// to send, and nothing it sent is counted as lost.
-func TestASenderThatWentAwayIsNotAnsweredOK(t *testing.T) {
+// A sender that went away in the middle is not told all is well, and sends
+// the batch again. Nothing of the broken one is stored, so that each of its
+// events is stored once: the two that had arrived were stored twice.
+func TestABatchBrokenOffAndSentAgainIsStoredOnce(t *testing.T) {
 	store := auditStore(t)
-	w := postAudit(store, &brokenBody{})
-	if w.Code != http.StatusBadRequest || len(store.List()) != 1 {
-		t.Fatalf("answered %d, stored %d", w.Code, len(store.List()))
+	every, leave := store.SubscribeEvery()
+	defer leave()
+	if w := postAudit(store, &brokenBody{}); w.Code != http.StatusBadRequest {
+		t.Fatalf("the broken batch was answered %d", w.Code)
 	}
-	if lost := store.Lost(); lostCount(store) != 0 {
-		t.Fatalf("counted as lost: %+v", lost)
+	if got := len(store.List()); got != 0 {
+		t.Fatalf("%d events of a batch that broke off are stored", got)
+	}
+	whole := `{"kind":"EventList","items":[` + vapRefusal(1, "a") + `,` + vapRefusal(2, "b") + `]}`
+	if w := postAudit(store, strings.NewReader(whole)); w.Code != http.StatusOK {
+		t.Fatalf("the batch sent again was answered %d", w.Code)
+	}
+	list := store.List()
+	if len(list) != 2 || list[0].Count != 1 || list[1].Count != 1 {
+		t.Fatalf("stored %+v, want the two events once each", list)
+	}
+	if handed := len(every); handed != 2 {
+		t.Fatalf("%d events were handed on to alerts and syslog, want 2", handed)
+	}
+	if lostCount(store) != 0 {
+		t.Fatalf("counted as lost: %+v", store.Lost())
 	}
 }
+
+// The count is of requests: one that held two events over the limit and a
+// third that is no event is one request not read in full.
+func TestARequestNotReadInFullIsCountedOnce(t *testing.T) {
+	big := strings.Repeat("m", maxAuditEventBytes)
+	body := `{"kind":"EventList","items":[` + vapRefusal(1, "a") + `,` + vapRefusal(2, big) + `,` + vapRefusal(3, big) + `,{"auditID":{"x":1}},` + vapRefusal(4, "d") + `]}`
+	store := auditStore(t)
+	w := postAudit(store, strings.NewReader(body))
+	if got := len(store.List()); w.Code != http.StatusOK || got != 2 {
+		t.Fatalf("answered %d, stored %d of the 2 events that could be", w.Code, got)
+	}
+	if lost := store.Lost(); lost.Other != 1 {
+		t.Fatalf("counted %+v, want the one request", lost)
+	}
+}
+
+// A request far larger than the API server sends is not held to its end: what
+// is held is bounded, and the rest is stored as it is read.
+func TestEventsAreHeldOnlyUpToABound(t *testing.T) {
+	store := auditStore(t)
+	store.SetRetention(admission.RetentionConfig{MaxWarnings: 5000, MaxCriticals: 5000, TTLDays: 30})
+	events := make([]string, maxHeldAuditEvents+500)
+	for i := range events {
+		events[i] = vapRefusal(i, "m")
+	}
+	var seenWhileReading int
+	body := io.MultiReader(strings.NewReader(strings.Join(events, "\n")), readerFunc(func([]byte) (int, error) {
+		seenWhileReading = len(store.List())
+		return 0, io.EOF
+	}))
+	if w := postAudit(store, body); w.Code != http.StatusOK || len(store.List()) != len(events) {
+		t.Fatalf("answered %d, stored %d of %d", w.Code, len(store.List()), len(events))
+	}
+	if seenWhileReading < maxHeldAuditEvents {
+		t.Fatalf("%d events were stored before the body ended, want at least %d", seenWhileReading, maxHeldAuditEvents)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
 
 // What is kept of a refusal with a message of 300 KB is the 5 KB that are
 // shown, not the message: the names found in it are not left pointing into it.

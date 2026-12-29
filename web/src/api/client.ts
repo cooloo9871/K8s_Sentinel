@@ -534,12 +534,12 @@ export interface SecurityRetention {
   ttlDays: number
 }
 
-// Events of a list that were received and could not be recorded, since
-// Sentinel started. `other` are those that could not be read.
+// What a list is missing since Sentinel started: security events received and
+// not recorded, by severity, or audit requests that were not read in full.
 export interface LostEvents {
-  critical: number
-  warning: number
-  other: number
+  critical?: number
+  warning?: number
+  requests?: number
   since?: string
   lastAt?: string
 }

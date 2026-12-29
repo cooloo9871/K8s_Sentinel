@@ -16,10 +16,15 @@ func listSecurityEvents(store *security.Store) http.HandlerFunc {
 }
 
 // lostSecurityEvents answers how many security events were received and are in
-// no list, since Sentinel started. The count is of the whole cluster, and is
-// all an account limited to some namespaces is told of the others.
+// no list, since Sentinel started. An account limited to some namespaces is
+// told what was lost in those, as it is shown the events of those: nothing of
+// the others, nor of what was lost in no namespace.
 func lostSecurityEvents(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		if s := scopeOf(r); !s.cluster() {
+			writeJSON(w, http.StatusOK, store.SecurityEventsLostIn(s.allows))
+			return
+		}
 		writeJSON(w, http.StatusOK, store.SecurityEventsLost())
 	}
 }

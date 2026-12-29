@@ -277,7 +277,7 @@ func (d *Dispatcher) enqueue(q queuedSend, critical bool) bool {
 				severity = "critical"
 			}
 		}
-		d.notSent.Add(severity, 1, "more waited for a webhook than there is room for")
+		d.notSent.Add("", severity, 1, "more waited for a webhook than there is room for")
 		d.health.Failed(lost.id, "More alerts than could be sent: the send queue was full")
 		d.rollbackCooldown(lost.cooldownKey)
 	}

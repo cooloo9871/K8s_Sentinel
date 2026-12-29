@@ -23,17 +23,47 @@ type Counts struct {
 
 func (c Counts) total() uint64 { return c.Critical + c.Warning + c.Other }
 
+// tally is what was lost, and when the first and the last of it were.
+type tally struct {
+	n           Counts
+	first, last time.Time
+}
+
+func (t *tally) add(severity string, n uint64, at time.Time) {
+	switch severity {
+	case "critical":
+		t.n.Critical += n
+	case "warning":
+		t.n.Warning += n
+	default:
+		t.n.Other += n
+	}
+	if t.last = at; t.first.IsZero() {
+		t.first = at
+	}
+}
+
+func (t tally) counts() Counts {
+	n := t.n
+	if n.total() > 0 {
+		n.Since, n.LastAt = t.first.Format(time.RFC3339), t.last.Format(time.RFC3339)
+	}
+	return n
+}
+
 // Counter counts the losses of one list.
 type Counter struct {
 	what string // what the log line says of them: "security events not recorded"
 
-	mu          sync.Mutex
-	n           Counts
-	first, last time.Time
-	why         string // of the last loss
-	logged      Counts // what the log has been told
-	pending     bool   // a log line is on its way
-	now         func() time.Time
+	mu  sync.Mutex
+	all tally
+	// The same by the namespace of what was lost, where that is known: an
+	// account limited to namespaces is told of its own and no others.
+	in      map[string]*tally
+	why     string // of the last loss
+	logged  Counts // what the log has been told
+	pending bool   // a log line is on its way
+	now     func() time.Time
 }
 
 // New returns a counter whose log lines begin with what, which says what was
@@ -47,25 +77,28 @@ func New(what string) *Counter {
 var logAfter = 5 * time.Second
 
 // Add records n events lost, of a severity ("critical", "warning", or anything
-// else for one that could not be read), and why.
-func (c *Counter) Add(severity string, n uint64, why string) {
+// else for one that could not be read), and why. namespace is where they
+// happened, or "" when that is not known or it was in none.
+func (c *Counter) Add(namespace, severity string, n uint64, why string) {
 	if c == nil || n == 0 {
 		return
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	switch severity {
-	case "critical":
-		c.n.Critical += n
-	case "warning":
-		c.n.Warning += n
-	default:
-		c.n.Other += n
+	at := c.now().UTC()
+	c.all.add(severity, n, at)
+	if namespace != "" {
+		t := c.in[namespace]
+		if t == nil {
+			if c.in == nil {
+				c.in = make(map[string]*tally)
+			}
+			t = &tally{}
+			c.in[namespace] = t
+		}
+		t.add(severity, n, at)
 	}
-	c.last, c.why = c.now().UTC(), why
-	if c.first.IsZero() {
-		c.first = c.last
-	}
+	c.why = why
 	if !c.pending {
 		c.pending = true
 		time.AfterFunc(logAfter, c.log)
@@ -74,14 +107,17 @@ func (c *Counter) Add(severity string, n uint64, why string) {
 
 func (c *Counter) log() {
 	c.mu.Lock()
-	n, was, why := c.n, c.logged, c.why
-	c.logged, c.pending = c.n, false
+	n, was, why := c.all.n, c.logged, c.why
+	c.logged, c.pending = n, false
 	c.mu.Unlock()
 	log.Printf("%s: %s (%s); since Sentinel started: %s",
 		c.what, describe(Counts{Critical: n.Critical - was.Critical, Warning: n.Warning - was.Warning, Other: n.Other - was.Other}), why, describe(n))
 }
 
 func describe(n Counts) string {
+	if n.Critical+n.Warning == 0 {
+		return fmt.Sprint(n.Other) // a count of what has no severity: requests
+	}
 	s := fmt.Sprintf("%d critical, %d warning", n.Critical, n.Warning)
 	if n.Other > 0 {
 		s += fmt.Sprintf(", %d that could not be read", n.Other)
@@ -96,9 +132,30 @@ func (c *Counter) Counts() Counts {
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	n := c.n
-	if n.total() > 0 {
-		n.Since, n.LastAt = c.first.Format(time.RFC3339), c.last.Format(time.RFC3339)
+	return c.all.counts()
+}
+
+// CountsIn returns what was lost so far in the namespaces allowed: the count
+// for an account limited to them. What was lost in no namespace that is known
+// is not in it.
+func (c *Counter) CountsIn(allowed func(namespace string) bool) Counts {
+	if c == nil {
+		return Counts{}
 	}
-	return n
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var sum tally
+	for namespace, t := range c.in {
+		if !allowed(namespace) {
+			continue
+		}
+		sum.n.Critical, sum.n.Warning, sum.n.Other = sum.n.Critical+t.n.Critical, sum.n.Warning+t.n.Warning, sum.n.Other+t.n.Other
+		if sum.first.IsZero() || t.first.Before(sum.first) {
+			sum.first = t.first
+		}
+		if t.last.After(sum.last) {
+			sum.last = t.last
+		}
+	}
+	return sum.counts()
 }

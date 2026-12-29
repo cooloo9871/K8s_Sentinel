@@ -48,7 +48,8 @@ const (
 	maxNameBytes    = 1024
 )
 
-func (e *Event) shorten() {
+// Shorten cuts the event's texts to what is kept of them.
+func (e *Event) Shorten() {
 	eventfile.ShortenAll(maxMessageBytes, &e.Message, &e.RawMessage)
 	eventfile.ShortenAll(maxNameBytes, &e.Namespace, &e.InvolvedKind, &e.InvolvedName, &e.Resource, &e.Name,
 		&e.Operation, &e.Username, &e.PolicyName, &e.BindingName)
@@ -167,7 +168,7 @@ func NewStore(path string) *Store {
 		every:     make(map[chan Event]chan struct{}),
 		path:      path,
 		cfg:       DefaultRetentionConfig(),
-		lost:      eventloss.New("admission events not recorded"),
+		lost:      eventloss.New("audit requests not read in full"),
 	}
 	s.load()
 	return s
@@ -211,7 +212,7 @@ func (s *Store) load() {
 			continue
 		}
 		s.seen[e.ID] = struct{}{}
-		e.shorten()
+		e.Shorten()
 		rows = append(rows, &row{Event: e, at: t})
 	}
 	// Newest first, and rows of one time as the file has them.
@@ -349,12 +350,13 @@ func (s *Store) Flush() {
 	s.write()
 }
 
-// Refused records n audit events that were sent here and could not be taken,
-// and why. Whether they were refusals or warnings is not known: they were not
-// read.
-func (s *Store) Refused(n uint64, why string) { s.lost.Add("", n, why) }
+// Refused records n requests of audit events that were sent here and not read
+// in full, and why. What was in them that was not read is not known: not
+// whether refusals or warnings, nor how many, nor of which namespace.
+func (s *Store) Refused(n uint64, why string) { s.lost.Add("", "", n, why) }
 
-// Lost is how many audit events were refused, since Sentinel started.
+// Lost is how many requests of audit events were not read in full, since
+// Sentinel started: its Other.
 func (s *Store) Lost() eventloss.Counts { return s.lost.Counts() }
 
 // Subscribe returns a per-subscriber channel and an unsubscribe function.
@@ -511,7 +513,7 @@ func (s *Store) Add(e Event) {
 // the same violation within dedupWindowSecs, or as a row of its own. It is
 // called with s.mu held and returns with it released.
 func (s *Store) addLocked(e Event) {
-	e.shorten()
+	e.Shorten()
 	t, err := parseTime(e.Time)
 	if err != nil {
 		// No place in a list kept in order of time: shown to who is

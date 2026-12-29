@@ -197,7 +197,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		flowAgent:    newFlowTranslator(),
 	}
 	s.tetragonQueue = newSecurityEventQueue(maxQueuedBytes, func(e TetragonEvent) {
-		s.tetragonLost.Add(e.Severity(), 1, "more arrived than could be stored")
+		s.tetragonLost.Add(e.Namespace, e.Severity(), 1, "more arrived than could be stored")
 		// And on the node it came from, where the Event Sources page counts.
 		s.ingestion.AddTetragonLost(e.NodeName, 1)
 	})
@@ -241,6 +241,12 @@ func (s *Store) LastSecurityEvents() []TetragonEvent {
 // SecurityEventsLost is how many security events were received and could not
 // wait to be stored, since Sentinel started.
 func (s *Store) SecurityEventsLost() eventloss.Counts { return s.tetragonLost.Counts() }
+
+// SecurityEventsLostIn is SecurityEventsLost for an account limited to the
+// namespaces allowed.
+func (s *Store) SecurityEventsLostIn(allowed func(namespace string) bool) eventloss.Counts {
+	return s.tetragonLost.CountsIn(allowed)
+}
 
 // StartTetragonBroadcast starts a single Tetragon event stream and queues its
 // security events for the store. Reconnects automatically on error.
