@@ -33,6 +33,178 @@ metadata:
   name: sentinel
   namespace: sentinel-system
 ---
+# Signed Images (Admission Policy): which images must be signed, and by which
+# public keys. Kept in the cluster, not in Sentinel, so that what checks images
+# can read them without it. This version stores and shows them; nothing is
+# admitted or refused by them, and a field that would say so is not defined
+# here, so the API server drops it.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: imagesignaturepolicies.sentinel.io
+spec:
+  group: sentinel.io
+  scope: Cluster
+  names:
+    kind: ImageSignaturePolicy
+    listKind: ImageSignaturePolicyList
+    plural: imagesignaturepolicies
+    singular: imagesignaturepolicy
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            Which images must be signed, and by which public keys. Stored and
+            shown by Sentinel; nothing is admitted or refused by it in this
+            version.
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["images", "keys"]
+              properties:
+                images:
+                  description: >-
+                    One repository (registry.example.com/team/app) or everything
+                    under a path (registry.example.com/team/*); * alone is every
+                    image. Lower case, without tag or digest. A name is read as
+                    a container runtime reads it: nginx is library/nginx of
+                    docker.io.
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items:
+                    type: string
+                    maxLength: 512
+                    # The same expression as internal/imagesig/pattern.go.
+                    pattern: '^(\*|([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?([a-z0-9]+([._-]+[a-z0-9]+)*/)*([a-z0-9]+([._-]+[a-z0-9]+)*|\*))$'
+                    x-kubernetes-validations:
+                      - rule: "self == '*' || self.contains('/') || (!self.contains('.') && self != 'localhost')"
+                        message: "to name every image of a registry, write its host and /*"
+                keys:
+                  description: A signature by any one of them will do.
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: ["name"]
+                  items:
+                    type: object
+                    required: ["name", "publicKey"]
+                    # The rule is on the key as a whole, not on publicKey: the
+                    # API server repeats in its refusal the value a rule or a
+                    # pattern is on, and this one may be a private key pasted
+                    # by mistake.
+                    x-kubernetes-validations:
+                      - rule: "self.publicKey.startsWith('-----BEGIN PUBLIC KEY-----') && !self.publicKey.contains('PRIVATE KEY')"
+                        message: "publicKey must be a PEM public key; a private key is never accepted"
+                      - rule: "self.publicKey.trim().endsWith('-----END PUBLIC KEY-----') && self.publicKey.lastIndexOf('-----BEGIN ') == 0"
+                        message: "publicKey must be one PEM public key, from -----BEGIN PUBLIC KEY----- to -----END PUBLIC KEY-----"
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 63
+                      publicKey:
+                        type: string
+                        maxLength: 8192
+      additionalPrinterColumns:
+        - name: Images
+          type: string
+          jsonPath: .spec.images
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+---
+# The namespaces a Signed Images policy is for.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: imagesignaturepolicybindings.sentinel.io
+spec:
+  group: sentinel.io
+  scope: Cluster
+  names:
+    kind: ImageSignaturePolicyBinding
+    listKind: ImageSignaturePolicyBindingList
+    plural: imagesignaturepolicybindings
+    singular: imagesignaturepolicybinding
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          description: >-
+            The namespaces a Signed Images policy is for. Stored and shown by
+            Sentinel; nothing is admitted or refused by it in this version.
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["policyName"]
+              properties:
+                policyName:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                matchResources:
+                  type: object
+                  properties:
+                    # A label selector, as in a ValidatingAdmissionPolicyBinding,
+                    # and held to what one may be: the API server stores this
+                    # as it comes, and one that cannot be read is for no
+                    # namespace at all (internal/k8s/imagesig.go).
+                    namespaceSelector:
+                      type: object
+                      properties:
+                        matchLabels:
+                          type: object
+                          maxProperties: 32
+                          additionalProperties:
+                            type: string
+                            maxLength: 63
+                            pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$'
+                          x-kubernetes-validations:
+                            - rule: "self.all(k, k.matches('^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\\\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'))"
+                              message: "every key of matchLabels must be a label key"
+                        matchExpressions:
+                          type: array
+                          maxItems: 32
+                          items:
+                            type: object
+                            required: ["key", "operator"]
+                            x-kubernetes-validations:
+                              - rule: "self.operator in ['In', 'NotIn'] ? has(self.values) && size(self.values) > 0 : !has(self.values) || size(self.values) == 0"
+                                message: "In and NotIn need values; Exists and DoesNotExist take none"
+                            properties:
+                              key:
+                                type: string
+                                maxLength: 317
+                                pattern: '^([a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*/)?[A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?$'
+                              operator:
+                                type: string
+                                enum: ["In", "NotIn", "Exists", "DoesNotExist"]
+                              values:
+                                type: array
+                                maxItems: 64
+                                items:
+                                  type: string
+                                  maxLength: 63
+                                  pattern: '^([A-Za-z0-9]([-A-Za-z0-9_.]{0,61}[A-Za-z0-9])?)?$'
+      additionalPrinterColumns:
+        - name: Policy
+          type: string
+          jsonPath: .spec.policyName
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+---
 # For OpenShift, and without effect anywhere else, where the ClusterRole it
 # names does not exist. OpenShift gives a namespace a range of user IDs and
 # refuses a pod that asks for one outside it, which Sentinel (10001), Trivy
@@ -197,6 +369,10 @@ rules:
   - apiGroups: ["sentinel.io"]
     resources: ["vulnerabilitygates"]
     verbs: ["get", "create", "update"]
+  # Signed Images policies and their bindings, written from Admission Policy.
+  - apiGroups: ["sentinel.io"]
+    resources: ["imagesignaturepolicies", "imagesignaturepolicybindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
 
   - apiGroups: [""]
     resources: ["nodes"]

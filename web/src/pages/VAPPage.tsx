@@ -3,7 +3,7 @@ import { useLocation, useMatch, useNavigate, useSearchParams } from 'react-route
 import {
   IconTag, IconNotes, IconBrandDocker, IconCopy, IconCpu,
   IconShieldLock, IconServer, IconRefresh, IconFileDescription, IconLock, IconBug, IconBugOff, IconFolder, IconVariable, IconScan,
-  IconKey, IconShieldCheck, IconPlug, IconUserShield, IconWorld,
+  IconKey, IconShieldCheck, IconPlug, IconUserShield, IconWorld, IconCertificate,
 } from '@tabler/icons-react'
 import React from 'react'
 import { Tabs, TabsList, TabsTrigger, TabsContent } from '@/components/ui/tabs'
@@ -21,10 +21,13 @@ import {
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
 import {
-  Select, SelectContent, SelectGroup, SelectItem, SelectTrigger, SelectValue,
+  Select, SelectContent, SelectGroup, SelectItem, SelectLabel, SelectTrigger, SelectValue,
 } from '@/components/ui/select'
 import yaml from 'js-yaml'
-import { vapApi, namespaceApi, type VAPRecord, type VAPBindingRecord } from '../api/client'
+import {
+  vapApi, signedImagesApi, namespaceApi,
+  type VAPRecord, type VAPBindingRecord, type SignedPolicyRecord, type SignedBindingRecord,
+} from '../api/client'
 import { ScopeFilter } from '../components/ScopeFilter'
 import { YamlEditor } from '../components/YamlEditor'
 import { useAuth } from '../layout/AuthContext'
@@ -46,11 +49,22 @@ import {
   envSpecLines, parseEnvSpec,
   cveVariableLines, CVE_VALIDATION, parseCveSpec, POD_SPEC_VARIABLE, SPEC_CHANGE_CONDITION,
 } from './vapMoreRules'
+import {
+  type SignedImagesRule, SIGNED_POLICY_KIND, SIGNED_BINDING_KIND,
+  emptySignedImagesRule, signedImagesRuleValid, isSignedImagesManifest, privateKeyInManifest, keysSummary,
+  generateSignedPolicyYaml, generateSignedBindingYaml, tryParseSignedPolicy, tryParseSignedBinding,
+  SignedImagesFields,
+} from './vapSignedImages'
 
 type EditTarget = { kind: 'policy' | 'binding'; name?: string; yaml: string }
+// A Signed Images policy is bound under this in the binding form: its name may
+// be an admission policy's too, and a policy's name cannot hold a slash.
+const SIGNED = 'signed-images/'
+// What saving one says: it is kept, and nothing is refused by it.
+const SIGNED_SAVED = { policy: 'Policy saved. It is not enforced yet.', binding: 'Binding saved. Nothing is refused by it yet.' }
 type LabelCondition = '==' | '!='
 type ValidationAction = 'Deny' | 'Audit' | 'Warn'
-type PolicyRuleType = 'label' | 'annotation' | 'image' | 'replica' | 'resource-limits' | 'security-context' | 'host-access' | 'configmap-size' | 'secret-size' | 'vulnerability' | 'cve' | 'scanned' | 'volumes' | 'env' | WorkloadRuleType
+type PolicyRuleType = 'label' | 'annotation' | 'image' | 'replica' | 'resource-limits' | 'security-context' | 'host-access' | 'configmap-size' | 'secret-size' | 'vulnerability' | 'cve' | 'scanned' | 'volumes' | 'env' | WorkloadRuleType | 'signed-images'
 type ImagePolicyType = 'no-latest' | 'required-registry'
 type ResourceLimitType = 'cpu' | 'memory' | 'both'
 type LabelApplyTo =
@@ -208,6 +222,7 @@ const RULE_TYPE_CARDS: { value: PolicyRuleType; icon: React.ReactElement; readon
   { value: 'host-ports',      icon: <IconPlug size={14} />, readonlyLabel: 'Host Ports' },
   { value: 'service-account', icon: <IconUserShield size={14} />, readonlyLabel: 'Service Account' },
   { value: 'service-exposure',icon: <IconWorld size={14} />, readonlyLabel: 'Service Exposure' },
+  { value: 'signed-images',   icon: <IconCertificate size={14} />, readonlyLabel: 'Signed Images' },
 ]
 
 // Policy builder ---------------------------------------------------------------
@@ -1392,7 +1407,12 @@ export function VAPPage() {
   const [editorValid, setEditorValid] = useState(true)
   const [editorKey, setEditorKey] = useState(0)
   const [saving, setSaving] = useState(false)
-  const [deleteTarget, setDeleteTarget] = useState<{ kind: 'policy' | 'binding'; name: string } | null>(null)
+  const [deleteTarget, setDeleteTarget] = useState<{ kind: 'policy' | 'binding'; name: string; signed?: boolean } | null>(null)
+  // Signed Images policies and bindings are listed with the others. What the
+  // cluster needs before it can hold any is said in the form (signedNeeds).
+  const [signedPolicies, setSignedPolicies] = useState<SignedPolicyRecord[]>([])
+  const [signedBindings, setSignedBindings] = useState<SignedBindingRecord[]>([])
+  const [signedNeeds, setSignedNeeds] = useState('')
   const [search, setSearch] = useState('')
   const [activeTab, setActiveTab] = useState<'policies' | 'bindings'>('policies')
 
@@ -1409,6 +1429,7 @@ export function VAPPage() {
   const policyEditParam = useMatch('/policies/admission/:name/edit')?.params.name
   const bindingEditParam = useMatch('/policies/admission/bindings/:name/edit')?.params.name
   const yamlMode = searchParams.get('mode') === 'yaml'
+  const signedParam = searchParams.get('kind') === 'signed-images'
   const [listsLoaded, setListsLoaded] = useState(false)
 
   // Policy builder state
@@ -1430,6 +1451,7 @@ export function VAPPage() {
   const [envRule, setEnvRule] = useState<EnvRule>(emptyEnvRule())
   const [cveRule, setCveRule] = useState<CveRule>(emptyCveRule())
   const [workloadRules, setWorkloadRules] = useState<WorkloadRules>(emptyWorkloadRules())
+  const [signedRule, setSignedRule] = useState<SignedImagesRule>(emptySignedImagesRule())
   const moreRules: MoreRules = { volumeRule, envRule, cveRule, workloadRules }
   const [builderSaving, setBuilderSaving] = useState(false)
 
@@ -1469,6 +1491,7 @@ export function VAPPage() {
     setWorkloadRules(emptyWorkloadRules())
     setEnvRule(emptyEnvRule())
     setCveRule(emptyCveRule())
+    setSignedRule(emptySignedImagesRule())
   }
 
   // Binding builder state
@@ -1488,6 +1511,8 @@ export function VAPPage() {
   const [bindingHadGate, setBindingHadGate] = useState(false)
   const bindingGateParam = bindingHadGate
     || policyTakesGate(policies.find(p => p.name === bindingPolicy)?.rawYaml ?? '')
+  // The binding is of a Signed Images policy: it names namespaces and no action.
+  const bindingSigned = bindingPolicy.startsWith(SIGNED)
 
   const load = useCallback(async (showSpinner = false) => {
     if (showSpinner) setLoading(true)
@@ -1495,6 +1520,18 @@ export function VAPPage() {
       const [p, b] = await Promise.all([vapApi.listPolicies(), vapApi.listBindings()])
       setPolicies(p)
       setBindings(b)
+      // On its own: a cluster without the kinds lists its admission policies as before.
+      try {
+        const [sp, sb] = await Promise.all([signedImagesApi.listPolicies(), signedImagesApi.listBindings()])
+        setSignedPolicies(sp)
+        setSignedBindings(sb)
+        setSignedNeeds('')
+      } catch (e) {
+        setSignedPolicies([])
+        setSignedBindings([])
+        const err = e as { response?: { status?: number }; message?: string }
+        setSignedNeeds(err.response?.status === 503 ? err.message ?? '' : '')
+      }
       setListsLoaded(true)
       hasLoaded.current = true
     } catch { /* ignore */ }
@@ -1514,6 +1551,15 @@ export function VAPPage() {
 
   const openEdit = (kind: 'policy' | 'binding', name: string, rawYaml: string) => {
     if (kind === 'policy') {
+      const signed = tryParseSignedPolicy(rawYaml)
+      if (signed) {
+        setBuilderEditName(name)
+        setBuilderName(signed.name)
+        setBuilderRuleType('signed-images')
+        setSignedRule(signed.rule)
+        setShowBuilder(true)
+        return
+      }
       const parsed = tryParseBuilderPolicy(rawYaml)
       if (parsed) {
         setBuilderEditName(name)
@@ -1538,6 +1584,17 @@ export function VAPPage() {
       }
     }
     if (kind === 'binding') {
+      const signed = tryParseSignedBinding(rawYaml)
+      if (signed) {
+        setBindingEditName(name)
+        setBindingName(signed.name)
+        setBindingPolicy(SIGNED + signed.policyName)
+        setBindingNsMode(signed.nsMode)
+        setBindingNamespaces(signed.namespaces)
+        setBindingHadGate(false)
+        setShowBindingBuilder(true)
+        return
+      }
       const parsed = tryParseBuilderBinding(rawYaml)
       if (parsed) {
         setBindingEditName(name)
@@ -1599,8 +1656,8 @@ export function VAPPage() {
       const kind = policyEditParam ? 'policy' as const : 'binding' as const
       const name = policyEditParam ?? bindingEditParam!
       const rec = policyEditParam
-        ? policies.find(x => x.name === name)
-        : bindings.find(x => x.name === name)
+        ? (signedParam ? signedPolicies : policies).find(x => x.name === name)
+        : (signedParam ? signedBindings : bindings).find(x => x.name === name)
       if (!rec) {
         toast.error(`${kind === 'policy' ? 'Policy' : 'Binding'} ${name} no longer exists.`)
         navigate('/policies/admission', { replace: true })
@@ -1624,16 +1681,24 @@ export function VAPPage() {
 
   const handleSave = async () => {
     if (!editor || !editorValid) return
+    const privateKey = privateKeyInManifest(editorYaml)
+    if (privateKey) {
+      toast.error(privateKey)
+      return
+    }
     setSaving(true)
     try {
+      // By its kind: the two sets of routes take the same calls.
+      const signed = isSignedImagesManifest(editorYaml)
+      const api = signed ? signedImagesApi : vapApi
       if (editor.kind === 'policy') {
-        if (editor.name) await vapApi.updatePolicy(editor.name, editorYaml)
-        else await vapApi.applyPolicy(editorYaml)
+        if (editor.name) await api.updatePolicy(editor.name, editorYaml)
+        else await api.applyPolicy(editorYaml)
       } else {
-        if (editor.name) await vapApi.updateBinding(editor.name, editorYaml)
-        else await vapApi.applyBinding(editorYaml)
+        if (editor.name) await api.updateBinding(editor.name, editorYaml)
+        else await api.applyBinding(editorYaml)
       }
-      toast.success(`${editor.kind === 'policy' ? 'Policy' : 'Binding'} applied.`)
+      toast.success(signed ? SIGNED_SAVED[editor.kind] : `${editor.kind === 'policy' ? 'Policy' : 'Binding'} applied.`)
       setActiveTab(editor.kind === 'policy' ? 'policies' : 'bindings')
       load()
       navigate('/policies/admission')
@@ -1645,8 +1710,9 @@ export function VAPPage() {
   const handleDelete = async () => {
     if (!deleteTarget) return
     try {
-      if (deleteTarget.kind === 'policy') await vapApi.deletePolicy(deleteTarget.name)
-      else await vapApi.deleteBinding(deleteTarget.name)
+      const api = deleteTarget.signed ? signedImagesApi : vapApi
+      if (deleteTarget.kind === 'policy') await api.deletePolicy(deleteTarget.name)
+      else await api.deleteBinding(deleteTarget.name)
       toast.success(`${deleteTarget.kind === 'policy' ? 'Policy' : 'Binding'} deleted.`)
       setDeleteTarget(null)
       load()
@@ -1654,7 +1720,9 @@ export function VAPPage() {
   }
 
   // Every row has to be whole: one left half filled is not written.
-  const rulesOk = (builderRuleType === 'label' || builderRuleType === 'annotation')
+  const rulesOk = builderRuleType === 'signed-images'
+    ? signedImagesRuleValid(signedRule) && !signedNeeds
+    : (builderRuleType === 'label' || builderRuleType === 'annotation')
     ? labelRules.every(r => r.key.trim() && r.value.trim()) && !labelRulesConflict(labelRules)
     : builderRuleType === 'image'
     ? imageRules.every(r => r.type === 'no-latest' || r.registry.trim()) && !imageRulesConflict(imageRules)
@@ -1679,10 +1747,14 @@ export function VAPPage() {
     if (!nameOk || !rulesOk) return
     setBuilderSaving(true)
     try {
-      const y = generatePolicyYaml(builderName, builderRuleType, labelRules, imageRules, replicaRules, builderApplyTo, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule, secretSizeRule, vulnerabilityRule, moreRules)
-      if (builderEditName) await vapApi.updatePolicy(builderEditName, y)
-      else await vapApi.applyPolicy(y)
-      toast.success('Policy applied.')
+      const signed = builderRuleType === 'signed-images'
+      const y = signed
+        ? generateSignedPolicyYaml(builderName, signedRule)
+        : generatePolicyYaml(builderName, builderRuleType, labelRules, imageRules, replicaRules, builderApplyTo, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule, secretSizeRule, vulnerabilityRule, moreRules)
+      const api = signed ? signedImagesApi : vapApi
+      if (builderEditName) await api.updatePolicy(builderEditName, y)
+      else await api.applyPolicy(y)
+      toast.success(signed ? SIGNED_SAVED.policy : 'Policy applied.')
       load()
       navigate('/policies/admission')
     } catch (e: unknown) {
@@ -1691,14 +1763,17 @@ export function VAPPage() {
   }
 
   const handleBindingBuilderApply = async () => {
-    if (!bindingName.trim() || !bindingPolicy.trim() || bindingActions.size === 0) return
+    if (!bindingName.trim() || !bindingPolicy.trim() || (bindingActions.size === 0 && !bindingSigned)) return
     if (bindingNsMode !== 'all' && bindingNamespaces.length === 0) return
     setBindingBuilderSaving(true)
     try {
-      const y = generateBindingYaml(bindingName, bindingPolicy, bindingNsMode, bindingNamespaces, [...bindingActions], bindingGateParam)
-      if (bindingEditName) await vapApi.updateBinding(bindingEditName, y)
-      else await vapApi.applyBinding(y)
-      toast.success('Binding applied.')
+      const y = bindingSigned
+        ? generateSignedBindingYaml(bindingName, bindingPolicy.slice(SIGNED.length), bindingNsMode, bindingNamespaces)
+        : generateBindingYaml(bindingName, bindingPolicy, bindingNsMode, bindingNamespaces, [...bindingActions], bindingGateParam)
+      const api = bindingSigned ? signedImagesApi : vapApi
+      if (bindingEditName) await api.updateBinding(bindingEditName, y)
+      else await api.applyBinding(y)
+      toast.success(bindingSigned ? SIGNED_SAVED.binding : 'Binding applied.')
       load()
       navigate('/policies/admission')
     } catch (e: unknown) {
@@ -1717,7 +1792,9 @@ export function VAPPage() {
 
   // ── Policy builder view ────────────────────────────────────────────────────
   if (showBuilder) {
-    const previewYaml = generatePolicyYaml(builderName, builderRuleType, labelRules, imageRules, replicaRules, builderApplyTo, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule, secretSizeRule, vulnerabilityRule, moreRules)
+    const previewYaml = builderRuleType === 'signed-images'
+      ? generateSignedPolicyYaml(builderName, signedRule)
+      : generatePolicyYaml(builderName, builderRuleType, labelRules, imageRules, replicaRules, builderApplyTo, resourceLimitRules, securityContextRule, hostAccessRule, configMapSizeRule, secretSizeRule, vulnerabilityRule, moreRules)
     const canApply = builderName.trim() !== '' && rulesOk
     return (
       <>
@@ -1770,6 +1847,7 @@ export function VAPPage() {
                         setWorkloadRules(emptyWorkloadRules())
                         setEnvRule(emptyEnvRule())
                         setCveRule(emptyCveRule())
+                        setSignedRule(emptySignedImagesRule())
                       }}
                     >
                       <SelectTrigger aria-label="Rule Type">
@@ -1791,6 +1869,11 @@ export function VAPPage() {
                   </>
                 )}
               </div>
+
+              {/* ── Signed Images ── */}
+              {builderRuleType === 'signed-images' && (signedNeeds
+                ? <p role="alert" className="rounded-lg border border-destructive/30 bg-destructive/5 px-4 py-3 text-sm text-destructive">{signedNeeds}</p>
+                : <SignedImagesFields rule={signedRule} onChange={setSignedRule} />)}
 
               {/* ── Apply To (label / annotation only) ── */}
               {(builderRuleType === 'label' || builderRuleType === 'annotation') && (
@@ -2371,7 +2454,7 @@ export function VAPPage() {
           <Card className="gap-0 overflow-hidden py-0">
             <div className="flex items-center justify-between border-b px-4 py-3">
               <span className="text-sm font-medium">Generated YAML</span>
-              <Badge variant="secondary" className="font-mono text-[10px]">ValidatingAdmissionPolicy</Badge>
+              <Badge variant="secondary" className="font-mono text-[10px]">{builderRuleType === 'signed-images' ? SIGNED_POLICY_KIND : 'ValidatingAdmissionPolicy'}</Badge>
             </div>
             <CardContent className="min-h-0 flex-1 p-0">
               <pre className="h-full min-h-[420px] overflow-auto rounded-b-xl bg-[#1e1e1e] p-4 font-mono text-xs leading-relaxed text-[#d4d4d4]">
@@ -2386,8 +2469,10 @@ export function VAPPage() {
 
   // ── Binding builder view ───────────────────────────────────────────────────
   if (showBindingBuilder) {
-    const previewYaml = generateBindingYaml(bindingName, bindingPolicy, bindingNsMode, bindingNamespaces, [...bindingActions], bindingGateParam)
-    const canApply = bindingName.trim() !== '' && bindingPolicy.trim() !== '' && bindingActions.size > 0
+    const previewYaml = bindingSigned
+      ? generateSignedBindingYaml(bindingName, bindingPolicy.slice(SIGNED.length), bindingNsMode, bindingNamespaces)
+      : generateBindingYaml(bindingName, bindingPolicy, bindingNsMode, bindingNamespaces, [...bindingActions], bindingGateParam)
+    const canApply = bindingName.trim() !== '' && bindingPolicy.trim() !== '' && (bindingActions.size > 0 || bindingSigned)
       && (bindingNsMode === 'all' || bindingNamespaces.length > 0)
     return (
       <>
@@ -2417,7 +2502,7 @@ export function VAPPage() {
 
               <div className="flex flex-col gap-1.5">
                 <Label>Policy</Label>
-                {!loading && policies.length === 0 ? (
+                {!loading && policies.length === 0 && signedPolicies.length === 0 ? (
                   <Input value={bindingPolicy} onChange={e => setBindingPolicy(e.target.value)}
                     placeholder="Enter policy name..." />
                 ) : (
@@ -2431,6 +2516,14 @@ export function VAPPage() {
                           <SelectItem key={p.name} value={p.name}>{p.name}</SelectItem>
                         ))}
                       </SelectGroup>
+                      {signedPolicies.length > 0 && (
+                        <SelectGroup>
+                          <SelectLabel>Signed Images</SelectLabel>
+                          {signedPolicies.map(p => (
+                            <SelectItem key={SIGNED + p.name} value={SIGNED + p.name}>{p.name}</SelectItem>
+                          ))}
+                        </SelectGroup>
+                      )}
                     </SelectContent>
                   </Select>
                 )}
@@ -2459,7 +2552,8 @@ export function VAPPage() {
                     className="h-9 w-full justify-between text-sm font-normal"
                   />
                 )}
-                <p className="text-xs text-muted-foreground">
+                {/* Of an admission policy: a Signed Images binding denies nothing. */}
+                {!(bindingSigned && (bindingNsMode === 'all' || bindingNamespaces.length > 0)) && <p className="text-xs text-muted-foreground">
                   {bindingNsMode === 'all'
                     ? 'No namespace filter. Applies cluster-wide, including kube-system; with Deny this can block system components. Consider excluding system namespaces.'
                     : bindingNamespaces.length === 0
@@ -2467,10 +2561,10 @@ export function VAPPage() {
                       : bindingNsMode === 'include'
                         ? `Applies only in: ${bindingNamespaces.join(', ')}`
                         : `Applies everywhere except: ${bindingNamespaces.join(', ')}`}
-                </p>
+                </p>}
               </div>
 
-              <div className="flex flex-col gap-2">
+              {!bindingSigned && <div className="flex flex-col gap-2">
                 <Label>Validation Actions</Label>
                 <div className="flex flex-col gap-2 rounded-lg border p-3">
                   {(['Deny', 'Audit', 'Warn'] as ValidationAction[]).map(a => (
@@ -2491,7 +2585,7 @@ export function VAPPage() {
                     </div>
                   ))}
                 </div>
-              </div>
+              </div>}
             </CardContent>
           </Card>
 
@@ -2500,7 +2594,7 @@ export function VAPPage() {
           <Card className="gap-0 overflow-hidden py-0">
             <div className="flex items-center justify-between border-b px-4 py-3">
               <span className="text-sm font-medium">Generated YAML</span>
-              <Badge variant="secondary" className="font-mono text-[10px]">ValidatingAdmissionPolicyBinding</Badge>
+              <Badge variant="secondary" className="font-mono text-[10px]">{bindingSigned ? SIGNED_BINDING_KIND : 'ValidatingAdmissionPolicyBinding'}</Badge>
             </div>
             <CardContent className="min-h-0 flex-1 p-0">
               <pre className="h-full min-h-[420px] overflow-auto rounded-b-xl bg-[#1e1e1e] p-4 font-mono text-xs leading-relaxed text-[#d4d4d4]">
@@ -2542,6 +2636,12 @@ export function VAPPage() {
   }
 
   // ── List view ──────────────────────────────────────────────────────────────
+  // One list by name: the Signed Images rows among the others.
+  const shown = <T extends { name: string }>(rows: T[]) => rows
+    .filter(r => !search || r.name.toLowerCase().includes(search.toLowerCase()))
+    .sort((a, b) => a.name < b.name ? -1 : a.name > b.name ? 1 : 0)
+  const policyRows = shown([...policies.map(p => ({ ...p, signed: null })), ...signedPolicies.map(p => ({ ...p, signed: p }))])
+  const bindingRows = shown([...bindings.map(b => ({ ...b, signed: false })), ...signedBindings.map(b => ({ ...b, signed: true, validationActions: [] as string[] }))])
   return (
     <>
       <div className="mb-6">
@@ -2594,18 +2694,40 @@ export function VAPPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {policies.filter(p => !search || p.name.toLowerCase().includes(search.toLowerCase())).length === 0 ? (
+                    {policyRows.length === 0 ? (
                       <TableRow><TableCell colSpan={7} className="py-10 text-center text-muted-foreground">No policies found</TableCell></TableRow>
-                    ) : policies.filter(p => !search || p.name.toLowerCase().includes(search.toLowerCase())).map(p => (
+                    ) : policyRows.map(p => p.signed ? (
+                      // Stored and shown; it has no failure policy because it refuses nothing.
+                      <TableRow key={SIGNED + p.name}>
+                        <TableCell className="font-medium">
+                          {p.name}
+                          {p.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
+                          <Badge variant="outline" className="ml-2 text-[10px]">Not enforced</Badge>
+                        </TableCell>
+                        <TableCell className="text-muted-foreground">—</TableCell>
+                        <TableCell className="text-muted-foreground">
+                          {keysSummary(p.signed.keys).count}
+                          {keysSummary(p.signed.keys).unusable && <span className="ml-2 text-destructive">{keysSummary(p.signed.keys).unusable}</span>}
+                        </TableCell>
+                        <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
+                        <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
+                        <TableCell className="text-right">
+                          <div className="flex justify-end gap-2">
+                            <Button variant="outline" size="sm" onClick={() => navigate(`/policies/admission/${p.name}/edit?kind=signed-images`)}>{isAdmin ? 'Edit' : 'View YAML'}</Button>
+                            {isAdmin && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget({ kind: 'policy', name: p.name, signed: true })}>Delete</Button>}
+                          </div>
+                        </TableCell>
+                      </TableRow>
+                    ) : (
                       <TableRow key={p.name}>
                         <TableCell className="font-medium">
                           {p.name}
                           {p.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
                         </TableCell>
                         <TableCell>
-                          <Badge variant="secondary">{p.failurePolicy || '—'}</Badge>
+                          <Badge variant="secondary">{(p as VAPRecord).failurePolicy || '—'}</Badge>
                         </TableCell>
-                        <TableCell className="text-muted-foreground">{p.validationCount}</TableCell>
+                        <TableCell className="text-muted-foreground">{(p as VAPRecord).validationCount}</TableCell>
                         <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
                         <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
                         <TableCell className="text-right">
@@ -2657,17 +2779,19 @@ export function VAPPage() {
                     </TableRow>
                   </TableHeader>
                   <TableBody>
-                    {bindings.filter(b => !search || b.name.toLowerCase().includes(search.toLowerCase())).length === 0 ? (
+                    {bindingRows.length === 0 ? (
                       <TableRow><TableCell colSpan={7} className="py-10 text-center text-muted-foreground">No bindings found</TableCell></TableRow>
-                    ) : bindings.filter(b => !search || b.name.toLowerCase().includes(search.toLowerCase())).map(b => (
-                      <TableRow key={b.name}>
+                    ) : bindingRows.map(b => (
+                      <TableRow key={(b.signed ? SIGNED : '') + b.name}>
                         <TableCell className="font-medium">
                           {b.name}
                           {b.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
+                          {'problem' in b && b.problem && <Badge variant="destructive" className="ml-2 text-[10px]">Selector unreadable: no namespace</Badge>}
                         </TableCell>
                         <TableCell className="text-muted-foreground">{b.policyName}</TableCell>
                         <TableCell>
                           <div className="flex gap-1 flex-wrap">
+                            {b.signed && <span className="text-muted-foreground">None</span>}
                             {b.validationActions.map(a => (
                               <Badge key={a} variant={a === 'Deny' ? 'destructive' : 'secondary'} className="text-[10px]">{a}</Badge>
                             ))}
@@ -2677,8 +2801,8 @@ export function VAPPage() {
                         <TableCell className="text-muted-foreground">{formatTWTime(b.createdAt)}</TableCell>
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-2">
-                            <Button variant="outline" size="sm" onClick={() => navigate(`/policies/admission/bindings/${b.name}/edit`)}>{isAdmin ? 'Edit' : 'View YAML'}</Button>
-                            {isAdmin && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget({ kind: 'binding', name: b.name })}>Delete</Button>}
+                            <Button variant="outline" size="sm" onClick={() => navigate(`/policies/admission/bindings/${b.name}/edit${b.signed ? '?kind=signed-images' : ''}`)}>{isAdmin ? 'Edit' : 'View YAML'}</Button>
+                            {isAdmin && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget({ kind: 'binding', name: b.name, signed: b.signed })}>Delete</Button>}
                           </div>
                         </TableCell>
                       </TableRow>

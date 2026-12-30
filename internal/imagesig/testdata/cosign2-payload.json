@@ -1,0 +1,1 @@
+{"critical":{"identity":{"docker-reference":"127.0.0.1:15000/shop/app"},"image":{"docker-manifest-digest":"sha256:443d83556e34e4f4402b702ee4d1df0cb22d2bd777f7f14c2db9b2015b0144fc"},"type":"cosign container image signature"},"optional":null}

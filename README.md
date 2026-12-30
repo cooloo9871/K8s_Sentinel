@@ -20,7 +20,7 @@ Each layer does what only it can do:
 - **Tracing Policy** — process and file whitelist/blacklist rules through a form builder (file rules with read/write scoping and per-process exceptions; for every container of a pod, or only the ones you name), with Monitoring / Protect modes per policy and one switch that sets them all back to Monitoring
 - **Image Lockdown** — one switch per workload, nothing to fill in: its containers run only the files their images came with, started by their own processes, so a downloaded tool or a `kubectl exec` is stopped. A new image the lock keeps from starting is marked on the list for you to let through; Sentinel never lowers a lock on its own
 - **Network Policy** — CiliumNetworkPolicy builder with ingress and egress in one policy, whitelist/blacklist per direction, cross-namespace peers and L7 HTTP rules; Kubernetes NetworkPolicy in the same list, with a form of its own
-- **Admission Policy** — a CEL builder covering nineteen rule types (labels, annotations, images, replicas, resource limits, security context, capabilities, read-only filesystem and seccomp, host access, host ports, hostPath volumes, environment variables, service accounts, Service exposure, ConfigMap and Secret size, vulnerability limits, blocked CVEs and scanned images), plus bindings
+- **Admission Policy** — twenty rule types: a CEL builder covering nineteen (labels, annotations, images, replicas, resource limits, security context, capabilities, read-only filesystem and seccomp, host access, host ports, hostPath volumes, environment variables, service accounts, Service exposure, ConfigMap and Secret size, vulnerability limits, blocked CVEs and scanned images) and Signed Images, which is recorded and not enforced yet, plus bindings
 - **Quarantine** — cut a suspect pod off from the network without killing it, so the evidence survives; one click from a Security Event or from a pod on the Network Topology, one to release
 - **Behavior Discovery** — learns what each workload actually executes, and turns it into a policy prefill
 - **Network Topology** — live connection graph from Hubble flows, or from Sentinel's own flow agents on a cluster without Cilium: policy denials in red with the denying policy named, exposure paths traced hop by hop, quarantined pods and pods with critical vulnerabilities marked
@@ -67,6 +67,7 @@ In-repo references:
 | [docs/install.md](docs/install.md) | Cilium and Tetragon setup with the flags explained, install options, Trivy Operator and air-gapped vulnerability databases, persistent storage, environment variables, resources, RBAC |
 | [docs/audit-webhook.md](docs/audit-webhook.md) | Wiring the kube-apiserver audit log to Sentinel for full admission-event coverage, and the audit forwarders that do it on OpenShift |
 | [docs/features.md](docs/features.md) | Every feature in detail, and what to know before switching on enforcement |
+| [docs/signed-images.md](docs/signed-images.md) | What Sentinel's check of an image signature reads and what it does not compared with `cosign verify`, how long an answer is kept, what it asks of a registry |
 | [docs/architecture.md](docs/architecture.md) | How the pieces fit together — ingestion pipelines, topology decisions, known limitations |
 
 ## License
