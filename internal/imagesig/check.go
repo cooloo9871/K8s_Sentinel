@@ -356,7 +356,11 @@ func (c *Checker) notChecked(s *session, digest string, err error) Result {
 	}
 	c.hold(s.e, f)
 	msg := f.msg
-	return Result{Status: NotChecked, Digest: digest, Code: f.code, Reason: strings.ToUpper(msg[:1]) + msg[1:], At: c.now()}
+	// A message that begins with a registry's name keeps it as it is written.
+	if !strings.HasSuffix(msg, notAllowed) {
+		msg = strings.ToUpper(msg[:1]) + msg[1:]
+	}
+	return Result{Status: NotChecked, Digest: digest, Code: f.code, Reason: msg, At: c.now()}
 }
 
 func (c *Checker) hold(e *endpoint, f *failure) {
