@@ -478,6 +478,29 @@ last batch and the gaps are written to `audit-webhook.json` in the data
 directory, at most once a minute and outside the lock. Beside audit forwarders
 the source is listed only while it is receiving.
 
+**Which API server a batch is from** is read out of the batch, since the
+address it comes from is not the API server's once kube-proxy, the CNI or a
+proxy has been at it. An API server renews a Lease of its own in `kube-system`
+every 10 seconds over its loopback, named `apiserver-` and a hash of its
+hostname (`APIServerIdentity`, `internal/k8s/audit_apiservers.go`), so that
+write is in its own audit log alone. `takeAuditEvents` hands the names found
+in a request, with the connection it came on, to `AuditWebhookSender`. The
+cluster's API servers are listed every 15 seconds (`StartAPIServerWatch`) from
+the EndpointSlice of the Service `kubernetes` and the nodes that have its
+addresses, with no permission beyond those Sentinel had; `apiServersOf` gives
+none when an address is on no node. While the webhook as a whole is
+**receiving** and no forwarders are there, `apiServerStatuses` puts one source
+of kind `audit-apiserver` for each listed API server in place of the
+`audit-webhook` one: **receiving**, **stopped** or **none**, with `lastError`
+set once it has been quiet for 2 minutes (`apiServerQuiet`), counted from its
+last batch, from when it was listed, or from Sentinel's start, whichever is
+latest. It returns nil, and the one source stays, when no listed API server's
+renewal was heard in those 2 minutes, when a renewal is heard of a Lease that
+was never listed (after two rounds of the list), or when a connection posted
+a batch and a minute later has still had no renewal in one (for an hour after
+its last batch). When each was last heard is written to
+`audit-webhook.json` with the rest.
+
 ---
 
 ## 4. The topology graph

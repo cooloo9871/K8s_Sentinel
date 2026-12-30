@@ -4,7 +4,7 @@ import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatCount, formatTWTime } from '../utils/time'
-import { isLosing, isNotDetected, missingNodesMessage, type RelayNodes } from '../utils/ingestion'
+import { API_SERVER, isLosing, isNotDetected, missingNodesMessage, type RelayNodes } from '../utils/ingestion'
 import { vulnApi, type VulnOverview } from '../api/client'
 import { scannerState } from '../utils/vulnerabilities'
 import { withBase } from '../utils/base'
@@ -106,6 +106,7 @@ export function TetragonStatusPage() {
   const [hubble, setHubble] = useState<IngestSource | null>(null)
   const [audit, setAudit] = useState<IngestSource[]>([])
   const [webhook, setWebhook] = useState<IngestSource | null>(null)
+  const [apiServers, setApiServers] = useState<IngestSource[]>([])
   const [scan, setScan] = useState<VulnOverview | null>(null)
   const [loading, setLoading] = useState(true)
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null)
@@ -124,6 +125,7 @@ export function TetragonStatusPage() {
         setHubble((ing.sources ?? []).find((s: IngestSource) => s.kind === 'hubble') ?? null)
         setAudit((ing.sources ?? []).filter((s: IngestSource) => s.kind === 'audit'))
         setWebhook((ing.sources ?? []).find((s: IngestSource) => s.kind === 'audit-webhook') ?? null)
+        setApiServers((ing.sources ?? []).filter((s: IngestSource) => s.kind === API_SERVER))
       } catch { /* leave hubble as-is */ }
       // Best-effort for the same reason.
       try { setScan(await vulnApi.overview()) } catch { /* leave as-is */ }
@@ -349,10 +351,35 @@ export function TetragonStatusPage() {
 
           {/* The audit log: what the API server sends to the webhook, and the
               forwarders on a cluster that reads the log from its nodes. */}
-          {(webhook || audit.length > 0) && (
+          {(webhook || audit.length > 0 || apiServers.length > 0) && (
             <>
               <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">API Server</h5>
               <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
+                {/* Each API server by itself, where its batches say whose they are. */}
+                {apiServers.map(a => (
+                  <Card key={a.name} className={a.lastError ? 'border-destructive/40 bg-destructive/5' : ''}>
+                    <CardHeader className="border-b pb-3">
+                      <div className="flex items-center justify-between">
+                        <CardTitle className="text-sm font-semibold truncate" title={a.name}>{a.name}</CardTitle>
+                        {a.state === 'receiving' ? (
+                          <Badge className="bg-green-500/15 text-green-700 font-medium">Receiving</Badge>
+                        ) : a.state === 'stopped' ? (
+                          <Badge variant="destructive" className="font-medium">Stopped</Badge>
+                        ) : a.lastError ? (
+                          <Badge variant="destructive" className="font-medium">Nothing Received</Badge>
+                        ) : (
+                          <Badge className="bg-muted text-muted-foreground font-medium">Nothing Received</Badge>
+                        )}
+                      </div>
+                    </CardHeader>
+                    <CardContent className="pt-3 text-xs space-y-1.5">
+                      <div className="flex justify-between">
+                        <span className="text-muted-foreground">Last batch</span>
+                        <span>{a.lastEventAt ? formatTWTime(a.lastEventAt) : 'None yet'}</span>
+                      </div>
+                    </CardContent>
+                  </Card>
+                ))}
                 {webhook && (
                   <Card className={webhook.lastError ? 'border-destructive/40 bg-destructive/5' : ''}>
                     <CardHeader className="border-b pb-3">

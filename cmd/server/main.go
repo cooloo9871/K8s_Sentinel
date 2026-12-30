@@ -96,6 +96,7 @@ func main() {
 	// The port Sentinel's own agents report to: flows, and audit events.
 	store.Ingestion().LoadAuditPositions(data("audit-forwarders.json"))
 	store.Ingestion().LoadAuditWebhook(data("audit-webhook.json"))
+	store.StartAPIServerWatch(ctx)
 	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore, store.Ingestion()))
 	store.StartAgentListener(ctx)
 

@@ -77,11 +77,14 @@ export interface SourcesSummary {
 }
 
 // The audit log as /api/ingestion/health gives it: a forwarder on a node, or
-// with a state the API server's own webhook.
+// with a state the API server's own webhook, as a whole or, where the kind
+// says so, of one API server.
 export interface AuditSource {
+  kind?: string
   name: string
   connected: boolean
   lastLostAt?: string
+  lastError?: string
   state?: string
 }
 
@@ -93,6 +96,8 @@ export function auditLogMissing(audit: AuditSource[]): boolean {
   if (forwarders.length > 0) return forwarders.some(a => !a.connected)
   return ['refused', 'stopped', 'none'].includes(audit.find(a => a.state)?.state ?? '')
 }
+
+export const API_SERVER = 'audit-apiserver'
 
 // How many of the cluster's event sources are delivering, each kind counted
 // once: Tetragon (every node's agent), the flow stream, the audit log, the
@@ -128,13 +133,15 @@ export function summarizeSources(
   // cluster that has them.
   if (audit.length > 0) {
     total++
-    const webhook = audit.find(a => a.state)
+    const webhook = audit.find(a => a.state && a.kind !== API_SERVER)
     const forwarders = audit.filter(a => !a.state)
+    const notSending = audit.filter(a => a.kind === API_SERVER && a.lastError).map(a => a.name).sort()
     const silent = forwarders.filter(a => !a.connected).map(a => a.name).sort()
     const losing = forwarders.filter(a => isLosing(a.lastLostAt, now)).map(a => a.name).sort()
     if (silent.length > 0) problems.push(`API Server on ${silent.join(', ')}`)
     else if (losing.length > 0) problems.push(`API Server losing events on ${losing.join(', ')}`)
     else if (forwarders.length > 0) { /* they deliver it, whatever is posted to the webhook */ }
+    else if (notSending.length > 0) problems.push(`API Server on ${notSending.join(', ')}`)
     else if (webhook?.state === 'refused') problems.push('API Server refused')
     else if (webhook?.state === 'stopped') problems.push('API Server stopped')
     else if (webhook?.state === 'none') missing.push('No API server events')
