@@ -77,6 +77,20 @@ describe('summarizeSources', () => {
       .toEqual({ reporting: 1, total: 2, problems: [], missing: ['No API server events'] })
   })
 
+  it('names the API servers that are not sending, and raises none that has not had the time to', () => {
+    const server = (name: string, state: string, lastError?: string) =>
+      ({ kind: 'audit-apiserver', name, connected: state === 'receiving', state, lastError })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [server('cp1', 'receiving'), server('cp2', 'receiving')]))
+      .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [
+      server('cp3', 'stopped', 'Stopped sending its audit log'),
+      server('cp1', 'receiving'),
+      server('cp2', 'none', 'Not sending its audit log'),
+    ])).toEqual({ reporting: 1, total: 2, problems: ['API Server on cp2, cp3'], missing: [] })
+    expect(summarizeSources([agent('n1')], null, 'muted', 0, [server('cp1', 'receiving'), server('cp2', 'none')]))
+      .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
+  })
+
   it('counts an audit log that is refused or has stopped as a source that is not delivering', () => {
     const hook = (state: string) => ({ name: 'kube-apiserver', connected: false, state })
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('refused')]))

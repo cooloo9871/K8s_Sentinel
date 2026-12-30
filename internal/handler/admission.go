@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -60,7 +61,9 @@ func logAuditReject(noToken bool) {
 // refuses to send bearer tokens over http. A bearer token is accepted too,
 // for a Sentinel served over TLS.
 func auditWebhook(store *admission.Store, tokens func() []string, health *k8s.IngestionHealth) http.HandlerFunc {
-	take := admissionWebhook(store)
+	take := takeAuditEvents(store, func(r *http.Request, events int, apiServers []string) {
+		health.AuditWebhookSender(r.RemoteAddr, events, apiServers)
+	})
 	return func(w http.ResponseWriter, r *http.Request) {
 		got := r.Header.Get("X-Audit-Webhook-Token")
 		if got == "" {
@@ -123,7 +126,19 @@ func auditWebhookTokens(env, file string) func() []string {
 // them is for whoever serves it to have settled.
 // Only VAP violation events (message contains "ValidatingAdmissionPolicy") are stored.
 func admissionWebhook(store *admission.Store) http.HandlerFunc {
+	return takeAuditEvents(store, nil)
+}
+
+// takeAuditEvents is admissionWebhook, and tells sender how many audit events
+// a request had and the API servers whose own lease renewal was among them:
+// that is whose audit log it is, which the address it came from does not say.
+func takeAuditEvents(store *admission.Store, sender func(r *http.Request, events int, apiServers []string)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		var apiServers []string
+		events := 0
+		if sender != nil {
+			defer func() { sender(r, events, apiServers) }()
+		}
 		// This route sits outside the session auth, so it is the one that must
 		// not let a caller choose the allocation size: what is held of a body
 		// is one event, and what was found in it so far, and both come out of
@@ -181,6 +196,13 @@ func admissionWebhook(store *admission.Store) http.HandlerFunc {
 			if err := json.Unmarshal(raw, &item); err != nil {
 				notRead = "an event in it is not an audit event"
 				return nil
+			}
+			events++
+			// A batch is of one API server. Past the few a request may name
+			// the names are not looked at: what is held of a request is not
+			// for its sender to choose.
+			if id := item.apiServer(); id != "" && len(apiServers) < maxAuditAPIServers && !slices.Contains(apiServers, id) {
+				apiServers = append(apiServers, id)
 			}
 			auditViolations(item, keep)
 			return noRoom
@@ -335,6 +357,24 @@ type auditItem struct {
 		Code    int    `json:"code"`
 		Message string `json:"message"`
 	} `json:"responseStatus"`
+}
+
+// maxAuditAPIServers is how many API servers one request may be from.
+const maxAuditAPIServers = 4
+
+// apiServer is the identity of the API server an audit event can only be
+// from: the name of the Lease it keeps for itself in kube-system, which it
+// alone makes and renews, over its own loopback. Not one it deletes: that is
+// the Lease of another, which stopped renewing it.
+func (item auditItem) apiServer() string {
+	ref := item.ObjectRef
+	if item.User.Username != "system:apiserver" || ref.Resource != "leases" || ref.Namespace != "kube-system" ||
+		item.Verb != "create" && item.Verb != "update" ||
+		!strings.HasPrefix(ref.Name, "apiserver-") || len(ref.Name) > 63 ||
+		item.ResponseStatus.Code < 200 || item.ResponseStatus.Code >= 300 {
+		return ""
+	}
+	return ref.Name
 }
 
 func listAdmissionEvents(store *admission.Store) http.HandlerFunc {

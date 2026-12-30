@@ -104,6 +104,10 @@ type Store struct {
 	// delivering events, so a source can be shown as blind rather than falsely
 	// healthy when its pod is merely Ready.
 	ingestion *IngestionHealth
+	// The times no stream was open to a node's agent; see unrecorded.go.
+	unrecorded *unrecordedPeriods
+	// The label the agents' pods were found by, which is what is watched.
+	tetragonSelector atomic.Value
 	// Without Cilium: the flow agents' records are translated here.
 	flowAgent *flowTranslator
 	// Which source the flows come from: "hubble", "agent", or "" while
@@ -207,6 +211,7 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		openings:     make(map[string]opening),
 		ipCacheTTL:   30 * time.Second,
 		ingestion:    NewIngestionHealth(),
+		unrecorded:   newUnrecordedPeriods(),
 		flowAgent:    newFlowTranslator(),
 	}
 	s.tetragonQueue = newSecurityEventQueue(maxQueuedBytes, func(e TetragonEvent) {
@@ -265,8 +270,11 @@ func (s *Store) SecurityEventsLostIn(allowed func(namespace string) bool) eventl
 // security events for the store. Reconnects automatically on error.
 func (s *Store) StartTetragonBroadcast(ctx context.Context) {
 	s.tetragonEnded = make(chan struct{})
+	go s.unrecorded.run(ctx)
 	go func() {
 		defer close(s.tetragonEnded)
+		// Which nodes were being recorded, and until when.
+		defer s.unrecorded.save(true)
 		for {
 			if ctx.Err() != nil {
 				return
@@ -274,7 +282,7 @@ func (s *Store) StartTetragonBroadcast(ctx context.Context) {
 			events := make(chan TetragonEvent, 512)
 			go func() {
 				defer close(events)
-				if err := s.StreamTetragonEvents(ctx, events); err != nil && ctx.Err() == nil {
+				if err := s.streamTetragonEvents(ctx, events, s.unrecorded); err != nil && ctx.Err() == nil {
 					log.Printf("tetragon-broadcast: stream error: %v", err)
 				}
 			}()

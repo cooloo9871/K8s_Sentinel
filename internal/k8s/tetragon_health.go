@@ -27,6 +27,8 @@ type TetragonAgentStatus struct {
 	IngestLastError   string `json:"ingestLastError,omitempty"`
 	IngestLost        uint64 `json:"ingestLost,omitempty"`
 	IngestLastLostAt  string `json:"ingestLastLostAt,omitempty"`
+	// The latest time no stream was open to this node's agent.
+	Unrecorded *Unrecorded `json:"unrecorded,omitempty"`
 }
 
 // ingestKey is the ingestion-health map key for an agent: its node, falling
@@ -93,6 +95,7 @@ func (s *Store) GetTetragonAgents(ctx context.Context) ([]TetragonAgentStatus, e
 				agent.IngestLost = st.Lost
 				agent.IngestLastLostAt = st.LastLostAt
 			}
+			agent.Unrecorded = s.unrecorded.last(ingestKey(agent))
 			agents = append(agents, agent)
 		}
 		// Drop ingestion health for nodes that no longer have an agent pod, so a

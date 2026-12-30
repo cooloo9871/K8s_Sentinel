@@ -1,6 +1,7 @@
 import { useState } from 'react'
 import { IconLock } from '@tabler/icons-react'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
@@ -21,6 +22,11 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
 }) {
   const [busy, setBusy] = useState(false)
   const [asking, setAsking] = useState(false)
+  // Keep is for a Deployment's pod only, which the server says when the
+  // dialog opens. Quarantine does not wait for that: asked before the answer,
+  // the server keeps the pod if it can be.
+  const [keepable, setKeepable] = useState<boolean | null>(null)
+  const [keep, setKeep] = useState(true)
   const toast = useToast()
   const { user, can } = useAuth()
 
@@ -39,11 +45,22 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
   // An account limited to namespaces quarantines its own pods only.
   if (user?.namespaces?.length && !user.namespaces.includes(namespace)) return null
 
+  const ask = () => {
+    setKeepable(null)
+    setKeep(true)
+    setAsking(true)
+    quarantineApi.keepable(namespace, pod).then(setKeepable, () => setKeepable(false))
+  }
+
   const run = async () => {
     setBusy(true)
     try {
-      await quarantineApi.add(namespace, pod)
+      const result = await quarantineApi.add(namespace, pod, keepable !== false && keep)
       toast.success(`${pod} quarantined. Network access stops shortly; the container keeps running.`)
+      // Said when keep was offered, or would have been.
+      if (result && !result.kept && (keepable === true || !result.notApplicable)) {
+        toast.error(`${pod} is not kept through rollouts: ${result.notKept}.`)
+      }
       onChanged()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : `Could not quarantine ${pod}`)
@@ -63,7 +80,7 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
         size="sm"
         className="mt-2 h-7 w-fit border-red-300 text-xs text-red-600 hover:bg-red-50 hover:text-red-700"
         disabled={busy}
-        onClick={() => setAsking(true)}
+        onClick={ask}
       >
         {busy ? 'Quarantining…' : 'Quarantine this pod'}
       </Button>
@@ -72,9 +89,14 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
           <AlertDialogTitle>Quarantine this pod?</AlertDialogTitle>
           <AlertDialogDescription>
             <span className="font-mono font-medium">{namespace}/{pod}</span> loses all network
-            access. The container keeps running, so anything it serves stops. Release it from
-            Policies → Quarantine.
+            access. Its containers keep running. Release it from Policies → Quarantine.
           </AlertDialogDescription>
+          {keepable && (
+            <label className="mt-2 flex items-center gap-2 text-sm">
+              <Checkbox checked={keep} onCheckedChange={v => setKeep(v === true)} />
+              Keep through rollouts
+            </label>
+          )}
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>

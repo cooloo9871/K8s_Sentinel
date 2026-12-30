@@ -28,7 +28,7 @@ import { useSecurityEvents } from '../layout/SecurityEventsProvider'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
 import { quarantineSummary } from '../utils/quarantine'
 import { RelativeTime } from '../components/RelativeTime'
-import { isIngestProblem, missingNodesMessage, summarizeSources, type RelayNodes, type SourceAgent } from '../utils/ingestion'
+import { API_SERVER, isIngestProblem, missingNodesMessage, summarizeSources, type RelayNodes, type SourceAgent } from '../utils/ingestion'
 import { scannerState, summarizeWorkloads, workloadKey } from '../utils/vulnerabilities'
 import type { PolicyRecord } from '../api/types'
 import type { Area } from '../api/client'
@@ -141,7 +141,7 @@ export function DashboardPage() {
       .then((d: { sources: IngestSource[] }) => {
         setIngestProblems((d.sources ?? []).filter(s => isIngestProblem(s) || !!s.unavailableNodes))
         setFlowSource((d.sources ?? []).find(s => s.kind === 'hubble') ?? null)
-        setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook'))
+        setAuditSources((d.sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook' || s.kind === API_SERVER))
       })
       .catch(() => {})
       .finally(() => setFlowsAsked(true))
@@ -202,7 +202,7 @@ export function DashboardPage() {
           <ul className="mt-1.5 space-y-0.5 text-xs">
             {ingestProblems.map(s => (
               <li key={`${s.kind}:${s.name}`}>
-                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : s.kind === 'audit-webhook' ? 'API Server' : s.kind === 'audit' ? `API Server on ${s.name}` : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
+                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : s.kind === 'audit-webhook' ? 'API Server' : s.kind === 'audit' || s.kind === API_SERVER ? `API Server on ${s.name}` : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
               </li>
             ))}
           </ul>

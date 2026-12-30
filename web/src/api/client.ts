@@ -2,6 +2,7 @@ import axios from 'axios'
 import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
+import type { Unrecorded } from '../utils/unrecorded'
 
 const api = axios.create({ baseURL: withBase('/api'), withCredentials: true })
 
@@ -549,6 +550,12 @@ export interface LostEvents {
   lastAt?: string
 }
 
+// When no stream was open to a node's Tetragon agent, the latest first.
+export const unrecordedApi = {
+  list: (): Promise<Unrecorded[]> =>
+    api.get('/security-events/unrecorded').then((r) => r.data),
+}
+
 export const lostEventsApi = {
   get: (list: 'security' | 'admission'): Promise<LostEvents> =>
     api.get(`/${list}-events/lost`).then((r) => r.data),
@@ -752,13 +759,32 @@ export interface QuarantinedPod {
   at?: string
   // Whether Cilium has applied it yet. Absent where the server cannot tell.
   state?: 'isolating' | 'isolated' | 'stalled'
+  // Whether it was taken out of its Deployment. Absent for a pod that is no
+  // Deployment's.
+  kept?: boolean
+  deployment?: string
+}
+
+export interface KeepResult {
+  kept: boolean
+  notKept?: string
+  // The pod is no Deployment's: there was nothing to keep it from.
+  notApplicable?: boolean
 }
 
 export const quarantineApi = {
   list: (): Promise<QuarantinedPod[]> =>
     api.get('/quarantine').then((r) => r.data),
-  add: (namespace: string, pod: string): Promise<void> =>
-    api.post('/quarantine', { namespace, pod }),
+  keepable: (namespace: string, pod: string): Promise<boolean> =>
+    api.get(`/quarantine/${namespace}/${pod}`).then((r) => r.data.keepable === true),
+  // The pod is quarantined when this resolves. With keep it also says whether
+  // the pod is kept.
+  add: (namespace: string, pod: string, keep: boolean): Promise<KeepResult | undefined> =>
+    api.post('/quarantine', { namespace, pod, keep }).then((r) => r.data || undefined),
+  // Keeps a pod that is quarantined, and never quarantines one: refused when
+  // somebody released the pod since the list was loaded.
+  keep: (namespace: string, pod: string): Promise<void> =>
+    api.post('/quarantine', { namespace, pod, only: 'keep' }),
   release: (namespace: string, pod: string): Promise<void> =>
     api.delete(`/quarantine/${namespace}/${pod}`),
 }

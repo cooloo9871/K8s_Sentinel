@@ -36,6 +36,8 @@ type IngestionHealth struct {
 	webhook        webhookSource
 	webhookPath    string
 	webhookSavedAt time.Time
+	// Which API server each batch is from, where the batches say.
+	apiServers apiServerSources
 	// When this Sentinel began to listen: its own time down is not the audit
 	// log's silence.
 	started time.Time
@@ -93,6 +95,8 @@ const (
 type webhookSaved struct {
 	ReceivedAt time.Time     `json:"receivedAt"`
 	Gaps       []webhookGaps `json:"gaps,omitempty"`
+	// When each API server's own lease renewal was last in a batch.
+	Servers map[string]time.Time `json:"servers,omitempty"`
 }
 
 // LoadAuditWebhook reads when the API server last got a batch in and how far
@@ -112,6 +116,14 @@ func (h *IngestionHealth) LoadAuditWebhook(path string) {
 	if json.Unmarshal(data, &saved) == nil {
 		w := &h.webhook
 		w.receivedAt, w.gaps = saved.ReceivedAt, saved.Gaps
+		// What was heard is of API servers that were listed then, and is
+		// held until they have been off the list for a day.
+		if n := len(saved.Servers); n > 0 && n <= maxSavedServers {
+			h.apiServers.heard, h.apiServers.known = saved.Servers, map[string]time.Time{}
+			for id := range saved.Servers {
+				h.apiServers.known[id] = h.started
+			}
+		}
 	}
 }
 
@@ -138,6 +150,14 @@ func (h *IngestionHealth) AuditWebhookReceived() {
 	saved := webhookSaved{ReceivedAt: now.UTC()}
 	if save {
 		saved.Gaps = append(saved.Gaps, w.gaps...)
+		for id, at := range h.apiServers.heard {
+			if now.Sub(at) < webhookQuietAfter {
+				if saved.Servers == nil {
+					saved.Servers = map[string]time.Time{}
+				}
+				saved.Servers[id] = at.UTC()
+			}
+		}
 	}
 	h.mu.Unlock()
 	// Written outside the lock, which every reader of the page waits for.
@@ -357,7 +377,7 @@ type sourceHealth struct {
 
 // SourceStatus is the outward, JSON-friendly snapshot of one source's health.
 type SourceStatus struct {
-	Kind string `json:"kind"` // "tetragon" | "hubble" | "audit" | "audit-webhook"
+	Kind string `json:"kind"` // "tetragon" | "hubble" | "audit" | "audit-webhook" | "audit-apiserver"
 	Name string `json:"name"` // node name for Tetragon, "hubble" for Hubble
 	// The audit webhook only: "receiving", "stopped", "none" or "refused",
 	// and the last post refused for its token, whatever the state.
@@ -443,6 +463,19 @@ func (h *IngestionHealth) MarkTetragonError(node string, err error) {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	markError(h.tetragonSource(node), err, h.now())
+}
+
+// MarkTetragonClosed records that the node's stream was closed here, with its
+// agent's pod gone: not connected, and not a failure of anything.
+func (h *IngestionHealth) MarkTetragonClosed(node string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.tetragon[node]; s != nil {
+		s.connected = false
+	}
 }
 
 func (h *IngestionHealth) MarkTetragonEvent(node string) {
@@ -632,7 +665,18 @@ func (h *IngestionHealth) Snapshot() []SourceStatus {
 	// its batches arrive: the audit log comes by the forwarders there, and a
 	// post that was refused says nothing against that.
 	if st := h.webhookStatus(now); len(nodes) == 0 || st.State == "receiving" {
-		out = append(out, st)
+		// Each API server by itself where the batches say whose they are,
+		// while some get in: otherwise it is the audit log as a whole that
+		// there is something to say of.
+		var servers []SourceStatus
+		if len(nodes) == 0 && st.State == "receiving" {
+			servers = h.apiServerStatuses(now)
+		}
+		if servers != nil {
+			out = append(out, servers...)
+		} else {
+			out = append(out, st)
+		}
 	}
 	return out
 }
