@@ -41,6 +41,31 @@ describe('Admission Events with nothing to list', () => {
     expect(document.body.textContent).not.toMatch(/webhook|\/api\//i)
   })
 
+  // Each API server by itself: one that is not sending is the audit log not
+  // arriving, wherever it is in the list, and one not heard yet is not.
+  const apiServer = (name: string, state: string, lastError?: string) =>
+    ({ kind: 'audit-apiserver', name, state, connected: state === 'receiving', lastError })
+
+  it('points at Event Sources while one API server is not sending, the first one receiving', async () => {
+    answers(apiServer('cp1', 'receiving'), apiServer('cp2', 'receiving'), apiServer('cp3', 'none', 'Not sending its audit log'))
+    show()
+    await waitFor(() => expect(link()?.getAttribute('href')).toBe('/cluster/tetragon'))
+  })
+
+  it('points at Event Sources while an API server has stopped sending', async () => {
+    answers(apiServer('cp1', 'stopped', 'Stopped sending its audit log'), apiServer('cp2', 'receiving'))
+    show()
+    await waitFor(() => expect(link()).not.toBeNull())
+  })
+
+  it('shows no link while every API server is receiving or not heard yet', async () => {
+    answers(apiServer('cp1', 'receiving'), apiServer('cp2', 'none'))
+    show()
+    await waitFor(() => expect(health).toHaveBeenCalled())
+    await Promise.resolve()
+    expect(link()).toBeNull()
+  })
+
   it('says only that there are none while the audit log is arriving', async () => {
     answers(webhook('receiving'))
     show()

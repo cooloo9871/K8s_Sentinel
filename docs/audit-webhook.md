@@ -167,7 +167,8 @@ sudo mv /etc/kubernetes/manifests/kube-apiserver.yaml /tmp/ && sleep 5 && \
 Events start arriving within a few seconds; the **Source** filter on Admission
 Events shows which pipeline each event came from. On a cluster with several
 control-plane nodes, each API server has the two files and is restarted in
-turn.
+turn; **Event Sources** [lists them one by one](#each-api-server-by-itself)
+and shows in red the ones that were left out.
 
 ## What the token protects
 
@@ -202,14 +203,84 @@ Server**, and says which of four things is the case:
 - **Where the usual gap is eight hours or more**, as on that cluster, the allowance is the full 24 hours, and a quiet of 24 hours is **Nothing Received**: its weekends read **Receiving** for a day and then **Nothing Received**, in grey, and a real stop there reads the same, never **Stopped**. Sentinel goes by the gaps, not by the time of day
 - **Sentinel's own time down is not counted.** What it knows of the batches is kept in its data directory, with a [persistent volume](install.md#persistent-storage) over a restart of the pod as well. After a start the quiet is counted from the start
 - **Refused means nothing gets in.** It begins once posts were refused and no batch arrived for as long as this API server's batches are apart anyway (at least 30 seconds, at most 2 minutes), and it ends with the first batch that gets in, or 5 minutes after the last refused post; the card is then what it would have been without them
-- **A refused post beside batches that arrive changes nothing but a line**: the state stays **Receiving** and the card shows **Last refused**, for a day. Anything in the cluster can post to the endpoint without the token, and that is not the audit log failing. The cost: of several API servers, one that is refused while the others get in shows as **Last refused** only, not in red. Its own log says so, see below
+- **A refused post beside batches that arrive changes nothing but a line**: the state stays **Receiving** and the card shows **Last refused**, for a day. Anything in the cluster can post to the endpoint without the token, and that is not the audit log failing. Of several API servers, one that is refused while the others get in is shown by itself as not sending, [where they can be told apart](#each-api-server-by-itself); where they cannot, it shows as **Last refused** only, not in red. Its own log says so, see below
 - **On a cluster that sends no audit log**, posts without the token that keep coming do read as **Refused**: Sentinel cannot tell them from an API server whose file lacks the token
 - **Where audit forwarders deliver the log** (OpenShift) the **API server** card is shown only while batches arrive at the webhook. Posts that are refused add no card and no red
 
 The Dashboard's **Event Sources** card counts the audit log as one of the
 cluster's sources: red, with **API Server refused** or **API Server stopped**,
-in those two states, and not counted as delivering, in grey with **No API
-server events**, when nothing is received.
+in those two states, red with **API Server on** and the nodes' names when
+some API servers send and others do not, and not counted as delivering, in
+grey with **No API server events**, when nothing is received.
+
+### Each API server by itself
+
+A cluster with several control-plane nodes has an API server on each, and each
+has its own two files. One that was left out sends nothing, the requests it
+refuses are missing from Admission Events, and the others' batches keep the
+state at **Receiving**. So while batches arrive, **Event Sources** lists the
+API servers one by one, each under the name of its node, in place of the one
+**API server** card:
+
+| State | Meaning |
+|---|---|
+| **Receiving** | Its batches arrive: one known to be its own came in the last 2 minutes, and since Sentinel started and the API server was listed. **Last batch** says when |
+| **Stopped**, in red | Its batches were arriving and none has come for 2 minutes, while other API servers' do. Raised from 2 minutes after its last batch, also when Sentinel has started again since |
+| **Nothing Received**, in red | None of its batches has arrived, or none for a day, while other API servers' do. The audit webhook is not set up on that node, or its file has another address or token |
+| **Nothing Received**, in grey | Not heard yet, and it has not had its 2 minutes: Sentinel has just started, or the API server has. **Last batch** is the one from before, if there was one |
+
+**Last refused** is on the card of an API server that is not receiving when a
+post was refused for its token after that API server's last batch: a wrong
+token on its node is the likely reason. Which API server a refused post came
+from cannot be known, so it is on each such card.
+
+- **A batch is told apart by what is in it, not by where it comes from.** The address a batch arrives from is not the API server's: measured on a kubeadm cluster of three, all three came from one address when Sentinel ran on a worker node, and it changes with the node Sentinel runs on, the CNI, a NodePort or a proxy. What only one API server's audit log holds is the renewal of its own Lease: every API server keeps a Lease named `apiserver-…` in `kube-system` (`kubectl -n kube-system get lease -l apiserver.kubernetes.io/identity=kube-apiserver`), named after the host it runs on, and renews it every 10 seconds over its own loopback as `system:apiserver`. A batch with that write in it is that API server's
+- **The audit policy has to record that write.** The policy [above](#the-api-server) does, as does any that records writes at `Metadata` or more. One that leaves out `leases`, the namespace `kube-system` or the user `system:apiserver` does not, and then no API server can be told apart: the one **API server** card stays, as before
+- **Only the Lease it makes and renews counts.** An API server also deletes the Lease of another that stopped renewing it, an hour or more later, as `system:apiserver` too: that write is in the deleter's audit log and is not taken for a batch of the other
+- **Which API servers there are** is read from what Sentinel may read already: the addresses behind the Service `kubernetes` in `default`, each matched to the node that has it. The Lease name is worked out from the node's name and its hostname. Sentinel needs no permission it did not have. The Service is read every 15 seconds. The nodes are read when an address is on none of those read before, when a Lease renewal is heard that belongs to no listed API server (a node replaced by one of another name at the same address), at most once a minute for either, and otherwise every 10 minutes
+- **Why 2 minutes.** An API server whose policy records its Lease renewal has a write every 10 seconds, however idle the cluster, and holds a batch for 30 seconds at most unless `--audit-webhook-batch-max-wait` says otherwise (5 with the flags above). Measured idle: a batch of its own every 10 to 15 seconds with the flags above, every 30 with the default. 2 minutes is three times the longest of those
+- **An API server that is down is not listed**, and so not raised: it leaves the Service `kubernetes` when it stops and has no requests to audit. One that starts, or a control-plane node that joins, is listed within a quarter of a minute, is grey until it is heard, and has 2 minutes before it is raised. A node that is removed leaves no card behind
+- **Sentinel's own time down is not counted**: after a start each API server is grey until it is heard and has its 2 minutes again. When each was last heard is kept in the data directory with the rest, so one that had stopped is raised again from when it stopped
+- **When the API servers cannot be named for a moment** (an address behind `kubernetes` that no node has yet), the cards stay as they were for a minute, and a red one stays red. After a minute the one **API server** card is shown, and when they can be named again each starts as after a start
+- **When no batch gets in at all**, the one **API server** card is back with **Refused**, **Stopped** or **Nothing Received** as above: that is the audit log as a whole, on every API server at once
+
+Nothing is said of single API servers, and the one **API server** card is
+shown as before, where it could not be said truthfully:
+
+- **The API servers cannot be matched to nodes**: a managed cluster, a control plane hosted outside the cluster, or one whose API servers are reached at addresses no node has
+- **A host is not named as its node is**, nor as the node's `kubernetes.io/hostname` label or `Hostname` address, in full or up to the first dot. A host named in capitals where the node is not is such a one. Then a Lease is renewed that Sentinel cannot put a node to, and while it is heard, and for 2 minutes after, no API server is listed
+- **A sender never says whose its batches are**, see below
+- **Audit forwarders deliver the log** (OpenShift): they are listed by node already, see below. The cards of single API servers and those of forwarders are never shown together
+- **An API server that names its Lease otherwise.** The Lease is named this way from Kubernetes 1.28 to 1.37 (read in `k8s.io/apiserver` for each; run here on 1.33 with K3s and 1.37 with kubeadm). 1.27 was not read. 1.26 names it `kube-apiserver-…` and earlier ones at random, and a cluster with the feature gate `APIServerIdentity` off has none: there no renewal is recognised and the one card stays
+
+#### A sender that does not say whose its batches are
+
+API servers with different audit policies, one that records the Lease and one
+that does not: the second would read as sending nothing while its batches
+arrive. Sentinel follows each connection that batches come on:
+
+- **A connection that has posted for a minute and never had a Lease renewal in a batch** is such a sender. No API server is listed until an hour after its last batch: an API server whose policy leaves the leases out and that is written through seldom posts a batch now and then, each on a new connection
+- **Once every listed API server has been heard**, at one time and a minute or more after that sender's last batch, it no longer counts: it was one of them, or nobody the cards are about. So when the policy is corrected and the API server started again, the cards are back within 2 minutes (measured: 45 seconds), and a single post from elsewhere while every API server sends takes no card away
+- **A Sentinel that did not get to run** (a node under pressure, a paused machine) is sent to all the same: each API server opens a connection for every batch that falls due, and uses it once. Sentinel notices that its own clock was not read for 3 seconds or more, and a connection whose first batch came in that time or the 10 seconds after, and whose last came within a minute of its first, is not taken for such a sender. Measured with Sentinel stopped for 15 and for 25 seconds: 4 and 6 such connections, the cards stay
+- **A post without an audit event in it** says nothing of who sends
+- **What is held has an end**: 256 connections, 64 Lease names that no listed API server has, 4 names from one request. Only the listed API servers' names are kept and written to the data directory, so a name anyone made up cannot push one of theirs out. When there is no room for another connection the one that posted longest ago is dropped, and if it never said whose it was it still counts for its hour
+
+Where both cannot be had, Sentinel would sooner show the one card than raise
+an API server that sends. What is left:
+
+- **One post with the token that has audit events in it and no Lease renewal**, from anywhere, alone on its connection, while an API server is raised or not heard: Sentinel cannot tell it from the one batch of an idle API server whose policy leaves the leases out. The cards are gone from a minute after it until an hour after it, and the one card reads **Receiving** meanwhile, unless every listed API server is heard in that time
+- **The network between an API server and Sentinel fails for a quarter of a minute or more** while Sentinel itself runs: the connections opened meanwhile are not explained by Sentinel's clock, and count as above
+- **A policy without leases is corrected while another API server is not sending**: the cards are back an hour after the last batch from before the correction, not 2 minutes
+- **An API server whose policy leaves the leases out and that has posted nothing for an hour**, or nothing since Sentinel started, reads **Nothing Received** in red although it would send. So does one whose only batch came in on a connection of its own in the seconds after Sentinel did not get to run
+- **An API server under such load that it posts on several connections at once** for over a minute can be taken for a sender that does not say, with the one card as the result
+- **Behind a proxy that puts every API server's batches on the same connections** Sentinel cannot notice a sender that does not say, and that API server reads **Stopped** or **Nothing Received** in red
+
+Give every API server the same policy, and one that records the Lease.
+
+Whoever has the token can post what an API server would: a batch with a Lease
+renewal in it makes that API server read **Receiving**, and one naming a Lease
+nobody has takes the cards away for 2 minutes. The token is held by the
+control-plane nodes.
 
 Two logs say the same as **Refused**. Sentinel's own, at most one line a
 minute:
