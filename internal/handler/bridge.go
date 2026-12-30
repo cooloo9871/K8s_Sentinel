@@ -25,6 +25,8 @@ const (
 var bridgeActions = map[string]string{
 	"mode": "Set tracing policy mode",
 	"edit": "Update tracing policy",
+	// Sentinel reading the list of an image lock again.
+	"image-lock": "Update tracing policy",
 }
 
 // BridgeAudit writes how a change of a tracing policy ended. The request that
@@ -60,7 +62,11 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 				e.Status = statusIncomplete
 			}
 			if was, to := o.Was, o.To; was != to {
-				e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
+				path := "mode"
+				if o.What == "image-lock" {
+					path = "images"
+				}
+				e.Changes = []audit.Change{{Path: path, Before: &was, After: &to}}
 			}
 			if o.Unbridged {
 				break

@@ -326,22 +326,24 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 		if held > 0 {
 			return false, ErrUnconditional
 		}
-		// In that mode already, and being taken out of it: not "done".
+		// In that mode already, and being taken out of it: not "done". The
+		// reading of an image lock's list leaves the mode as it is.
 		if current, err := s.bridgeOf(ctx, namespace, string(orig.GetUID())); err != nil {
 			return false, err
-		} else if current != nil {
+		} else if current != nil && current.GetAnnotations()[annotationBridgeWhat] != "image-lock" {
 			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
 		}
 		return false, nil
 	}
-	return s.beginChange(ctx, orig, target, false, "mode", mode, by)
+	return s.beginChange(ctx, orig, target, false, "mode", detectMode(orig.Object), mode, by)
 }
 
 // beginChange starts the change of a policy to what target is: its spec, and
 // with meta its labels and annotations too. It reports whether a change was
 // started: false is a cluster with no agent, where the policy is written at
-// once.
-func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unstructured, meta bool, what, to, by string) (started bool, err error) {
+// once. What it was and is to be, by what the change is of: the modes, or
+// the images of an image lock.
+func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unstructured, meta bool, what, was, to, by string) (started bool, err error) {
 	name, namespace := orig.GetName(), orig.GetNamespace()
 	ri := s.policies(namespace)
 	agents, err := s.agentsThere(ctx)
@@ -367,7 +369,7 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 		annotationBridgeBy:      by,
 		annotationBridgeStarted: time.Now().UTC().Format(time.RFC3339Nano),
 		annotationBridgeWhat:    what,
-		annotationBridgeWas:     detectMode(orig.Object),
+		annotationBridgeWas:     was,
 		annotationBridgeTo:      to,
 	}
 	if meta {
@@ -394,10 +396,27 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 	if err != nil {
 		return false, err
 	}
-	if current != nil {
-		return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
-	}
 	b := &s.bridges
+	if current != nil {
+		if !givesWay(current, what, detectMode(target.Object)) {
+			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
+		}
+		// Sentinel's own reading of a list does not keep anyone waiting.
+		b.mu.Lock()
+		b.init()
+		delete(b.changing, policyKey(namespace, name))
+		b.mu.Unlock()
+		out := outcomeOf(current)
+		out.Reason = "Gave way to a change by " + by + "."
+		s.endBridge(ctx, current, out, "", 0)
+		// It may have written the list by now: what is asked is asked of
+		// the policy as it was read.
+		if now, err := ri.Get(ctx, name, metav1.GetOptions{}); err != nil {
+			return false, err
+		} else if specHash(now) != specHash(orig) {
+			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
+		}
+	}
 	bridgeKey := policyKey(namespace, bridge.GetName())
 	b.mu.Lock()
 	b.init()
@@ -425,7 +444,7 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 	}
 	b.mu.Lock()
 	key := policyKey(namespace, name)
-	b.changing[key] = &bridgeState{by: by, change: PolicyChange{Mode: to, Of: agents}}
+	b.changing[key] = &bridgeState{by: by, change: PolicyChange{Mode: detectMode(target.Object), Of: agents}}
 	delete(b.failed, key)
 	b.names[bridgeKey] = bridgeOf{policy: name}
 	b.known[string(made.GetUID())] = knownOf(made)
@@ -534,6 +553,14 @@ func recordedMeta(bridge *unstructured.Unstructured) (m metaChanges) {
 	return m
 }
 
+// givesWay reports whether the change a bridge is of ends for one to that
+// mode: Sentinel's reading of an image lock's list, for a switch to
+// Monitoring. One to Protect waits for it: made at once it would put the
+// list as it was before the reading in force.
+func givesWay(bridge *unstructured.Unstructured, what, mode string) bool {
+	return bridge.GetAnnotations()[annotationBridgeWhat] == "image-lock" && what == "mode" && mode == "Monitoring"
+}
+
 // isTarget reports whether a policy is what its bridge is to make of it.
 func isTarget(orig, bridge *unstructured.Unstructured) bool {
 	if specHash(orig) != specHash(bridge) {
@@ -568,6 +595,20 @@ func marked(obj *unstructured.Unstructured, what string, bridge types.UID) {
 		}
 	}
 	ann[annotationLastChange] = strings.Join(append(marks, what+":"+string(bridge)), ",")
+	obj.SetAnnotations(ann)
+}
+
+// keepMark gives a policy that is to be written the mark the stored one has.
+// It is Sentinel's: an edit neither sets it nor takes it away.
+func keepMark(obj, existing *unstructured.Unstructured) {
+	ann := obj.GetAnnotations()
+	delete(ann, annotationLastChange)
+	if mark, ok := existing.GetAnnotations()[annotationLastChange]; ok {
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[annotationLastChange] = mark
+	}
 	obj.SetAnnotations(ann)
 }
 
@@ -846,7 +887,7 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 	ann := bridge.GetAnnotations()
 	namespace, name := bridge.GetNamespace(), ann[annotationBridgeFor]
 	out := outcomeOf(bridge)
-	state := &bridgeState{by: out.By, change: PolicyChange{Mode: out.To}}
+	state := &bridgeState{by: out.By, change: PolicyChange{Mode: detectMode(bridge.Object)}}
 	end := func(o BridgeOutcome, short string) (*bridgeState, bool) {
 		s.endBridge(ctx, bridge, o, short, 0)
 		return nil, true
@@ -1240,6 +1281,33 @@ func (s *Store) dropBridge(ctx context.Context, namespace string, orig, current 
 		left = policyKey(namespace, current.GetName())
 	}
 	return left, nil
+}
+
+// rereadNotLoaded reports whether the last change of a policy was Sentinel's
+// reading of an image lock's list that the nodes did not load, and what they
+// said.
+func (s *Store) rereadNotLoaded(key string) (why string, ok bool) {
+	b := &s.bridges
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f, failed := b.failed[key]
+	if !failed || f.bridge == nil || f.bridge.GetAnnotations()[annotationBridgeWhat] != "image-lock" {
+		return "", false
+	}
+	return f.why, true
+}
+
+// said writes how a change ended that was made without a bridge, and forgets
+// the one before it that was not made.
+func (s *Store) said(key string, out BridgeOutcome) {
+	b := &s.bridges
+	b.mu.Lock()
+	delete(b.failed, key)
+	record := b.record
+	b.mu.Unlock()
+	if record != nil {
+		record(out)
+	}
 }
 
 // ErrNotChanging is for a policy that is told to change at once and is not

@@ -586,8 +586,18 @@ func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructur
 	if noPod || lockBuilt(built, selector, startedFromOutside(spec) || inPods) == was {
 		return nil
 	}
+	// The lock as it is now, not as the pass listed it: its mode is kept,
+	// and Sentinel never takes one out of Protect by itself.
+	ri := s.policies(ns)
+	orig, err := ri.Get(ctx, item.GetName(), metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) || err == nil && orig.GetUID() != item.GetUID() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
 	action := policy.ActionPost
-	if enforcing {
+	if detectMode(orig.Object) != "Monitoring" {
 		action = policy.ActionSigkill
 	}
 	obj, _, err := s.buildImageLock(ctx, ns, w, action)
@@ -596,11 +606,43 @@ func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructur
 	}
 	// The version that was read: a mode switched in the meantime is not
 	// written over, and the next pass starts again from what is there.
-	obj.SetResourceVersion(item.GetResourceVersion())
-	preserveCreatedBy(obj, item)
-	_, err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Update(ctx, obj, metav1.UpdateOptions{})
-	if k8serrors.IsConflict(err) {
+	obj.SetResourceVersion(orig.GetResourceVersion())
+	preserveCreatedBy(obj, orig)
+	keepMark(obj, orig)
+	out := BridgeOutcome{
+		Namespace: ns, Name: item.GetName(), By: "sentinel", What: "image-lock",
+		Was: imagesOf(orig), To: imagesOf(obj), Started: time.Now(), Changed: true, Unbridged: true,
+	}
+	// The nodes did not load the temporary policy of the last reading: the
+	// list is written without one, as it was before there were any. A list
+	// that is not kept stops the rollout it is not kept for.
+	if why, ok := s.rereadNotLoaded(key); ok {
+		if _, err = ri.Update(ctx, obj, metav1.UpdateOptions{}); err != nil {
+			if k8serrors.IsConflict(err) {
+				return nil
+			}
+			return err
+		}
+		out.Reason = "Applied without bridge: " + why + "."
+		s.said(key, out)
 		return nil
 	}
+	started, err := s.beginChange(ctx, orig, obj, true, "image-lock", out.Was, out.To, "sentinel")
+	var changing *ErrChanging
+	if errors.As(err, &changing) || k8serrors.IsConflict(err) {
+		return nil
+	}
+	if err == nil && !started {
+		s.said(key, out)
+	}
 	return err
+}
+
+// imagesOf is the images an image lock's list was read from.
+func imagesOf(lock *unstructured.Unstructured) string {
+	parts := strings.Split(lock.GetAnnotations()[annotationImageLockBuilt], "|")
+	if len(parts) < 2 {
+		return ""
+	}
+	return strings.ReplaceAll(parts[1], ",", ", ")
 }

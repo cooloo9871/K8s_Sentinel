@@ -1801,17 +1801,7 @@ func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, creat
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)
-	// The mark of its last change is Sentinel's: an edit neither sets it nor
-	// takes it away.
-	ann := obj.GetAnnotations()
-	delete(ann, annotationLastChange)
-	if mark, ok := existing.GetAnnotations()[annotationLastChange]; ok {
-		if ann == nil {
-			ann = map[string]string{}
-		}
-		ann[annotationLastChange] = mark
-	}
-	obj.SetAnnotations(ann)
+	keepMark(obj, existing)
 	if specHash(obj) == specHash(existing) && metaOf(obj) == metaOf(existing) {
 		// As asked already, unless it is being made something else.
 		if current, err := s.bridgeOf(ctx, obj.GetNamespace(), string(existing.GetUID())); err != nil {
@@ -1821,7 +1811,7 @@ func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, creat
 		}
 		return false, nil
 	}
-	return s.beginChange(ctx, existing, obj, true, "edit", detectMode(obj.Object), createdBy)
+	return s.beginChange(ctx, existing, obj, true, "edit", detectMode(existing.Object), detectMode(obj.Object), createdBy)
 }
 
 func toRecord(item unstructured.Unstructured, scope string) (PolicyRecord, error) {
