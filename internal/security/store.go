@@ -88,17 +88,20 @@ func collapseEphemeralPort(addr string) string {
 // connection; comparing it verbatim would make every retry a new event.
 func Fingerprint(e k8s.TetragonEvent) string {
 	return strings.Join([]string{
-		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
+		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost, e.Rollout), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc),
 	}, "|")
 }
 
 // policyOf is the policy an event names, as what tells the event from
 // another: a policy of the whole cluster and one of a namespace may share a
-// name, and a Protection lost event says which of the two it is of.
-func policyOf(name string, lost *k8s.LostDetail) string {
-	if lost != nil && lost.PolicyNamespace != "" {
+// name, and an event of Sentinel's own says which of the two it is of.
+func policyOf(name string, lost *k8s.LostDetail, rollout *k8s.RolloutDetail) string {
+	switch {
+	case lost != nil && lost.PolicyNamespace != "":
 		return lost.PolicyNamespace + "/" + name
+	case rollout != nil && rollout.PolicyNamespace != "":
+		return rollout.PolicyNamespace + "/" + name
 	}
 	return name
 }
@@ -107,7 +110,7 @@ func policyOf(name string, lost *k8s.LostDetail) string {
 // to it so the two shapes cannot describe identity differently.
 func storedFingerprint(e Event) string {
 	return strings.Join([]string{
-		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
+		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost, e.Rollout), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc),
 	}, "|")
 }
@@ -119,12 +122,12 @@ type identity struct {
 }
 
 func identityOf(e k8s.TetragonEvent) identity {
-	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost, e.Rollout), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
 }
 
 func storedIdentity(e Event) identity {
-	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost, e.Rollout), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
 }
 
@@ -164,7 +167,7 @@ type row struct {
 type Store struct {
 	mu                  sync.RWMutex
 	warnings, criticals *list.List // of *row
-	// What Sentinel says itself of a policy (Protection lost), of either
+	// What Sentinel says itself of a policy (Protection lost, Rollout blocked), of either
 	// severity. A policy of the whole cluster that is deleted raises one in
 	// every namespace at once: they are counted apart, with a limit of their
 	// own, so that they push out nothing that was recorded in the cluster.
@@ -235,7 +238,7 @@ func (s *Store) load() {
 		}
 		// The file is the list, newest first: the first of each severity are
 		// the ones kept.
-		if l, most := s.listOf(e.Severity, e.Lost != nil); l != nil && l.Len() < most {
+		if l, most := s.listOf(e.Severity, e.Lost != nil || e.Rollout != nil); l != nil && l.Len() < most {
 			eventfile.ShortenAll(maxTextBytes, &e.Binary, &e.Arguments, &e.ParentBin, &e.FilePath)
 			s.insert(l.PushBack, &row{Event: e, at: t, seq: s.seq - uint64(i)})
 		}
@@ -445,7 +448,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		// Moved to the top where it is.
 		s.seq++
 		hit.seq = s.seq
-		l, _ := s.listOf(hit.Severity, hit.Lost != nil)
+		l, _ := s.listOf(hit.Severity, hit.Lost != nil || hit.Rollout != nil)
 		l.MoveToFront(hit.el)
 		updated := hit.Event
 		s.flush()
@@ -458,7 +461,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	if raw.Lost != nil || raw.Rollout != nil {
 		// One look raises one for each namespace, all of one time, and
 		// workloads of two namespaces may be named alike.
-		id = raw.Time + "-" + raw.Namespace + "/" + raw.Pod + "--" + policyOf(raw.PolicyName, raw.Lost)
+		id = raw.Time + "-" + raw.Namespace + "/" + raw.Pod + "--" + policyOf(raw.PolicyName, raw.Lost, raw.Rollout)
 	}
 	newEvt := Event{
 		ID:         id,
@@ -490,7 +493,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	// notifying about a row that does not exist is precisely the divergence
 	// the first-sighting feed exists to prevent.
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	l, slots := s.listOf(severity, raw.Lost != nil)
+	l, slots := s.listOf(severity, raw.Lost != nil || raw.Rollout != nil)
 	recorded := t.After(cutoff) && slots > 0
 	if recorded {
 		s.seq++

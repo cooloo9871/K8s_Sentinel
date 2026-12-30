@@ -1,6 +1,7 @@
 package security
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -69,7 +70,55 @@ func TestRolloutsOfOneLookAreToldApart(t *testing.T) {
 			Namespace: namespace, Pod: "Deployment/web", PolicyName: "all",
 			Rollout: &k8s.RolloutDetail{Kind: "Deployment", Name: "web", Mode: "Protect", Version: "6d5f7c8b9"}})
 	}
+	s.WaitForFlush()
 	if list := s.List(); len(list) != 2 || list[0].ID == list[1].ID {
 		t.Errorf("events = %+v", list)
+	}
+}
+
+// Rollout blocked events are Sentinel's own, as Protection lost events are:
+// many of them push out nothing that was recorded, and a policy of the whole
+// cluster and one of a namespace with one name are two.
+func TestRolloutEventsAreSentinelsOwn(t *testing.T) {
+	s := NewStore(t.TempDir() + "/events.json")
+	now := time.Now().UTC()
+	for i := 0; i < 250; i++ {
+		s.Add(k8s.TetragonEvent{Type: "kprobe", Function: "security_bprm_creds_from_file", Action: "kill", Time: now.Add(time.Duration(i-3600) * time.Second).Format(time.RFC3339Nano),
+			Namespace: "shop", Pod: "web-" + strconv.Itoa(i), Binary: "/bin/sh", PolicyName: "web-allow"})
+	}
+	rollout := func(namespace, policyNamespace string) k8s.TetragonEvent {
+		return k8s.TetragonEvent{
+			Type: k8s.EventRolloutBlocked, Function: k8s.EventRolloutBlocked, Time: now.Format(time.RFC3339Nano),
+			Namespace: namespace, Pod: "Deployment/web", PolicyName: "web-allow",
+			Rollout: &k8s.RolloutDetail{Kind: "Deployment", Name: "web", PolicyNamespace: policyNamespace, Mode: "Protect", Version: "6d5f7c8b9",
+				Stopped: []k8s.StoppedProgram{{Name: "/bin/date", Count: 1}}, Restarting: 1, Since: now.Format(time.RFC3339)},
+		}
+	}
+	for i := 0; i < 400; i++ {
+		s.Add(rollout("team-"+strconv.Itoa(i), ""))
+	}
+	s.WaitForFlush()
+	recorded, own := 0, 0
+	for _, e := range s.List() {
+		if e.Rollout == nil {
+			recorded++
+		} else {
+			own++
+		}
+	}
+	if recorded != 250 || own != maxOwnEvents {
+		t.Errorf("%d recorded events left of 250, %d Rollout blocked events kept, want %d", recorded, own, maxOwnEvents)
+	}
+
+	two := NewStore(t.TempDir() + "/events.json")
+	wide, narrow := rollout("shop", ""), rollout("shop", "shop")
+	two.Add(wide)
+	two.Add(narrow)
+	two.WaitForFlush()
+	if list := two.List(); len(list) != 2 || list[0].ID == list[1].ID || list[0].Count != 1 {
+		t.Errorf("events = %+v", list)
+	}
+	if Fingerprint(wide) == Fingerprint(narrow) {
+		t.Error("the two have one fingerprint")
 	}
 }
