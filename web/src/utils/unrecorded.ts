@@ -60,9 +60,10 @@ export function periodText(from: string, to?: string): string {
   return `${a} – ${b.slice(0, 10) === a.slice(0, 10) ? b.slice(11) : b}`
 }
 
-// "4 s", "1 min 5 s", "2 h 5 min", "3 d 4 h".
+// "4 s", "1 min 5 s", "2 h 5 min", "3 d 4 h": between the two times as they
+// are written, which are whole seconds.
 function span(from: string, to: string): string {
-  const s = Math.round((ms(to) - ms(from)) / 1000)
+  const s = Math.floor(ms(to) / 1000) - Math.floor(ms(from) / 1000)
   if (s < 60) return `${s} s`
   if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`
   if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`

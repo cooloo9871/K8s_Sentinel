@@ -66,6 +66,10 @@ describe('unrecordedLabel', () => {
     expect(unrecordedLabel({ nodes: ['w2'], from: at('06:02:11'), to: at('06:02:15') }))
       .toBe('w2 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s')
   })
+  it('gives the length between the two times as written', () => {
+    expect(unrecordedLabel({ nodes: ['w1'], from: '2026-12-29T03:28:58.600Z', to: '2026-12-29T03:29:01.000Z' }))
+      .toBe('w1 · not recorded · 2026/12/29 11:28:58 – 11:29:01 · 3 s')
+  })
   it('has no end and no length while it lasts', () => {
     expect(unrecordedLabel({ nodes: ['w2'], from: at('06:02:11') })).toBe('w2 · not recorded · 2026/12/29 14:02:11 –')
   })
