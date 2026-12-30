@@ -1,0 +1,49 @@
+package handler
+
+import (
+	"math"
+	"net/http"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
+)
+
+// What a change that could not be made ended with: nothing Sentinel was asked
+// was wrong, and nothing was changed.
+const statusNotChanged = http.StatusFailedDependency
+
+// BridgeAudit writes how a change of a tracing policy ended. The request that
+// asked for it has its own entry, written before it was answered; this one is
+// written when the change is in force on the nodes, or was given up, which is
+// seconds later and can be after a restart of Sentinel. It is in the name of
+// the account that asked.
+func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
+	return func(o k8s.BridgeOutcome) {
+		e := audit.Entry{
+			User:      o.By,
+			Action:    "Set tracing policy mode",
+			Kind:      kindTracing,
+			Verb:      verbChange,
+			Namespace: o.Namespace,
+			Name:      o.Name,
+			Status:    http.StatusOK,
+			Reason:    o.Reason,
+		}
+		switch {
+		case o.Leftover:
+			e.User, e.Action, e.Verb = "sentinel", "Remove temporary policy", verbDelete
+		case !o.Changed:
+			e.Status = statusNotChanged
+		default:
+			was, to := o.Was, o.To
+			e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
+			e.Bridge = &audit.Bridge{
+				Seconds:      math.Round(o.Took.Seconds()*10) / 10,
+				Nodes:        o.Nodes,
+				NotReady:     o.NotReady,
+				NotConfirmed: o.NotConfirmed,
+			}
+		}
+		store.Record(e)
+	}
+}

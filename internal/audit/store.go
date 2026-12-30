@@ -76,6 +76,10 @@ type Entry struct {
 	// the entry before says, something else changed the object in between.
 	ResourceVersion string `json:"resourceVersion,omitempty"`
 
+	// How a change that was made behind a temporary policy went. Not in an
+	// entry written before v0.100.
+	Bridge *Bridge `json:"bridge,omitempty"`
+
 	// Outbound says a test got as far as reaching out: a bind to the directory,
 	// a connection to a registry or a webhook. It is not written: see Record.
 	Outbound bool `json:"-"`
@@ -84,6 +88,17 @@ type Entry struct {
 	// (see Reserve). They are not written.
 	Reserved bool `json:"-"`
 	Apart    bool `json:"-"`
+}
+
+// Bridge is what a change made behind a temporary policy waited for: how long
+// it took, the nodes whose agent has the change, the nodes that were not
+// waited for because they were not Ready, and the nodes that had not said
+// they have it when the temporary policy was removed.
+type Bridge struct {
+	Seconds      float64  `json:"seconds"`
+	Nodes        []string `json:"nodes,omitempty"`
+	NotReady     []string `json:"notReady,omitempty"`
+	NotConfirmed []string `json:"notConfirmed,omitempty"`
 }
 
 const (

@@ -56,10 +56,14 @@ type PolicyRecord struct {
 	// not on the list, and are only read once a container of it runs.
 	ImageBlocked string `json:"imageBlocked,omitempty"`
 	// The policy records the Tetragon agent writing its own log of events.
-	OwnLog    bool   `json:"ownLog,omitempty"`
-	CreatedBy string `json:"createdBy"` // sentinel username or "k8s-apply"
-	CreatedAt string `json:"createdAt"`
-	RawYAML   string `json:"rawYaml"`
+	OwnLog bool `json:"ownLog,omitempty"`
+	// A change of the policy that is under way, and why its last change was
+	// not made: see bridge.go.
+	Change     *PolicyChange `json:"change,omitempty"`
+	NotChanged string        `json:"notChanged,omitempty"`
+	CreatedBy  string        `json:"createdBy"` // sentinel username or "k8s-apply"
+	CreatedAt  string        `json:"createdAt"`
+	RawYAML    string        `json:"rawYaml"`
 }
 
 // Store manages TracingPolicy and TracingPolicyNamespaced CRDs.
@@ -85,6 +89,7 @@ type Store struct {
 	auditHandler http.Handler
 
 	policyLoads policyLoads
+	bridges     bridges
 
 	// The security events of every agent's stream, and the denials made
 	// from flows, on their way to the Security Events store.
@@ -856,7 +861,7 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 	for _, item := range clusterList.Items {
 		// Sentinel's own, for telling the pods on the host network apart. It
 		// is not a rule anyone wrote, and is kept as it is.
-		if item.GetName() == hostConnPolicyName {
+		if item.GetName() == hostConnPolicyName || isBridge(&item) {
 			continue
 		}
 		r, err := toRecord(item, "cluster")
@@ -871,6 +876,10 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 		return nil, fmt.Errorf("list TracingPolicyNamespaced: %w", err)
 	}
 	for _, item := range nsList.Items {
+		// A bridge is part of a change of another policy, and nobody's policy.
+		if isBridge(&item) {
+			continue
+		}
 		r, err := toRecord(item, "namespaced")
 		if err != nil {
 			return nil, err
@@ -895,6 +904,9 @@ func (s *Store) Get(ctx context.Context, name, namespace string) (PolicyRecord, 
 	}
 	if err != nil {
 		return PolicyRecord{}, fmt.Errorf("get policy %q: %w", name, err)
+	}
+	if isBridge(item) {
+		return PolicyRecord{}, fmt.Errorf("get policy %q: not found", name)
 	}
 	return toRecord(*item, scope)
 }
@@ -950,7 +962,17 @@ func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) 
 
 // Delete removes a policy by name and optional namespace.
 func (s *Store) Delete(ctx context.Context, name, namespace string) error {
-	var err error
+	// Its bridge first: left for a moment after the policy, it would go on
+	// stopping what the policy was deleted to let through.
+	orig, err := s.policies(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err == nil && isBridge(orig) {
+		return fmt.Errorf("delete policy %q: not found", name)
+	}
+	if err == nil {
+		if err := s.dropBridgeOf(ctx, namespace, orig); err != nil {
+			return fmt.Errorf("delete policy %q: %w", name, err)
+		}
+	}
 	if namespace != "" {
 		err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	} else {
@@ -1463,6 +1485,12 @@ func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action str
 	if err != nil {
 		return err
 	}
+	// Written at once, whatever change is under way: this is the switch for
+	// when enforcement is what is hurting. A bridge to Protect would go on
+	// killing until the next look at it.
+	if err := s.dropBridgeOf(ctx, namespace, obj); err != nil {
+		return err
+	}
 	changed, held := rewriteActions(obj.Object, action)
 	if changed == 0 {
 		if held > 0 {
@@ -1578,6 +1606,9 @@ func preserveCreatedBy(obj, existing *unstructured.Unstructured) {
 	}
 }
 
+// errBridgeName is for a policy written under the name of a bridge.
+var errBridgeName = errors.New("this name is in use by Sentinel for a change that is under way; choose another name")
+
 func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured.Unstructured, createdBy string) error {
 	setCreatedByAnnotation(obj, createdBy)
 	_, err := s.client.Resource(tracingPolicyGVR).Create(ctx, obj, metav1.CreateOptions{})
@@ -1590,6 +1621,9 @@ func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured
 	existing, err := s.client.Resource(tracingPolicyGVR).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return err
+	}
+	if isBridge(existing) {
+		return errBridgeName
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)
@@ -1609,6 +1643,9 @@ func (s *Store) applyNamespaced(ctx context.Context, ns, name string, obj *unstr
 	existing, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return err
+	}
+	if isBridge(existing) {
+		return errBridgeName
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)

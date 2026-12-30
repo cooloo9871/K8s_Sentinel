@@ -51,6 +51,9 @@ describe('auditParams', () => {
 describe('what is shown of the log', () => {
   it('names a result', () => {
     expect(statusText(204)).toBe('Success')
+    // Asked for and not yet so: how it ended is the next entry.
+    expect(statusText(202)).toBe('Started')
+    expect(statusText(424)).toBe('Not changed')
     expect(statusText(403)).toBe('Denied')
     expect(statusText(507)).toBe('Not recorded')
   })

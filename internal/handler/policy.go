@@ -36,6 +36,7 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		store.MarkInactive(r.Context(), records)
 		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
 		store.MarkImageBlocked(records)
+		store.MarkChanging(records)
 		store.MarkOwnLog(records)
 		writeJSON(w, http.StatusOK, records)
 	}
@@ -189,7 +190,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 					return
 				}
 			}
-			if refuseImageLock(w, r, store, urlName, wantNs) {
+			if refuseImageLock(w, r, store, urlName, wantNs) || refuseChanging(w, store, ns, urlName) {
 				return
 			}
 			auditPolicy(r, store, ns, urlName, true)
@@ -226,7 +227,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if refuseImageLock(w, r, store, urlName, wantNs) {
+		if refuseImageLock(w, r, store, urlName, wantNs) || refuseChanging(w, store, ns, urlName) {
 			return
 		}
 		auditPolicy(r, store, ns, urlName, true)
@@ -246,6 +247,16 @@ func refuseImageLock(w http.ResponseWriter, r *http.Request, store *k8s.Store, n
 		return false
 	}
 	writeJSON(w, http.StatusConflict, map[string]string{"error": "this policy's list is read from the workload's images and is not edited; switch its mode, or delete it"})
+	return true
+}
+
+// refuseChanging answers for a change of a policy that is being changed.
+func refuseChanging(w http.ResponseWriter, store *k8s.Store, namespace, name string) bool {
+	by, changing := store.Changing(namespace, name)
+	if !changing {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]string{"error": (&k8s.ErrChanging{By: by}).Error()})
 	return true
 }
 
@@ -291,16 +302,27 @@ func setPolicyMode(store *k8s.Store) http.HandlerFunc {
 		if rec, err := store.Get(r.Context(), name, namespace); err == nil {
 			a.was(map[string]string{"mode": rec.Mode})
 		}
-		if err := store.SetPolicyMode(r.Context(), name, namespace, req.Mode); err != nil {
+		started, err := store.BeginModeSwitch(r.Context(), name, namespace, req.Mode, usernameFromCtx(r))
+		if err != nil {
 			auditOf(r).cause(err)
-			if errors.Is(err, k8s.ErrUnconditional) {
+			var changing *k8s.ErrChanging
+			switch {
+			case errors.Is(err, k8s.ErrUnconditional):
 				writeJSON(w, http.StatusConflict, map[string]string{"error": "This policy has no conditions, so it matches every call it watches and stays in Monitoring. Protect would kill every process it sees."})
-				return
+			case errors.As(err, &changing):
+				writeJSON(w, http.StatusConflict, map[string]string{"error": changing.Error()})
+			default:
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
 			return
 		}
 		a.now(map[string]string{"mode": req.Mode})
+		if started {
+			// Asked for, and not yet so: how it ends is an entry of its own
+			// (see BridgeAudit), and the list says how far it is.
+			writeJSON(w, http.StatusAccepted, map[string]string{"status": "changing"})
+			return
+		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 	}
 }

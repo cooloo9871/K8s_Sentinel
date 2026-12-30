@@ -108,6 +108,7 @@ func main() {
 
 	alerts := alert.NewStore(data("alerts.json"))
 	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
+	store.StartBridges(ctx, handler.BridgeAudit(auditStore))
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)

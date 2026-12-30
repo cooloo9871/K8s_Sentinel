@@ -67,6 +67,12 @@ function Detail({ row }: { row: AuditEntry }) {
   if (e.kind) items.push({ label: 'Kind', value: e.kind })
   if (e.method) items.push({ label: 'Request', value: `${e.method} ${e.path}` })
   if (e.resourceVersion) items.push({ label: 'Resource version', value: e.resourceVersion })
+  if (e.bridge) {
+    items.push({ label: 'Bridged', value: `${e.bridge.seconds} s` })
+    if (e.bridge.nodes?.length) items.push({ label: 'Nodes', value: e.bridge.nodes.join(', ') })
+    if (e.bridge.notReady?.length) items.push({ label: 'Not ready', value: e.bridge.notReady.join(', ') })
+    if (e.bridge.notConfirmed?.length) items.push({ label: 'Not confirmed', value: e.bridge.notConfirmed.join(', ') })
+  }
 
   const changes = e.changes ?? []
   return (
