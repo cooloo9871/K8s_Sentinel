@@ -88,3 +88,25 @@ func TestLossesAreRecalledFromTheEvents(t *testing.T) {
 		}
 	}
 }
+
+// A policy that loses workloads in several namespaces at one look raises
+// events of one time and policy, and of one name where the workloads are
+// named alike or as many: each is an event of its own to whoever lists them.
+func TestLostEventsOfOneLookAreToldApart(t *testing.T) {
+	s := NewStore(t.TempDir() + "/events.json")
+	now := time.Now().UTC()
+	for _, namespace := range []string{"shop", "data"} {
+		e := lostEvent("web", "all", "Protect", now)
+		e.Namespace = namespace
+		s.Add(e)
+		e.Pod, e.Lost.Count = "2 workloads", 2
+		s.Add(e)
+	}
+	ids := map[string]bool{}
+	for _, e := range s.List() {
+		ids[e.ID] = true
+	}
+	if len(s.List()) != 4 || len(ids) != 4 {
+		t.Errorf("%d events with %d ids, want 4 and 4", len(s.List()), len(ids))
+	}
+}

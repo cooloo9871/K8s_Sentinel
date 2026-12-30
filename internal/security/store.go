@@ -419,8 +419,14 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		return
 	}
 
+	id := raw.Time + "-" + raw.Pod + "-" + raw.Binary + "-" + raw.PolicyName
+	if raw.Lost != nil {
+		// One look raises one for each namespace, all of one time, and
+		// workloads of two namespaces may be named alike.
+		id = raw.Time + "-" + raw.Namespace + "/" + raw.Pod + "--" + raw.PolicyName
+	}
 	newEvt := Event{
-		ID:         raw.Time + "-" + raw.Pod + "-" + raw.Binary + "-" + raw.PolicyName,
+		ID:         id,
 		Time:       raw.Time,
 		Count:      1,
 		Severity:   severity,
