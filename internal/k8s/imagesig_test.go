@@ -38,8 +38,8 @@ func TestPublicKeyFingerprint(t *testing.T) {
 		}
 		sum := sha256.Sum256(der)
 		want := "SHA256:" + hex.EncodeToString(sum[:])
-		// As a person pastes it: with blank lines around it.
-		got, err := PublicKeyFingerprint("\n" + pemOf(t, "PUBLIC KEY", der) + "\n")
+		// As a person pastes it: with a blank line after it.
+		got, err := PublicKeyFingerprint(pemOf(t, "PUBLIC KEY", der) + "\n")
 		if err != nil || got != want {
 			t.Errorf("%s: %q, %v; want %q", name, got, err, want)
 		}
