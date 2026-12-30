@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"log"
 	"os"
 	"strings"
 	"sync"
@@ -59,6 +60,8 @@ type bridgeKeys struct {
 	// proofs are made with. Read at every use: one of them is a Secret, which
 	// can be made, or changed, while Sentinel runs.
 	files []string
+	// Files that were found to hold too little, and said so in the log.
+	short map[string]bool
 	// With no file: a key of this process. A Sentinel after this one cannot
 	// check its proofs, and what it left is then an ordinary policy.
 	own []byte
@@ -85,12 +88,20 @@ func (k *bridgeKeys) keys() [][]byte {
 			continue
 		}
 		// Shorter than this is no secret.
-		if material := strings.TrimSpace(string(data)); len(material) >= 16 {
-			// Not the material itself: it may serve another purpose too.
-			mac := hmac.New(sha256.New, []byte(material))
-			mac.Write([]byte("sentinel.io/bridge-proof v1"))
-			out = append(out, mac.Sum(nil))
+		material := strings.TrimSpace(string(data))
+		if len(material) < 16 {
+			if !k.short[f] {
+				if k.short == nil {
+					k.short = map[string]bool{}
+				}
+				k.short[f] = true
+				log.Printf("bridge key: %s holds fewer than 16 characters and is not used", f)
+			}
+			continue
 		}
+		mac := hmac.New(sha256.New, []byte(material))
+		mac.Write([]byte("sentinel.io/bridge-proof v1"))
+		out = append(out, mac.Sum(nil))
 	}
 	if len(out) == 0 {
 		if k.own == nil {
@@ -124,6 +135,11 @@ func bridgeProof(key []byte, b *unstructured.Unstructured) string {
 // made: as it was made, for the policy and the change it names.
 func (s *Store) isBridge(item *unstructured.Unstructured) bool {
 	if item.GetLabels()[BridgeLabel] != "true" || item.GetUID() == "" {
+		return false
+	}
+	// The proof says who made it, not that it should still be there: one that
+	// is being deleted, or whose change this Sentinel ended, is not hidden.
+	if item.GetDeletionTimestamp() != nil || s.bridges.isEnded(string(item.GetUID())) {
 		return false
 	}
 	// Between its creation and its proof, which needs the uid: only in the

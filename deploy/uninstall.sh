@@ -203,7 +203,11 @@ fi
 # then it goes on enforcing with nothing to remove it.
 for kind in tracingpolicies.cilium.io tracingpoliciesnamespaced.cilium.io; do
   served "$kind" || continue
-  del "$kind" -A -l sentinel.io/bridge=true
+  # Not waited for: one that a finalizer holds would keep this script for ever.
+  del "$kind" -A -l sentinel.io/bridge=true --wait=false
+  $DRY_RUN || kubectl get "$kind" -A -l sentinel.io/bridge=true --no-headers \
+    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,HELD:.metadata.finalizers' 2>/dev/null |
+    sed 's/^/  still there, held by a finalizer: /'
 done
 
 # What deploy/install-job.yaml leaves. In kube-system from a version before

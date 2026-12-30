@@ -298,3 +298,114 @@ func TestWhatMarksATemporaryPolicyIsRefusedAndHidesNothing(t *testing.T) {
 		t.Errorf("after the delete: %+v", list)
 	}
 }
+
+// Set all to Monitoring with a temporary policy that a finalizer keeps and
+// that cannot be written: it is not answered as done. The answer and the
+// entry name what is still in force, the other policies are switched, and
+// the one that is left is in the list with its mode.
+func TestSetAllToMonitoringIsNotDoneWhileATemporaryPolicyIsInForce(t *testing.T) {
+	s := newAuditServer(t)
+	s.withAgent()
+	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": tracingYAML})
+	kills := strings.Replace(strings.Replace(tracingYAML, "watch-shells", "zz-kills", 1), "action: Post", "action: Sigkill", 1)
+	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": kills})
+	s.do(http.MethodPut, "/api/policies/watch-shells/mode?namespace=shop", map[string]string{"mode": "Protect"})
+	ri := s.dyn.Resource(namespacedTracing).Namespace("shop")
+	temp, err := ri.Get(context.Background(), s.bridges()[0], metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp.SetFinalizers([]string{"example.com/hold"})
+	if _, err := ri.Update(context.Background(), temp, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	// As the API server: held by its finalizer, and nobody may write it.
+	s.dyn.PrependReactor("*", "tracingpoliciesnamespaced", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		switch a := action.(type) {
+		case k8stesting.DeleteAction:
+			if a.GetName() == temp.GetName() {
+				return true, nil, nil
+			}
+		case k8stesting.UpdateAction:
+			if a.GetObject().(*unstructured.Unstructured).GetName() == temp.GetName() {
+				return true, nil, fmt.Errorf("admission webhook denied the request")
+			}
+		}
+		return false, nil, nil
+	})
+
+	w, e := s.as("root", http.MethodPut, "/api/mode", map[string]string{"mode": "Monitoring"})
+	if w.Code < 400 || !strings.Contains(w.Body.String(), temp.GetName()) || !strings.Contains(w.Body.String(), "still in force") {
+		t.Fatalf("answer: %d %s", w.Code, w.Body)
+	}
+	if e == nil || e.Status < 400 || !strings.Contains(e.Reason, temp.GetName()) || strings.Join(changes(e), ";") != "shop/zz-kills: Protect → Monitoring" {
+		t.Errorf("entry: %+v, changes %v", e, changes(e))
+	}
+	modes := map[string]string{}
+	for _, p := range s.policies("root") {
+		modes[p.Name] = p.Mode
+	}
+	if modes[temp.GetName()] != "Protect" || modes["zz-kills"] != "Monitoring" || modes["watch-shells"] != "Monitoring" {
+		t.Errorf("list: %v", modes)
+	}
+}
+
+// Set all to Monitoring with a temporary policy that a finalizer keeps: it
+// is set to Monitoring, and the answer and the entry name it.
+func TestSetAllToMonitoringNamesTheTemporaryPolicyItCouldNotRemove(t *testing.T) {
+	s := newAuditServer(t)
+	s.withAgent()
+	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": tracingYAML})
+	s.do(http.MethodPut, "/api/policies/watch-shells/mode?namespace=shop", map[string]string{"mode": "Protect"})
+	ri := s.dyn.Resource(namespacedTracing).Namespace("shop")
+	temp, err := ri.Get(context.Background(), s.bridges()[0], metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	temp.SetFinalizers([]string{"example.com/hold"})
+	if _, err := ri.Update(context.Background(), temp, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.dyn.PrependReactor("delete", "tracingpoliciesnamespaced", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		return action.(k8stesting.DeleteAction).GetName() == temp.GetName(), nil, nil
+	})
+	w, e := s.as("root", http.MethodPut, "/api/mode", map[string]string{"mode": "Monitoring"})
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"left":["shop/`+temp.GetName()+`"]`) {
+		t.Fatalf("answer: %d %s", w.Code, w.Body)
+	}
+	if e == nil || strings.Join(changes(e), ";") != "shop/"+temp.GetName()+": Protect → Monitoring" {
+		t.Errorf("entry: %+v, changes %v", e, changes(e))
+	}
+	for _, p := range s.policies("root") {
+		if p.Mode != "Monitoring" {
+			t.Errorf("%s is %s", p.Name, p.Mode)
+		}
+	}
+}
+
+// What is left of a temporary policy, and a change that was not followed to
+// its end, are not written as a success.
+func TestWhatIsLeftOfAChangeIsNotASuccess(t *testing.T) {
+	s := newAuditServer(t)
+	write := BridgeAudit(s.log)
+	left := "The temporary policy shop/sentinel-bridge-x could not be removed (held by the finalizer example.com/hold). It is set to Monitoring and listed as a policy."
+	base := k8s.BridgeOutcome{ID: "c1", Namespace: "shop", Name: "web-allow", By: "alice", Was: "Monitoring", To: "Protect"}
+	changed, lost, second := base, base, base
+	changed.Changed, changed.Nodes, changed.Left = true, []string{"w1"}, left
+	lost.Lost, lost.Left = true, "The temporary policy shop/sentinel-bridge-x could no longer be verified, so this change was not followed to its end. The policy was not changed."
+	second.Leftover, second.Left = true, left
+	notChanged := base
+	notChanged.Reason, notChanged.Left = "ended by Set all to Monitoring", left
+	for _, o := range []k8s.BridgeOutcome{changed, lost, second, notChanged} {
+		write(o)
+	}
+	got := s.oldestFirst()
+	for i, e := range got[:3] {
+		if e.Status != http.StatusMultiStatus || !strings.Contains(e.Reason, "sentinel-bridge-x") {
+			t.Errorf("entry %d: %d %q", i, e.Status, e.Reason)
+		}
+	}
+	if e := got[3]; e.Status != statusNotChanged || e.Reason != "ended by Set all to Monitoring. "+left {
+		t.Errorf("not changed, and left: %d %q", e.Status, e.Reason)
+	}
+}

@@ -101,7 +101,8 @@ export const policyApi = {
 
 export const modeApi = {
   // Sets every tracing policy to Monitoring.
-  stop: (): Promise<void> => api.put('/mode', { mode: 'Monitoring' }),
+  // left: temporary policies that could not be removed, set to Monitoring instead.
+  stop: (): Promise<{ left?: string[] }> => api.put('/mode', { mode: 'Monitoring' }).then((r) => r.data),
 }
 
 export const namespaceApi = {

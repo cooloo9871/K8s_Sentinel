@@ -155,10 +155,12 @@ export function PolicyListPage() {
 
   const handleStopEnforcing = async () => {
     try {
-      await modeApi.stop()
-      toast.success('All policies set to Monitoring')
-    } catch {
-      toast.error('Failed to set all policies to Monitoring')
+      const { left } = await modeApi.stop()
+      if (left?.length) toast.error(`All policies set to Monitoring. Could not be removed: ${left.join(', ')}`)
+      else toast.success('All policies set to Monitoring')
+    } catch (e) {
+      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      toast.error(msg || 'Failed to set all policies to Monitoring')
     }
     fetchPolicies(false, true)
   }

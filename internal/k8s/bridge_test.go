@@ -45,6 +45,8 @@ type cluster struct {
 	onUpdate func(stored, next *unstructured.Unstructured)
 	// What the server answers to a delete of a bridge, when set.
 	refuseDelete error
+	// What the server answers to an update of a bridge, when set.
+	refuseUpdate error
 	// Every write of a policy, as "verb namespace/name".
 	writes []string
 }
@@ -126,6 +128,9 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 				return true, nil, err
 			}
 			was := stored.(*unstructured.Unstructured)
+			if c.refuseUpdate != nil && strings.HasPrefix(obj.GetName(), bridgePrefix) {
+				return true, nil, c.refuseUpdate
+			}
 			if obj.GetResourceVersion() != was.GetResourceVersion() {
 				return true, nil, k8serrors.NewConflict(gvr.GroupResource(), obj.GetName(), errors.New("the object has been modified"))
 			}
@@ -143,6 +148,16 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 			a := action.(k8stesting.DeleteAction)
 			if c.refuseDelete != nil && strings.HasPrefix(a.GetName(), bridgePrefix) {
 				return true, nil, c.refuseDelete
+			}
+			// As the API server does with a finalizer: marked, and kept.
+			if stored, err := c.client.Tracker().Get(gvr, a.GetNamespace(), a.GetName()); err == nil {
+				if held := stored.(*unstructured.Unstructured); len(held.GetFinalizers()) > 0 {
+					held = held.DeepCopy()
+					if held.GetDeletionTimestamp() == nil {
+						held.SetDeletionTimestamp(ptrTo(metav1.Now()))
+					}
+					return true, nil, c.client.Tracker().Update(gvr, held, a.GetNamespace())
+				}
 			}
 			c.writes = append(c.writes, "delete "+policyKey(a.GetNamespace(), a.GetName()))
 		}
@@ -601,7 +616,7 @@ func TestAChangeGoesOnAfterSentinelIsKilled(t *testing.T) {
 		}
 		time.Sleep(bridgeLoadLimit)
 		out := c.sentinel().ended()
-		if out.Changed || modeOf(c.get("shop", "web-allow")) != "Monitoring" || !strings.HasPrefix(out.Reason, "Tetragon did not load the temporary policy within 0 s.") {
+		if out.Changed || modeOf(c.get("shop", "web-allow")) != "Monitoring" || !strings.HasPrefix(out.Reason, "Sentinel could not confirm the temporary policy on the nodes within 0 s.") {
 			t.Errorf("outcome: %+v", out)
 		}
 	})
@@ -776,7 +791,7 @@ func TestDeletingOrStoppingRemovesTheBridgeAtOnce(t *testing.T) {
 		c := newCluster(t, allowlist("web-allow", "Post"), allowlist("api-allow", "Sigkill"))
 		s := c.sentinel()
 		s.begin("web-allow", "Protect", "alice")
-		if err := s.StopEnforcing(context.Background()); err != nil {
+		if _, err := s.StopEnforcing(context.Background()); err != nil {
 			t.Fatal(err)
 		}
 		if n := len(c.bridges()); n != 0 {
@@ -792,30 +807,6 @@ func TestDeletingOrStoppingRemovesTheBridgeAtOnce(t *testing.T) {
 			t.Errorf("outcomes: %+v", s.outcomes)
 		}
 	})
-}
-
-// A bridge the cluster will not delete is tried again at every look, and how
-// the change ended is written once.
-func TestABridgeThatCannotBeDeletedIsTriedAgain(t *testing.T) {
-	c := newCluster(t, allowlist("web-allow", "Post"))
-	s := c.sentinel()
-	c.refuseDelete = k8serrors.NewServiceUnavailable("etcd is down")
-	s.begin("web-allow", "Protect", "alice")
-	s.until("the policy is changed and its outcome written", func() bool { return len(s.outcomes) > 0 })
-	for range 5 {
-		s.passBridges(context.Background())
-	}
-	if len(c.bridges()) != 1 || len(s.outcomes) != 1 {
-		t.Fatalf("bridges %d, outcomes %d", len(c.bridges()), len(s.outcomes))
-	}
-	if _, changing := s.Changing("shop", "web-allow"); changing {
-		t.Error("the policy is still shown as changing, with the change made")
-	}
-	c.refuseDelete = nil
-	s.until("no bridge left", func() bool { return len(c.bridges()) == 0 })
-	if len(s.outcomes) != 1 {
-		t.Errorf("outcomes: %+v", s.outcomes)
-	}
 }
 
 // Nothing to bridge: a policy already in the mode, one that cannot enforce,

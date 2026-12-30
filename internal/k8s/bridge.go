@@ -14,11 +14,13 @@ import (
 	"time"
 
 	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/dynamic"
 )
@@ -111,6 +113,15 @@ type BridgeOutcome struct {
 	// The nodes whose agent has the change, the ones that were not waited for,
 	// and the ones that did not say they have it before the bridge was removed.
 	Nodes, NotReady, NotConfirmed []string
+	// Left says that the bridge is still in the cluster and what was done
+	// about it: it could not be removed, or could no longer be verified.
+	// LeftEnforcing: and it is still in Protect.
+	Left          string
+	LeftEnforcing bool
+	// Lost: the bridge lost its proof half way, or was removed by someone
+	// else. What is said is of the policy as it is now, by what this Sentinel
+	// remembered of the change, and not of a change followed to its end.
+	Lost bool
 }
 
 type bridges struct {
@@ -127,6 +138,12 @@ type bridges struct {
 	recorded map[string]bool
 	// Bridges being made: created, and their proof not yet written.
 	making map[string]bool
+	// Bridges whose change ended and that are still in the cluster, by uid to
+	// "namespace/name": not hidden any more, and removed when that works.
+	ended map[string]string
+	// The changes this Sentinel follows, by the bridge's uid, as they were
+	// when the bridge was last proven.
+	known map[string]knownBridge
 	// Each bridge ("namespace/name") to the name of its policy. Kept a while
 	// after the bridge is gone: an agent goes on reporting under its name
 	// until it has unloaded it.
@@ -146,6 +163,24 @@ type bridges struct {
 type bridgeOf struct {
 	policy string
 	gone   time.Time
+}
+
+type knownBridge struct {
+	out          BridgeOutcome
+	bridge       string // its name
+	forUID, spec string // the policy's uid, and the hash of what it is to become
+}
+
+func knownOf(bridge *unstructured.Unstructured) knownBridge {
+	return knownBridge{out: outcomeOf(bridge), bridge: bridge.GetName(),
+		forUID: bridge.GetAnnotations()[annotationBridgeForUID], spec: specHash(bridge)}
+}
+
+func (b *bridges) isEnded(uid string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	_, ended := b.ended[uid]
+	return ended
 }
 
 // How long an agent is given to unload a bridge that was removed.
@@ -339,6 +374,7 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 	b.changing[key] = &bridgeState{by: by, change: PolicyChange{Mode: mode, Of: agents}}
 	delete(b.failed, key)
 	b.names[bridgeKey] = bridgeOf{policy: name}
+	b.known[string(made.GetUID())] = knownOf(made)
 	b.records = append(b.records[:len(b.records):len(b.records)], bridgeRecord(made))
 	kick := b.kick
 	b.mu.Unlock()
@@ -357,6 +393,8 @@ func (b *bridges) init() {
 		b.failed = map[string]bridgeFailure{}
 		b.recorded = map[string]bool{}
 		b.making = map[string]bool{}
+		b.ended = map[string]string{}
+		b.known = map[string]knownBridge{}
 		b.names = map[string]bridgeOf{}
 		b.calls = map[string][]bridgeCall{}
 	}
@@ -479,6 +517,10 @@ func (s *Store) passBridges(ctx context.Context) int {
 	b := &s.bridges
 	b.mu.Lock()
 	b.init()
+	b.mu.Unlock()
+	s.removeEnded(ctx)
+	s.lostBridges(ctx, list)
+	b.mu.Lock()
 	now := time.Now()
 	names := make(map[string]bridgeOf, len(list))
 	records := make([]PolicyRecord, 0, len(list))
@@ -487,6 +529,7 @@ func (s *Store) passBridges(ctx context.Context) int {
 		names[policyKey(list[i].GetNamespace(), list[i].GetName())] = bridgeOf{policy: list[i].GetAnnotations()[annotationBridgeFor]}
 		records = append(records, bridgeRecord(&list[i]))
 		uids[string(list[i].GetUID())] = true
+		b.known[string(list[i].GetUID())] = knownOf(&list[i])
 	}
 	var gone []string
 	for key, was := range b.names {
@@ -524,9 +567,10 @@ func (s *Store) passBridges(ctx context.Context) int {
 		if len(b.names) == 0 {
 			b.calls = map[string][]bridgeCall{}
 		}
-		left := len(b.names)
+		left := len(b.names) + len(b.ended)
 		b.mu.Unlock()
-		// Looked at again soon while a name is kept.
+		// Looked at again soon while a name is kept, or a bridge is to be
+		// removed still.
 		return left
 	}
 	// What the agents have loaded is asked in the rounds the list page starts
@@ -569,7 +613,8 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 	out := outcomeOf(bridge)
 	state := &bridgeState{by: out.By, change: PolicyChange{Mode: out.To}}
 	end := func(o BridgeOutcome, short string) (*bridgeState, bool) {
-		return nil, s.endBridge(ctx, bridge, o, short)
+		s.endBridge(ctx, bridge, o, short)
+		return nil, true
 	}
 	// Its outcome is written, by a Sentinel that did not get to remove it:
 	// what is done next is not what was written.
@@ -618,12 +663,13 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 		}
 		if time.Since(out.Started) >= bridgeLoadLimit {
 			// Nobody to name: a Sentinel that started with the time already up.
-			who, short := "Tetragon", "not loaded in time"
+			short := "not confirmed in time"
+			out.Reason = fmt.Sprintf("Sentinel could not confirm the temporary policy on the nodes within %d s. The policy was not changed.", int(bridgeLoadLimit.Seconds()))
 			if len(loads.waiting) > 0 {
-				who = strings.Join(loads.waiting, ", ")
+				who := strings.Join(loads.waiting, ", ")
 				short = who + " did not load it"
+				out.Reason = fmt.Sprintf("%s did not load the temporary policy within %d s. The policy was not changed.", who, int(bridgeLoadLimit.Seconds()))
 			}
-			out.Reason = fmt.Sprintf("%s did not load the temporary policy within %d s. The policy was not changed.", who, int(bridgeLoadLimit.Seconds()))
 			return end(out, short)
 		}
 		return state, false
@@ -684,22 +730,35 @@ func (s *Store) outcomeWritten(out BridgeOutcome) bool {
 	return recorded
 }
 
-// endBridge writes how a change ended, once, and removes the bridge. It
-// reports whether the bridge is gone: one the cluster would not delete is
-// tried again at the next look.
-func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured, out BridgeOutcome, short string) bool {
+// endBridge writes how a change ended, once, and removes the bridge. A bridge
+// that does not go is not left as it was, hidden and in force: it is set to
+// Monitoring, listed from then on as the policy it is, and the Audit Log says
+// so: in the change's own entry when it is known beforehand (a finalizer),
+// in a second one when the delete itself failed. It reports what was left.
+func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured, out BridgeOutcome, short string) (left string, enforcing bool) {
 	b := &s.bridges
+	ri := s.policies(bridge.GetNamespace())
 	uid := string(bridge.GetUID())
 	b.mu.Lock()
+	b.init()
 	first := !b.recorded[uid]
 	b.recorded[uid] = true
+	delete(b.known, uid)
 	record := b.record
 	if first && !out.Changed && !out.Leftover {
 		b.failed[policyKey(out.Namespace, out.Name)] = bridgeFailure{why: short, at: time.Now()}
 	}
 	b.mu.Unlock()
+	said := false
+	if now, err := ri.Get(ctx, bridge.GetName(), metav1.GetOptions{}); err == nil && now.GetUID() == bridge.GetUID() {
+		if held := heldBy(now); held != "" {
+			left, enforcing = s.neutralise(ctx, now, held)
+		}
+	}
 	if first {
 		out.Took = time.Since(out.Started)
+		out.Left, out.LeftEnforcing = left, enforcing
+		said = left != ""
 		sort.Strings(out.Nodes)
 		sort.Strings(out.NotReady)
 		sort.Strings(out.NotConfirmed)
@@ -707,28 +766,167 @@ func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured
 			record(out)
 		}
 	}
-	err := s.policies(bridge.GetNamespace()).Delete(ctx, bridge.GetName(), metav1.DeleteOptions{
+	err := ri.Delete(ctx, bridge.GetName(), metav1.DeleteOptions{
 		Preconditions: &metav1.Preconditions{UID: ptrTo(bridge.GetUID())},
 	})
-	if err != nil && !k8serrors.IsNotFound(err) {
-		log.Printf("bridge: %s/%s could not be removed: %v", bridge.GetNamespace(), bridge.GetName(), err)
-		return false
+	now, gerr := ri.Get(ctx, bridge.GetName(), metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) || k8serrors.IsNotFound(gerr) || gerr == nil && now.GetUID() != bridge.GetUID() {
+		return "", false
 	}
-	return true
+	// Still there: listed from now on, and tried again at every look.
+	b.mu.Lock()
+	_, again := b.ended[uid]
+	b.ended[uid] = policyKey(bridge.GetNamespace(), bridge.GetName())
+	b.mu.Unlock()
+	if left == "" {
+		why := heldBy(now)
+		if err != nil {
+			why = err.Error()
+		}
+		if why == "" {
+			why = "it is still there"
+		}
+		if now == nil {
+			now = bridge
+		}
+		left, enforcing = s.neutralise(ctx, now, why)
+	}
+	if !said && !again {
+		log.Printf("bridge: %s/%s: %s", bridge.GetNamespace(), bridge.GetName(), left)
+		if record != nil {
+			record(BridgeOutcome{ID: out.ID, Namespace: out.Namespace, Name: out.Name, By: out.By, Started: out.Started,
+				Leftover: true, Left: left, LeftEnforcing: enforcing})
+		}
+	}
+	return left, enforcing
+}
+
+// heldBy says what keeps an object in the cluster after a delete, if anything.
+func heldBy(obj *unstructured.Unstructured) string {
+	switch {
+	case obj == nil:
+		return ""
+	case len(obj.GetFinalizers()) > 0:
+		return "held by the finalizer " + strings.Join(obj.GetFinalizers(), ", ")
+	case obj.GetDeletionTimestamp() != nil:
+		return "it is being deleted"
+	}
+	return ""
+}
+
+// neutralise sets a bridge that stays in the cluster to Monitoring, and says
+// what is left of it. Its content changed, its proof no longer checks either.
+func (s *Store) neutralise(ctx context.Context, obj *unstructured.Unstructured, why string) (left string, enforcing bool) {
+	next := obj.DeepCopy()
+	name := obj.GetName()
+	if obj.GetNamespace() != "" {
+		name = obj.GetNamespace() + "/" + name
+	}
+	var err error
+	if changed, _ := rewriteActions(next.Object, policy.ActionPost); changed > 0 {
+		_, err = s.policies(obj.GetNamespace()).Update(ctx, next, metav1.UpdateOptions{})
+	}
+	if err != nil {
+		return fmt.Sprintf("The temporary policy %s could not be removed (%s) and could not be set to Monitoring (%v). It is still in force, and listed as a policy.", name, why, err), true
+	}
+	return fmt.Sprintf("The temporary policy %s could not be removed (%s). It is set to Monitoring and listed as a policy.", name, why), false
+}
+
+// removeEnded tries again to remove the bridges that would not go.
+func (s *Store) removeEnded(ctx context.Context) {
+	b := &s.bridges
+	b.mu.Lock()
+	ended := make(map[string]string, len(b.ended))
+	for uid, key := range b.ended {
+		ended[uid] = key
+	}
+	b.mu.Unlock()
+	for uid, key := range ended {
+		namespace, name, _ := strings.Cut(key, "/")
+		ri := s.policies(namespace)
+		err := ri.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptrTo(types.UID(uid))}})
+		now, gerr := ri.Get(ctx, name, metav1.GetOptions{})
+		switch {
+		case k8serrors.IsNotFound(err), k8serrors.IsNotFound(gerr), gerr == nil && string(now.GetUID()) != uid:
+			b.mu.Lock()
+			delete(b.ended, uid)
+			b.mu.Unlock()
+		case gerr == nil && detectMode(now.Object) == "Protect":
+			s.neutralise(ctx, now, "")
+		}
+	}
+}
+
+// lostBridges ends the changes this Sentinel was following whose bridge is no
+// longer among the proven ones, and was not ended by it: the key was replaced
+// half way, or somebody removed or changed the bridge. Nothing the object says
+// is used: what is written is what was remembered, and the policy as it is.
+func (s *Store) lostBridges(ctx context.Context, proven []unstructured.Unstructured) {
+	b := &s.bridges
+	there := make(map[string]bool, len(proven))
+	for i := range proven {
+		there[string(proven[i].GetUID())] = true
+	}
+	b.mu.Lock()
+	var lost []knownBridge
+	for uid, k := range b.known {
+		if !there[uid] {
+			lost = append(lost, k)
+			delete(b.known, uid)
+		}
+	}
+	record := b.record
+	b.mu.Unlock()
+	for _, k := range lost {
+		out := k.out
+		// Ended by another Sentinel that writes to the same log.
+		if s.outcomeWritten(out) {
+			continue
+		}
+		out.Lost = true
+		ri := s.policies(out.Namespace)
+		orig, err := ri.Get(ctx, out.Name, metav1.GetOptions{})
+		out.Changed = err == nil && string(orig.GetUID()) == k.forUID && specHash(orig) == k.spec
+		is := "The policy was not changed."
+		if out.Changed {
+			is = "The policy was changed."
+		}
+		name := out.Namespace + "/" + k.bridge
+		if out.Namespace == "" {
+			name = k.bridge
+		}
+		now, err := ri.Get(ctx, k.bridge, metav1.GetOptions{})
+		if err == nil && string(now.GetUID()) == out.ID {
+			out.LeftEnforcing = detectMode(now.Object) == "Protect"
+			out.Left = fmt.Sprintf("The temporary policy %s could no longer be verified, so this change was not followed to its end. %s %s is listed as a policy, in %s, and can be deleted.", name, is, name, detectMode(now.Object))
+		} else {
+			out.Reason = fmt.Sprintf("The temporary policy %s was removed by someone else, so this change was not followed to its end. %s", name, is)
+		}
+		out.Took = time.Since(out.Started)
+		b.mu.Lock()
+		if !out.Changed {
+			b.failed[policyKey(out.Namespace, out.Name)] = bridgeFailure{why: "not followed to its end", at: time.Now()}
+		}
+		b.mu.Unlock()
+		if record != nil {
+			record(out)
+		}
+	}
 }
 
 func ptrTo[T any](v T) *T { return &v }
 
 // dropBridgeOf ends the change of a policy that is about to be deleted or
-// loosened at once, and says in the Audit Log that it did: a bridge left for
+// loosened at once, and says in the Audit Log that it did (left is the bridge
+// when it stays in the cluster, in Monitoring): a bridge left for
 // the next look would go on stopping what the policy no longer stops. No look
 // is under way meanwhile, so none writes the policy after this.
-func (s *Store) dropBridgeOf(ctx context.Context, namespace string, orig *unstructured.Unstructured, why string) error {
+func (s *Store) dropBridgeOf(ctx context.Context, namespace string, orig *unstructured.Unstructured, why string) (left string, err error) {
 	s.bridges.pass.Lock()
 	defer s.bridges.pass.Unlock()
 	current, err := s.bridgeOf(ctx, namespace, string(orig.GetUID()))
 	if err != nil || current == nil {
-		return err
+		return "", err
 	}
 	s.bridges.mu.Lock()
 	s.bridges.init()
@@ -736,10 +934,14 @@ func (s *Store) dropBridgeOf(ctx context.Context, namespace string, orig *unstru
 	s.bridges.mu.Unlock()
 	out := outcomeOf(current)
 	out.Reason = why
-	if !s.endBridge(ctx, current, out, why) {
-		return fmt.Errorf("the temporary policy %s could not be removed", current.GetName())
+	said, enforcing := s.endBridge(ctx, current, out, why)
+	if enforcing {
+		return "", errors.New(said)
 	}
-	return nil
+	if said != "" {
+		left = policyKey(namespace, current.GetName())
+	}
+	return left, nil
 }
 
 // ErrNotChanging is for a policy that is told to change at once and is not
@@ -781,8 +983,8 @@ func (s *Store) ApplyNow(ctx context.Context, name, namespace, by string) error 
 	s.bridges.mu.Lock()
 	delete(s.bridges.changing, policyKey(namespace, name))
 	s.bridges.mu.Unlock()
-	if !s.endBridge(ctx, bridge, out, "") {
-		return fmt.Errorf("the temporary policy %s could not be removed", bridge.GetName())
+	if left, enforcing := s.endBridge(ctx, bridge, out, ""); enforcing {
+		return errors.New(left)
 	}
 	return nil
 }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"math"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
@@ -14,9 +15,10 @@ const (
 	// What a change that could not be made ended with: nothing Sentinel was
 	// asked was wrong, and nothing was changed.
 	statusNotChanged = http.StatusFailedDependency
-	// A change that was made, and that no node has said it has: nobody waited
-	// for them, or none answered.
-	statusUnconfirmed = http.StatusMultiStatus
+	// A change that did not end as one should: it was made and no node has
+	// said it has it, or it was not followed to its end, or its temporary
+	// policy is still in the cluster.
+	statusIncomplete = http.StatusMultiStatus
 )
 
 // BridgeAudit writes how a change of a tracing policy ended. The request that
@@ -34,17 +36,22 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 			Namespace: o.Namespace,
 			Name:      o.Name,
 			Status:    http.StatusOK,
-			Reason:    o.Reason,
+			Reason:    sentences(o.Reason, o.Left),
 			ChangeID:  o.ID,
 		}
 		switch {
 		case o.Leftover:
 			e.User, e.Action, e.Verb = "sentinel", "Remove temporary policy", verbDelete
+			if o.Left != "" {
+				e.Status = statusIncomplete
+			}
+		case o.Lost && !o.Changed:
+			e.Status = statusIncomplete
 		case !o.Changed:
 			e.Status = statusNotChanged
 		default:
-			if len(o.Nodes) == 0 {
-				e.Status = statusUnconfirmed
+			if len(o.Nodes) == 0 || o.Left != "" {
+				e.Status = statusIncomplete
 			}
 			was, to := o.Was, o.To
 			e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
@@ -57,6 +64,17 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 		}
 		store.Record(e)
 	}
+}
+
+// sentences joins what an entry says of a change and of what is left of it.
+func sentences(reason, left string) string {
+	if reason == "" || left == "" {
+		return reason + left
+	}
+	if !strings.HasSuffix(reason, ".") {
+		reason += "."
+	}
+	return reason + " " + left
 }
 
 // BridgeAudited reports whether the log says how a change ended: one entry

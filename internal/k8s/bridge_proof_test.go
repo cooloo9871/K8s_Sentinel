@@ -67,7 +67,7 @@ func (s *sentinel) ordinary(name string) {
 		t.Errorf("%s cannot be opened: %v", name, err)
 	}
 	enforcing, _, _ := s.Enforcing(ctx)
-	if err := s.StopEnforcing(ctx); err != nil {
+	if _, err := s.StopEnforcing(ctx); err != nil {
 		t.Fatal(err)
 	}
 	if got := modeOf(s.c.get("shop", name)); got != "Monitoring" {
@@ -431,7 +431,7 @@ func TestSetAllToMonitoringIsNotUndoneByALookUnderWay(t *testing.T) {
 	if !has() {
 		t.Fatal("the bridge was never known loaded")
 	}
-	if err := s.StopEnforcing(context.Background()); err != nil {
+	if _, err := s.StopEnforcing(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	// The look goes on with the bridge it listed.
@@ -448,7 +448,7 @@ func TestTheBridgeIsLookedAtAgainBeforeThePolicyIsWritten(t *testing.T) {
 	s := c.sentinel()
 	s.begin("web-allow", "Protect", "alice")
 	bridge, orig := c.bridges()[0], c.get("shop", "web-allow")
-	if err := s.StopEnforcing(context.Background()); err != nil {
+	if _, err := s.StopEnforcing(context.Background()); err != nil {
 		t.Fatal(err)
 	}
 	if err := s.writeBridged(context.Background(), orig, &bridge); !k8serrors.IsNotFound(err) {
@@ -472,7 +472,7 @@ func TestSetAllToMonitoringWaitsForTheLookUnderWay(t *testing.T) {
 	s.begin("web-allow", "Protect", "alice")
 	s.bridges.pass.Lock()
 	done := make(chan error, 1)
-	go func() { done <- s.StopEnforcing(context.Background()) }()
+	go func() { _, err := s.StopEnforcing(context.Background()); done <- err }()
 	select {
 	case <-done:
 		s.bridges.pass.Unlock()
@@ -540,10 +540,13 @@ func TestTheOutcomeIsWrittenOnceAcrossARestart(t *testing.T) {
 	first := sentinel()
 	c.refuseDelete = errors.New("etcd is down")
 	first.begin("web-allow", "Protect", "alice")
+	// Nor written: as it is left by a Sentinel that is killed there.
+	c.refuseUpdate = errors.New("etcd is down")
 	first.until("the outcome is written", func() bool { return len(first.outcomes) > 0 })
 	if first.outcomes[0].Changed || first.outcomes[0].ID == "" {
 		t.Fatalf("outcome: %+v", first.outcomes[0])
 	}
+	c.refuseUpdate = nil
 	// The next Sentinel finds every agent willing.
 	c.agents["w1"].refuses = nil
 	c.agents["w1"].loaded = map[string]standInPolicy{}

@@ -971,7 +971,7 @@ func (s *Store) Delete(ctx context.Context, name, namespace string) error {
 		return fmt.Errorf("delete policy %q: not found", name)
 	}
 	if err == nil {
-		if err := s.dropBridgeOf(ctx, namespace, orig, "the policy was deleted"); err != nil {
+		if _, err := s.dropBridgeOf(ctx, namespace, orig, "the policy was deleted"); err != nil {
 			return fmt.Errorf("delete policy %q: %w", name, err)
 		}
 	}
@@ -1444,17 +1444,24 @@ func (s *Store) Enforcing(ctx context.Context) (enforcing, total int, err error)
 // having for all policies at once, for when enforcement is what is hurting.
 // The other direction is made one policy at a time, each after it has been
 // watched, and is not offered wholesale.
-func (s *Store) StopEnforcing(ctx context.Context) error {
+func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
 	records, err := s.List(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	// Every one of them, also after one that could not be switched: this is
+	// the switch for when enforcement is what is hurting.
+	var failed []error
 	for _, r := range records {
-		if err := s.setPolicyAction(ctx, r.Name, r.Namespace, policy.ActionPost); err != nil {
-			return fmt.Errorf("policy %q: %w", r.Name, err)
+		bridge, err := s.setPolicyAction(ctx, r.Name, r.Namespace, policy.ActionPost)
+		if err != nil {
+			failed = append(failed, fmt.Errorf("policy %q: %w", r.Name, err))
+		}
+		if bridge != "" {
+			left = append(left, strings.TrimPrefix(bridge, "/"))
 		}
 	}
-	return nil
+	return left, errors.Join(failed...)
 }
 
 // modeAction is the Tetragon action a mode applies.
@@ -1478,30 +1485,30 @@ var probeFields = []string{"kprobes", "tracepoints", "uprobes", "lsmhooks"}
 // every field it does not know about. A policy applied with kubectl carrying
 // tracepoints, enforcers, matchNamespaces, tags or message lost them, and
 // nothing said so until the policy stopped doing what it was written to do.
-func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action string) error {
+func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action string) (left string, err error) {
 	var ri dynamic.ResourceInterface = s.client.Resource(tracingPolicyGVR)
 	if namespace != "" {
 		ri = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(namespace)
 	}
 	obj, err := ri.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return "", err
 	}
 	// Written at once, whatever change is under way: this is the switch for
 	// when enforcement is what is hurting. A bridge to Protect would go on
 	// killing until the next look at it.
-	if err := s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring"); err != nil {
-		return err
+	if left, err = s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring"); err != nil {
+		return "", err
 	}
 	changed, held := rewriteActions(obj.Object, action)
 	if changed == 0 {
 		if held > 0 {
-			return ErrUnconditional
+			return left, ErrUnconditional
 		}
-		return nil // nothing to switch — leave the object untouched
+		return left, nil // nothing to switch — leave the object untouched
 	}
 	_, err = ri.Update(ctx, obj, metav1.UpdateOptions{})
-	return err
+	return left, err
 }
 
 // ErrUnconditional says a policy was asked to enforce and has nothing that can:
@@ -1738,7 +1745,8 @@ func detectMode(obj map[string]any) string {
 
 // SetPolicyMode updates the enforcement actions in a single policy.
 func (s *Store) SetPolicyMode(ctx context.Context, name, namespace, mode string) error {
-	return s.setPolicyAction(ctx, name, namespace, modeAction(mode))
+	_, err := s.setPolicyAction(ctx, name, namespace, modeAction(mode))
+	return err
 }
 
 // ListServicePodNames returns a map of "namespace/serviceName" → pod names

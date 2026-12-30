@@ -54,8 +54,8 @@ describe('what is shown of the log', () => {
     // Asked for and not yet so: how it ended is the next entry.
     expect(statusText(202)).toBe('Started')
     expect(statusText(424)).toBe('Not changed')
-    // Changed, and no node said so.
-    expect(statusText(207)).toBe('Unconfirmed')
+    // Changed, and not as a change should end: the entry says how.
+    expect(statusText(207)).toBe('Incomplete')
     expect(statusText(403)).toBe('Denied')
     expect(statusText(507)).toBe('Not recorded')
   })

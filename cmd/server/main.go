@@ -113,7 +113,7 @@ func main() {
 	// The proof of a temporary policy is made with a key that outlives this
 	// pod and is the same for every Sentinel of the install: the Secret the
 	// installers make. Without it, one of this pod's own.
-	store.SetBridgeKeys(auditWebhookTokenFile, bridgeKeyFile(data("bridge.key")))
+	store.SetBridgeKeys(bridgeKeyFiles(data)...)
 	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
@@ -335,6 +335,19 @@ func spaHandler(fsys http.FileSystem) http.Handler {
 		w.Header().Set("Cache-Control", cache)
 		fileServer.ServeHTTP(w, r)
 	}))
+}
+
+// bridgeKeySecretFile is the key of the Secret sentinel-bridge-key, as
+// deploy/sentinel.yaml mounts it: the key the proofs of temporary policies are
+// made with. A key of its own: the audit webhook's token is given to every
+// API server and sent in a URL.
+const bridgeKeySecretFile = "/etc/sentinel/bridge-key/key"
+
+// bridgeKeyFiles are the files the key is read from, the first that has one
+// being the one new proofs are made with: the Secret, and after it a file of
+// the data directory, for an install without the Secret.
+func bridgeKeyFiles(data func(string) string) []string {
+	return []string{bridgeKeySecretFile, bridgeKeyFile(data("bridge.key"))}
 }
 
 // bridgeKeyFile makes the file with this install's own key material for the
