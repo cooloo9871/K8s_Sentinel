@@ -127,8 +127,8 @@ transparency log, no certificate authority, no service of Sigstore's.
 
 | The image is in | Result |
 |---|---|
-| A registry inside your network, entered under **Vulnerabilities → Registries** | Checked, as anywhere |
-| A registry inside your network, not entered | Could not be checked. The reason names the registry, and the Images page links to where it is entered |
+| A registry inside your network, entered under **Vulnerabilities → Registries** | Checked, as anywhere. Entered with a login, it is asked only about what a node has pulled |
+| A registry inside your network, not entered | Could not be checked. The reason names the registry as the image does, and the Images page links to where it is entered (not for a name of the cluster's own) |
 | A public registry the cluster cannot reach | Could not be checked, with the reason (a timeout, a refused connection). It is never "not signed" |
 | A public registry reached through a proxy | Checked. Sentinel takes `HTTPS_PROXY` and `NO_PROXY` from its environment |
 
