@@ -241,10 +241,11 @@ func (u *unrecordedPeriods) list() []Unrecorded {
 	return out
 }
 
-// last is the node's latest period, if it has one.
+// last is the node's latest period of a second or more, if it has one: the
+// shorter ones are not shown.
 func (u *unrecordedPeriods) last(node string) *Unrecorded {
 	for _, p := range u.list() {
-		if p.Node == node {
+		if p.Node == node && (p.To == nil || p.To.Sub(p.From) >= time.Second) {
 			return &p
 		}
 	}

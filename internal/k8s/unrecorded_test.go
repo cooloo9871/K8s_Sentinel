@@ -186,3 +186,26 @@ func TestPeriodsAreBounded(t *testing.T) {
 		t.Errorf("the oldest kept = %+v, want the open period of the other node", last)
 	}
 }
+
+// Event Sources shows what Security Events has a row for: a period of under a
+// second is in neither.
+func TestTheLastPeriodIsOneOfASecondOrMore(t *testing.T) {
+	u, c := periodsAt("2026-12-29T08:00:00Z")
+	u.opened("w1", "a")
+	c.pass(time.Minute)
+	u.ended("w1", "a", c.now())
+	c.pass(5 * time.Second)
+	u.opened("w1", "b")
+	c.pass(time.Minute)
+	u.ended("w1", "b", c.now())
+	c.pass(50 * time.Millisecond)
+	u.opened("w1", "c")
+	if p := u.last("w1"); p == nil || p.To == nil || p.To.Sub(p.From) != 5*time.Second {
+		t.Errorf("w1 = %+v, want the period of 5 s", p)
+	}
+	c.pass(time.Minute)
+	u.ended("w1", "c", c.now())
+	if p := u.last("w1"); p == nil || p.To != nil {
+		t.Errorf("w1 = %+v, want the period that has not ended", p)
+	}
+}
