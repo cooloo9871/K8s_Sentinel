@@ -4,6 +4,7 @@ import (
 	"crypto/ecdsa"
 	"crypto/elliptic"
 	"crypto/rand"
+	"crypto/rsa"
 	"crypto/x509"
 	"encoding/json"
 	"encoding/pem"
@@ -14,11 +15,14 @@ import (
 	"testing"
 
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	k8stesting "k8s.io/client-go/testing"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
+	"github.com/cooloo9871/K8s_Sentinel/internal/imagesig"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -309,5 +313,122 @@ func TestALimitedAccountsSignedImages(t *testing.T) {
 	}
 	if code, _ := send("viewer", http.MethodGet, policies, ""); code != http.StatusOK {
 		t.Errorf("a viewer lists policies: %d", code)
+	}
+}
+
+// What the cluster would store and nothing could use is refused with the
+// reason: a pattern that matches more than it says, a key too short to
+// trust, a selector no one can read.
+func TestSignedImagesTakeOnlyWhatCanBeUsed(t *testing.T) {
+	s := newAuditServer(t)
+	public, _, _ := keyPair(t)
+	policies, bindings := "/api/signed-images/policies", "/api/signed-images/bindings"
+	withImage := func(name, pattern string) map[string]string {
+		quoted, _ := json.Marshal(pattern)
+		return rawYAML(strings.Replace(imagePolicyYAML(name, "release", public), "registry.example.com/shop/*", string(quoted), 1))
+	}
+
+	for i, pattern := range []string{"*", "nginx", "registry.example.com/team/app", "registry.example.com:5000/team/*", "registry.example.com/*"} {
+		if w, _ := s.as("root", http.MethodPost, policies, withImage("ok-"+string(rune('a'+i)), pattern)); w.Code != http.StatusOK {
+			t.Errorf("%q: %d %s", pattern, w.Code, w.Body)
+		}
+	}
+	for _, pattern := range []string{
+		"registry.example.com/team*", "harbor.example.com*", "**", "*/*", "r/x,y", "r/x\ry", "r/x\u00a0y",
+		"nginx:1.27", "registry.example.com/app@sha256:" + strings.Repeat("a", 64), "Registry.example.com/app", " ",
+	} {
+		w, _ := s.as("root", http.MethodPost, policies, withImage("bad", pattern))
+		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "spec.images[0]: "+imagesig.PatternRule) {
+			t.Errorf("%q: %d %s", pattern, w.Code, w.Body)
+		}
+	}
+	if w, _ := s.as("root", http.MethodPost, policies, withImage("bad", "registry.example.com")); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "write registry.example.com/*") {
+		t.Errorf("a host alone: %d %s", w.Code, w.Body)
+	}
+
+	short, _ := rsa.GenerateKey(rand.Reader, 1024)
+	shortDER, _ := x509.MarshalPKIXPublicKey(&short.PublicKey)
+	shortPEM := string(pem.EncodeToMemory(&pem.Block{Type: "PUBLIC KEY", Bytes: shortDER}))
+	if w, _ := s.as("root", http.MethodPost, policies, rawYAML(imagePolicyYAML("bad", "release", shortPEM))); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `Key "release" is an RSA key of 1024 bits; 2048 or more are needed.`) {
+		t.Errorf("a short RSA key: %d %s", w.Code, w.Body)
+	}
+	if w, _ := s.as("root", http.MethodPost, policies, rawYAML(imagePolicyYAML("bad", "release-2026", public, "release-2027", public))); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `Keys "release-2026" and "release-2027" are the same key.`) {
+		t.Errorf("one key under two names: %d %s", w.Code, w.Body)
+	}
+
+	selector := func(expressions string) map[string]string {
+		return rawYAML(imageBindingYAML("b", "ok-a", "  matchResources:\n    namespaceSelector:\n"+expressions))
+	}
+	for name, sel := range map[string]string{
+		"In without values":     "      matchExpressions:\n        - key: kubernetes.io/metadata.name\n          operator: In\n          values: []\n",
+		"an empty key":          "      matchExpressions:\n        - key: ''\n          operator: In\n          values: [shop]\n",
+		"Exists with values":    "      matchExpressions:\n        - key: team\n          operator: Exists\n          values: [a]\n",
+		"an unknown operator":   "      matchExpressions:\n        - key: team\n          operator: Matches\n          values: [a]\n",
+		"a label no one has":    "      matchLabels:\n        'not a label': x\n",
+		"a value no label has":  "      matchLabels:\n        team: 'a b'\n",
+		"a field of its own":    "      matchNames: [shop]\n",
+		"not a selector at all": "      - shop\n",
+	} {
+		if w, _ := s.as("root", http.MethodPost, bindings, selector(sel)); w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "spec.matchResources.namespaceSelector") {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+	if list := s.get(bindings); strings.TrimSpace(list) != "[]" {
+		t.Errorf("a binding was stored: %s", list)
+	}
+	for name, sel := range map[string]string{
+		"In":      "      matchExpressions:\n        - key: kubernetes.io/metadata.name\n          operator: In\n          values: [shop]\n",
+		"Exists":  "      matchExpressions:\n        - key: team\n          operator: Exists\n",
+		"labels":  "      matchLabels:\n        team: a\n        example.com/tier: ''\n",
+		"nothing": "      {}\n",
+	} {
+		if w, _ := s.as("root", http.MethodPut, bindings+"/b", selector(sel)); w.Code != http.StatusOK {
+			t.Errorf("%s: %d %s", name, w.Code, w.Body)
+		}
+	}
+}
+
+// One that is in the cluster all the same, written before these rules or
+// with them taken out, is for no namespace, and the list says so.
+func TestABindingWhoseSelectorCannotBeReadIsForNoNamespace(t *testing.T) {
+	s := newAuditServer(t)
+	gvr := schema.GroupVersionResource{Group: "sentinel.io", Version: "v1", Resource: "imagesignaturepolicybindings"}
+	for name, selector := range map[string]any{
+		"readable":   map[string]any{"matchLabels": map[string]any{"team": "a"}},
+		"unreadable": map[string]any{"matchExpressions": []any{map[string]any{"key": "team", "operator": "In", "values": []any{}}}},
+	} {
+		obj := &unstructured.Unstructured{Object: map[string]any{
+			"apiVersion": "sentinel.io/v1", "kind": "ImageSignaturePolicyBinding", "metadata": map[string]any{"name": name},
+			"spec": map[string]any{"policyName": "p", "matchResources": map[string]any{"namespaceSelector": selector}},
+		}}
+		if _, err := s.dyn.Resource(gvr).Create(t.Context(), obj, metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var list []k8s.ImageSignatureBindingRecord
+	if err := json.Unmarshal([]byte(s.get("/api/signed-images/bindings")), &list); err != nil || len(list) != 2 {
+		t.Fatalf("%v %v", list, err)
+	}
+	for _, b := range list {
+		if unreadable := b.Name == "unreadable"; unreadable != strings.HasPrefix(b.Problem, "The binding is for no namespace: spec.matchResources.namespaceSelector") {
+			t.Errorf("%s: problem %q", b.Name, b.Problem)
+		}
+	}
+}
+
+// With the kinds missing, an account limited to namespaces is told what to
+// apply as everyone else is, not that the object is not its own.
+func TestALimitedAccountOnAClusterWithoutTheKinds(t *testing.T) {
+	s := newAuditServer(t)
+	if err := s.users.Create("team-a", "longenough", auth.RoleAdmin, []string{"team-a"}); err != nil {
+		t.Fatal(err)
+	}
+	refusal := k8serrors.NewForbidden(schema.GroupResource{Group: "sentinel.io", Resource: "imagesignaturepolicies"}, "", nil)
+	s.dyn.PrependReactor("*", "imagesignaturepolicies", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, refusal })
+	s.dyn.PrependReactor("*", "imagesignaturepolicybindings", func(k8stesting.Action) (bool, runtime.Object, error) { return true, nil, refusal })
+	for _, path := range []string{"/api/signed-images/policies/p", "/api/signed-images/bindings/b"} {
+		if w, _ := s.as("team-a", http.MethodDelete, path, nil); w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), "kubectl apply -f deploy/sentinel.yaml") {
+			t.Errorf("DELETE %s = %d %s", path, w.Code, w.Body)
+		}
 	}
 }

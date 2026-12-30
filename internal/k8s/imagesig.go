@@ -2,22 +2,18 @@ package k8s
 
 import (
 	"context"
-	"crypto/ecdsa"
-	"crypto/ed25519"
-	"crypto/rsa"
-	"crypto/sha256"
-	"crypto/x509"
-	"encoding/hex"
 	"encoding/json"
-	"encoding/pem"
 	"errors"
 	"fmt"
 	"strings"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/imagesig"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"sigs.k8s.io/yaml"
 )
@@ -80,6 +76,36 @@ type ImageSignatureBindingRecord struct {
 	CreatedAt  string   `json:"createdAt"`
 	RawYAML    string   `json:"rawYaml"`
 	Namespaces []string `json:"namespaces"`
+	// Problem says why the binding is for no namespace: its selector cannot
+	// be read. Empty for a binding that can.
+	Problem string `json:"problem,omitempty"`
+}
+
+// ImageSignatureNamespaceSelector reads which namespaces a binding is for. A
+// binding without a selector is for every namespace.
+//
+// One whose selector cannot be read is for no namespace at all, and says so
+// wherever it is listed: a rule that applies somewhere its author did not
+// write is worse than one that visibly applies nowhere. The resource kind and
+// Sentinel both refuse such a selector, so this is a binding from before
+// those rules, or one written with the rules taken out.
+func ImageSignatureNamespaceSelector(binding map[string]any) (labels.Selector, error) {
+	raw, found, err := unstructured.NestedMap(binding, "spec", "matchResources", "namespaceSelector")
+	if err != nil {
+		return labels.Nothing(), errors.New("spec.matchResources.namespaceSelector is not a label selector")
+	}
+	if !found {
+		return labels.Everything(), nil
+	}
+	var sel metav1.LabelSelector
+	if err := runtime.DefaultUnstructuredConverter.FromUnstructuredWithValidation(raw, &sel, true); err != nil {
+		return labels.Nothing(), errors.New("spec.matchResources.namespaceSelector is not a label selector")
+	}
+	out, err := metav1.LabelSelectorAsSelector(&sel)
+	if err != nil {
+		return labels.Nothing(), fmt.Errorf("spec.matchResources.namespaceSelector: %v", err)
+	}
+	return out, nil
 }
 
 // PublicKeyFingerprint checks that a text is one PEM public key and nothing
@@ -88,24 +114,8 @@ type ImageSignatureBindingRecord struct {
 //
 // The error never repeats the text: what was pasted may be a private key.
 func PublicKeyFingerprint(text string) (string, error) {
-	if strings.Contains(text, "PRIVATE KEY") {
-		return "", errors.New("is a private key. Paste the public key (cosign.pub); a private key is never needed here")
-	}
-	block, rest := pem.Decode([]byte(strings.TrimSpace(text)))
-	if block == nil || block.Type != "PUBLIC KEY" || len(strings.TrimSpace(string(rest))) > 0 {
-		return "", errors.New("must be one PEM public key, from -----BEGIN PUBLIC KEY----- to -----END PUBLIC KEY-----")
-	}
-	key, err := x509.ParsePKIXPublicKey(block.Bytes)
-	if err != nil {
-		return "", errors.New("is not a public key that can be read")
-	}
-	switch key.(type) {
-	case *ecdsa.PublicKey, *rsa.PublicKey, ed25519.PublicKey:
-	default:
-		return "", errors.New("must be an ECDSA, RSA or Ed25519 key")
-	}
-	sum := sha256.Sum256(block.Bytes)
-	return "SHA256:" + hex.EncodeToString(sum[:]), nil
+	k, err := imagesig.ParseKey("", text)
+	return k.Fingerprint, err
 }
 
 // ImageSignatureAuditView is a policy as the Audit Log keeps it: each key by
@@ -261,5 +271,8 @@ func toImageSignatureBindingRecord(item unstructured.Unstructured) ImageSignatur
 		held, _ = PinnedNamespaces(&item)
 	}
 	rec.Namespaces = nonNilStrings(held)
+	if _, err := ImageSignatureNamespaceSelector(item.Object); err != nil {
+		rec.Problem = "The binding is for no namespace: " + err.Error()
+	}
 	return rec
 }

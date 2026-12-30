@@ -92,7 +92,7 @@ echo "  - K8s Sentinel and the namespace $SENTINEL_NS, with its settings, accoun
 echo "  - Trivy Operator and its Trivy server"
 $KEEP_TETRAGON || echo "  - Tetragon in $TETRAGON_NS"
 if $PURGE; then
-  echo "  - the policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs"
+  echo "  - the policies made or edited in Sentinel, every Signed Images policy, every vulnerability report, and the Tetragon, Trivy and Sentinel CRDs"
 else
   echo "Policies, vulnerability reports and CRDs are kept (--purge removes them)."
 fi

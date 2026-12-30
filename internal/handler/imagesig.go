@@ -12,6 +12,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/imagesig"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
@@ -77,15 +78,15 @@ func checkImagePolicy(rawYAML string) (*unstructured.Unstructured, error) {
 	}
 	for i, v := range images {
 		image, _ := v.(string)
-		if image == "" || strings.ContainsAny(image, " \t\n") || strings.Contains(image, "://") {
-			return nil, refuse(http.StatusBadRequest, "spec.images[%d]: an image is written as in a Pod, without a scheme or spaces; * stands for any part", i)
+		if _, err := imagesig.ParsePattern(image); err != nil {
+			return nil, refuse(http.StatusBadRequest, "spec.images[%d]: %v", i, err)
 		}
 	}
 	keys, _ := spec["keys"].([]any)
 	if len(keys) == 0 {
 		return nil, refuse(http.StatusBadRequest, "spec.keys: give at least one public key")
 	}
-	names := map[string]bool{}
+	names, fingerprints := map[string]bool{}, map[string]string{}
 	for i, v := range keys {
 		key, _ := v.(map[string]any)
 		if err := onlyFields(key, fmt.Sprintf("spec.keys[%d]", i), "name", "publicKey"); err != nil {
@@ -100,9 +101,14 @@ func checkImagePolicy(rawYAML string) (*unstructured.Unstructured, error) {
 		}
 		names[name] = true
 		text, _ := key["publicKey"].(string)
-		if _, err := k8s.PublicKeyFingerprint(text); err != nil {
+		fp, err := k8s.PublicKeyFingerprint(text)
+		if err != nil {
 			return nil, refuse(http.StatusBadRequest, "Key %q %v.", name, err)
 		}
+		if other, twice := fingerprints[fp]; twice {
+			return nil, refuse(http.StatusBadRequest, "Keys %q and %q are the same key.", other, name)
+		}
+		fingerprints[fp] = name
 	}
 	return obj, nil
 }
@@ -121,6 +127,10 @@ func checkImageBinding(rawYAML string) (*unstructured.Unstructured, error) {
 	match, _ := spec["matchResources"].(map[string]any)
 	if err := onlyFields(match, "spec.matchResources", "namespaceSelector"); err != nil {
 		return nil, err
+	}
+	// What the cluster would store and nothing could read afterwards.
+	if _, err := k8s.ImageSignatureNamespaceSelector(obj.Object); err != nil {
+		return nil, refuse(http.StatusBadRequest, "%v", err)
 	}
 	return obj, nil
 }
@@ -304,7 +314,12 @@ func deleteImagePolicy(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := chi.URLParam(r, "name")
 		if sc := scopeOf(r); !sc.cluster() {
-			if rec, err := store.GetImageSignaturePolicy(r.Context(), name); err != nil || !sc.manages(rec.Namespaces) {
+			rec, err := store.GetImageSignaturePolicy(r.Context(), name)
+			if errors.Is(err, k8s.ErrImageSignatureKinds) {
+				imageSigFailed(w, err, http.StatusInternalServerError)
+				return
+			}
+			if err != nil || !sc.manages(rec.Namespaces) {
 				http.Error(w, fmt.Sprintf("Signed Images policy %q is not this account's to delete", name), http.StatusForbidden)
 				return
 			}
@@ -387,7 +402,12 @@ func deleteImageBinding(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		name := chi.URLParam(r, "name")
 		if sc := scopeOf(r); !sc.cluster() {
-			if rec, err := store.GetImageSignatureBinding(r.Context(), name); err != nil || !sc.manages(rec.Namespaces) {
+			rec, err := store.GetImageSignatureBinding(r.Context(), name)
+			if errors.Is(err, k8s.ErrImageSignatureKinds) {
+				imageSigFailed(w, err, http.StatusInternalServerError)
+				return
+			}
+			if err != nil || !sc.manages(rec.Namespaces) {
 				http.Error(w, fmt.Sprintf("binding %q is not this account's to delete", name), http.StatusForbidden)
 				return
 			}
