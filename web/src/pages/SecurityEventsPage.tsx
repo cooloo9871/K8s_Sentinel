@@ -357,10 +357,13 @@ export function SecurityEventsPage() {
                       <TableRow key={label} className="hover:bg-transparent">
                         <TableCell
                           colSpan={7}
-                          className="h-10 text-center text-[13px] text-muted-foreground"
+                          className="h-10 p-0 text-[13px] text-muted-foreground"
                           style={{ background: 'repeating-linear-gradient(135deg, #fafafa 0 8px, #f3f3f3 8px 16px)' }}
                         >
-                          {label}
+                          {/* In the middle of what is visible, as the detail
+                              of an event is: the table scrolls sideways on a
+                              narrow window. */}
+                          <div className="sticky left-0 w-[100cqw] px-4 text-center whitespace-normal">{label}</div>
                         </TableCell>
                       </TableRow>
                     )
