@@ -5,7 +5,7 @@ import type { PolicyRecord } from '../api/types'
 
 // The server: what the list answers with, read by read. The last answer is
 // repeated. Every read is counted.
-const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '', applied: [] as string[], held: '' }))
+const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '', applied: [] as string[], held: '', stops: [] as unknown[], stopped: 0 }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -24,6 +24,15 @@ vi.mock('../api/client', async (actual) => ({
       server.applied.push(`${namespace}/${name}`)
     },
     setMode: async () => { if (server.refuse) throw { response: { data: { error: server.refuse } } } },
+  },
+  // Set all to Monitoring, answer by answer: what is thrown is thrown.
+  modeApi: {
+    stop: async () => {
+      const answer = server.stops[Math.min(server.stopped, server.stops.length - 1)]
+      server.stopped++
+      if (!(answer as { left?: string[] }).left) throw answer
+      return answer
+    },
   },
 }))
 vi.mock('../layout/AuthContext', () => ({ useAuth: () => ({ can: () => true, limited: false }) }))
@@ -56,6 +65,8 @@ beforeEach(() => {
   server.refuse = ''
   server.applied = []
   server.held = ''
+  server.stops = []
+  server.stopped = 0
   toast.error.mockClear()
   toast.success.mockClear()
 })
@@ -332,5 +343,41 @@ describe('a policy that the cluster keeps', () => {
     await pass(0)
     expect(toast.success).not.toHaveBeenCalled()
     expect(toast.error).toHaveBeenCalledWith('block-shells is not deleted yet: held by the finalizer example.com/hold')
+  })
+})
+
+describe('Set all to Monitoring', () => {
+  const press = async () => {
+    server.answers = [[policy({ mode: 'Protect' })], [policy()]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Set all to Monitoring' }))
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Set all to Monitoring' }).pop()!) })
+  }
+
+  // A proxy that cuts the request, a connection lost: the switch goes on in
+  // Sentinel, and the page asks until Sentinel says how it ended.
+  it('says how it ended when the answer did not arrive', async () => {
+    server.stops = [{ response: { status: 504, data: '<html>' } }, new Error('Network Error'), { left: [] }]
+    await press()
+    expect(server.stopped).toBe(1)
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Setting all to Monitoring…' })).toHaveProperty('disabled', true)
+    await pass(3000)
+    expect(server.stopped).toBe(2)
+    expect(toast.error).not.toHaveBeenCalled()
+    await pass(3000)
+    expect(server.stopped).toBe(3)
+    expect(toast.success).toHaveBeenCalledWith('All policies set to Monitoring')
+    expect(toast.error).not.toHaveBeenCalled()
+    await pass(60_000)
+    expect(server.stopped).toBe(3)
+  })
+
+  it('says what Sentinel refused at once', async () => {
+    server.stops = [{ response: { status: 500, data: { error: 'Not every policy was set to Monitoring. Still in Protect: shop/a.' } } }]
+    await press()
+    expect(toast.error).toHaveBeenCalledWith('Not every policy was set to Monitoring. Still in Protect: shop/a.')
+    await pass(60_000)
+    expect(server.stopped).toBe(1)
   })
 })

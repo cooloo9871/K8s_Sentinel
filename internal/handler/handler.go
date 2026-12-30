@@ -55,6 +55,9 @@ type Config struct {
 	// neither the endpoint takes nothing.
 	AuditWebhookToken     string
 	AuditWebhookTokenFile string
+	// The file that says a Set all to Monitoring is under way: see
+	// FinishSetAll. Left out, none is kept.
+	SetAllMark string
 	// Where the audit webhook says what it received and refused. Left out, it
 	// is the store's.
 	Ingestion *k8s.IngestionHealth
@@ -158,7 +161,7 @@ func New(cfg Config) http.Handler {
 				})
 				r.Group(func(r chi.Router) {
 					r.Use(clusterWide, logGate)
-					r.Put("/api/mode", setMode(cfg.Store))
+					r.Put("/api/mode", setMode(cfg.Store, cfg.SetAllMark))
 				})
 			})
 		})

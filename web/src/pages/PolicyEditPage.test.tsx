@@ -60,13 +60,13 @@ afterEach(cleanup)
 
 describe('an editor that was opened before someone else changed the policy', () => {
   it('says which version it read, and keeps the text when the server refuses it', async () => {
-    server.refuse = 'the policy was changed since it was opened; open it again'
+    server.refuse = 'The policy was changed since it was opened. Open it again.'
     await open()
     const mine = manifest.replace('spec: {}', 'spec: {mine: true}')
     fireEvent.change(screen.getByLabelText('manifest'), { target: { value: mine } })
     await act(async () => { fireEvent.click(screen.getByRole('button', { name: 'Apply' })) })
     expect(server.sent).toEqual([{ source: 'yaml', rawYaml: mine, resourceVersion: '7' }])
-    expect(toast.error).toHaveBeenCalledWith('the policy was changed since it was opened; open it again')
+    expect(toast.error).toHaveBeenCalledWith('The policy was changed since it was opened. Open it again.')
     expect(toast.success).not.toHaveBeenCalled()
     expect(screen.queryByText('the list')).toBeNull()
     expect(screen.getByLabelText('manifest')).toHaveValue(mine)

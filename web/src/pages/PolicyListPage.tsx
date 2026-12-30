@@ -32,6 +32,9 @@ import type { PolicyRecord } from '../api/types'
 const READ_AGAIN = [5, 3, 4, 6, 8, 10, 15, 20, 30, 30, 30, 60, 60].map(s => s * 1000)
 // While a policy is being changed, which is seconds, every second.
 const READ_CHANGING = 1000
+// Set all to Monitoring with no answer: asked again this often, for this long.
+const STOP_AGAIN = 3000
+const STOP_FOR = 10 * 60_000
 const changing = (list: PolicyRecord[]) => list.some(p => p.change)
 
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
@@ -59,6 +62,7 @@ export function PolicyListPage() {
   } | null>(null)
 
   const [modeModal, setModeModal] = useState(false)
+  const [stopping, setStopping] = useState(false)
 
   // Image Lockdown
   const [lockOpen, setLockOpen] = useState(false)
@@ -154,15 +158,28 @@ export function PolicyListPage() {
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
 
+  // The switch is carried out on the server whether or not its answer arrives.
+  // When none does (a proxy that cut the request, a connection lost), asking
+  // again joins the one under way and is answered when that is done.
   const handleStopEnforcing = async () => {
-    try {
-      const { left } = await modeApi.stop()
-      if (left?.length) toast.error(`All policies set to Monitoring. Could not be removed: ${left.join(', ')}`)
-      else toast.success('All policies set to Monitoring')
-    } catch (e) {
-      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
-      toast.error(msg || 'Failed to set all policies to Monitoring')
+    setStopping(true)
+    for (const until = Date.now() + STOP_FOR; ;) {
+      try {
+        const { left: kept } = await modeApi.stop()
+        if (kept?.length) toast.error(`All policies set to Monitoring. Could not be removed: ${kept.join(', ')}`)
+        else toast.success('All policies set to Monitoring')
+        break
+      } catch (e) {
+        const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+        if (!msg && Date.now() < until && !left.current) {
+          await new Promise(r => setTimeout(r, STOP_AGAIN))
+          continue
+        }
+        toast.error(msg || 'Failed to set all policies to Monitoring')
+        break
+      }
     }
+    setStopping(false)
     fetchPolicies(false, true)
   }
 
@@ -237,8 +254,8 @@ export function PolicyListPage() {
             Refresh
           </Button>
           {isAdmin && !limited && enforcing > 0 && (
-            <Button variant="outline" size="sm" onClick={() => setModeModal(true)}>
-              Set all to Monitoring
+            <Button variant="outline" size="sm" onClick={() => setModeModal(true)} disabled={stopping}>
+              {stopping ? 'Setting all to Monitoring…' : 'Set all to Monitoring'}
             </Button>
           )}
           {isAdmin && (

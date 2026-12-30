@@ -55,12 +55,14 @@ func TestSetAllSaysWhatAChangeLeftInProtectWhileItRan(t *testing.T) {
 	c.frozen()
 	name := c.bridges()[0].GetName()
 	// The change ends between Set all's reading of the list and its writes.
-	records, err := s.List(context.Background())
+	items, err := s.listAll(context.Background())
 	if err != nil {
 		t.Fatal(err)
 	}
 	s.until("the change ended", func() bool { s.mu.Lock(); defer s.mu.Unlock(); return len(s.outcomes) > 0 })
-	_, err = s.stopEnforcing(context.Background(), records)
+	s.bridges.pass.Lock()
+	_, err = s.stopEnforcing(context.Background(), items)
+	s.bridges.pass.Unlock()
 	if r := row(t, s, name); r == nil || r.Mode != "Protect" {
 		t.Fatalf("the temporary policy that is left: %+v", r)
 	}

@@ -12,6 +12,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
@@ -155,7 +156,10 @@ type bridges struct {
 	// Held for a look at every bridge, and to start a change: one started
 	// while the bridges are being looked at is not lost from what is known.
 	pass sync.Mutex
-	mu   sync.Mutex
+	// Set all to Monitoring is waiting for pass: the look that has it takes
+	// no further change a step on.
+	urgent atomic.Int32
+	mu     sync.Mutex
 	// By "namespace/name" of the policy being changed.
 	changing map[string]*bridgeState
 	// The last change of a policy that was not made.
@@ -646,6 +650,17 @@ func offerOf(rec PolicyRecord, bridge *unstructured.Unstructured) *PolicyOffer {
 	}
 	offer := &PolicyOffer{By: ann[annotationBridgeBy]}
 	offer.Changes, offer.More = audit.Diff(audit.Manifest(rec.RawYAML), audit.Manifest(asked.RawYAML), nil)
+	// A switch of the mode in the page's words, not as each action it rewrites.
+	if was, to := rec.Mode, asked.Mode; was != to {
+		changes := []audit.Change{{Path: "mode", Before: &was, After: &to}}
+		for _, c := range offer.Changes {
+			if !strings.HasSuffix(c.Path, ".action") || c.Before == nil || c.After == nil ||
+				modeAction(was) != *c.Before || modeAction(to) != *c.After {
+				changes = append(changes, c)
+			}
+		}
+		offer.Changes = changes
+	}
 	return offer
 }
 
@@ -791,12 +806,22 @@ func (s *Store) passBridges(ctx context.Context) int {
 	left := 0
 	changing := make(map[string]*bridgeState, len(list))
 	for i := range list {
+		key := policyKey(list[i].GetNamespace(), list[i].GetAnnotations()[annotationBridgeFor])
+		if b.urgent.Load() > 0 {
+			left++
+			b.mu.Lock()
+			if st := b.changing[key]; st != nil {
+				changing[key] = st
+			}
+			b.mu.Unlock()
+			continue
+		}
 		st, gone := s.passBridge(ctx, &list[i])
 		if !gone {
 			left++
 		}
 		if st != nil {
-			changing[policyKey(list[i].GetNamespace(), list[i].GetAnnotations()[annotationBridgeFor])] = st
+			changing[key] = st
 		}
 	}
 	b.mu.Lock()
@@ -1195,6 +1220,12 @@ func (s *Store) dropBridgeOf(ctx context.Context, namespace string, orig *unstru
 	if err != nil || current == nil {
 		return "", err
 	}
+	return s.dropBridge(ctx, namespace, orig, current, why)
+}
+
+// dropBridge is dropBridgeOf for a bridge that was read, by a caller that
+// holds bridges.pass.
+func (s *Store) dropBridge(ctx context.Context, namespace string, orig, current *unstructured.Unstructured, why string) (left string, err error) {
 	s.bridges.mu.Lock()
 	s.bridges.init()
 	delete(s.bridges.changing, policyKey(namespace, orig.GetName()))

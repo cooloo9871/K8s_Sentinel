@@ -8,6 +8,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -943,7 +944,7 @@ func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy, r
 
 // ErrStale is for a manifest that was read before the policy was last
 // changed: applying it would put what was read then over that change.
-var ErrStale = errors.New("the policy was changed since it was opened; open it again")
+var ErrStale = errors.New("The policy was changed since it was opened. Open it again.")
 
 // ApplyRaw applies a raw YAML string to the cluster, detecting scope from the namespace field.
 func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy, read string) (changing bool, err error) {
@@ -1460,27 +1461,96 @@ func (s *Store) Enforcing(ctx context.Context) (enforcing, total int, err error)
 // The other direction is made one policy at a time, each after it has been
 // watched, and is not offered wholesale.
 func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
-	records, err := s.List(ctx)
+	// No change takes a step while this runs: the look that is under way
+	// leaves the rest of its changes be (see passBridges), and each of them is
+	// ended here.
+	s.bridges.urgent.Add(1)
+	s.bridges.pass.Lock()
+	s.bridges.urgent.Add(-1)
+	defer s.bridges.pass.Unlock()
+	items, err := s.listAll(ctx)
 	if err != nil {
 		return nil, err
 	}
-	return s.stopEnforcing(ctx, records)
+	return s.stopEnforcing(ctx, items)
 }
 
-// stopEnforcing sets the listed policies to Monitoring.
-func (s *Store) stopEnforcing(ctx context.Context, records []PolicyRecord) (left []string, err error) {
-	// Every one of them, also after one that could not be switched: this is
-	// the switch for when enforcement is what is hurting.
-	var failed []error
-	for _, r := range records {
-		bridge, err := s.setPolicyAction(ctx, r.Name, r.Namespace, policy.ActionPost)
-		if err != nil {
-			failed = append(failed, fmt.Errorf("policy %q: %w", r.Name, err))
-		}
-		if bridge != "" {
-			left = append(left, strings.TrimPrefix(bridge, "/"))
+// listAll reads every tracing policy of both kinds as the cluster has it,
+// the bridges among them.
+func (s *Store) listAll(ctx context.Context) ([]unstructured.Unstructured, error) {
+	cluster, err := s.client.Resource(tracingPolicyGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list TracingPolicy: %w", err)
+	}
+	namespaced, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("").List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("list TracingPolicyNamespaced: %w", err)
+	}
+	return append(cluster.Items, namespaced.Items...), nil
+}
+
+// How many policies Set all to Monitoring switches side by side. The client's
+// own limit of requests a second is over all of them.
+var setAllAtOnce = 4
+
+// stopEnforcing sets the policies among items to Monitoring: those that
+// enforce, and those with a change under way, which is ended. A policy in
+// Monitoring with no change under way costs no request. The caller holds
+// bridges.pass.
+func (s *Store) stopEnforcing(ctx context.Context, items []unstructured.Unstructured) (left []string, err error) {
+	bridges := map[string]*unstructured.Unstructured{}
+	for i := range items {
+		if b := &items[i]; s.isBridge(b) {
+			bridges[b.GetNamespace()+"/"+b.GetAnnotations()[annotationBridgeForUID]] = b
 		}
 	}
+	type one struct{ obj, bridge *unstructured.Unstructured }
+	var first, then []one
+	for i := range items {
+		obj := &items[i]
+		if obj.GetName() == hostConnPolicyName && obj.GetNamespace() == "" || s.isBridge(obj) {
+			continue
+		}
+		o := one{obj, bridges[obj.GetNamespace()+"/"+string(obj.GetUID())]}
+		switch {
+		case enforces(obj) || o.bridge != nil && enforces(o.bridge):
+			first = append(first, o)
+		case o.bridge != nil:
+			then = append(then, o)
+		}
+	}
+	// Every one of them, also after one that could not be switched: this is
+	// the switch for when enforcement is what is hurting. What enforces goes
+	// first.
+	var (
+		mu     sync.Mutex
+		failed []error
+		wg     sync.WaitGroup
+	)
+	todo := make(chan one)
+	for range setAllAtOnce {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for o := range todo {
+				bridge, err := s.stopOne(ctx, o.obj, o.bridge)
+				mu.Lock()
+				if err != nil {
+					failed = append(failed, fmt.Errorf("policy %q: %w", o.obj.GetName(), err))
+				}
+				if bridge != "" {
+					left = append(left, strings.TrimPrefix(bridge, "/"))
+				}
+				mu.Unlock()
+			}
+		}()
+	}
+	for _, o := range append(first, then...) {
+		todo <- o
+	}
+	close(todo)
+	wg.Wait()
+	sort.Strings(left)
 	// What the cluster said is for the log. The answer is what is still in
 	// force, by name: read again every time and with no look at the bridges
 	// under way, since a change that ended meanwhile can have left its
@@ -1488,9 +1558,7 @@ func (s *Store) stopEnforcing(ctx context.Context, records []PolicyRecord) (left
 	if len(failed) > 0 {
 		log.Printf("set all to Monitoring: %v", errors.Join(failed...))
 	}
-	s.bridges.pass.Lock()
-	records, err = s.List(ctx)
-	s.bridges.pass.Unlock()
+	records, err := s.List(ctx)
 	if err != nil {
 		return left, errors.Join(append(failed, err)...)
 	}
@@ -1504,6 +1572,42 @@ func (s *Store) stopEnforcing(ctx context.Context, records []PolicyRecord) (left
 		return left, nil
 	}
 	return left, &ErrStillEnforcing{Names: still}
+}
+
+// enforces reports whether a policy has an action a switch to Monitoring
+// would rewrite.
+func enforces(obj *unstructured.Unstructured) bool {
+	changed, _ := rewriteActions(obj.DeepCopy().Object, policy.ActionPost)
+	return changed > 0
+}
+
+// stopOne sets one policy to Monitoring, as it was listed, and ends its change
+// (left is the bridge when it stays in the cluster, in Monitoring).
+func (s *Store) stopOne(ctx context.Context, obj, bridge *unstructured.Unstructured) (left string, err error) {
+	ri := s.policies(obj.GetNamespace())
+	var stays error
+	// Written at once, whatever change is under way. A bridge that will not
+	// go is said, and the policy is switched all the same.
+	listed := bridge == nil
+	if bridge != nil {
+		left, stays = s.dropBridge(ctx, obj.GetNamespace(), obj, bridge, "ended by Set all to Monitoring")
+	}
+	for try := 0; ; try++ {
+		// As it is now: the end of its change may have been written on it,
+		// and the list it came from is a moment old.
+		if !listed {
+			if obj, err = ri.Get(ctx, obj.GetName(), metav1.GetOptions{}); err != nil {
+				return left, errors.Join(stays, err)
+			}
+		}
+		listed = false
+		if changed, _ := rewriteActions(obj.Object, policy.ActionPost); changed == 0 {
+			return left, stays
+		}
+		if _, err = ri.Update(ctx, obj, metav1.UpdateOptions{}); !k8serrors.IsConflict(err) || try == 3 {
+			return left, errors.Join(stays, err)
+		}
+	}
 }
 
 // ErrStillEnforcing names the policies that Set all to Monitoring could not

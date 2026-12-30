@@ -124,6 +124,7 @@ func main() {
 	// installers make. Without it, one of this pod's own.
 	store.SetBridgeKeys(bridgeKeyFiles(data)...)
 	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
+	go handler.FinishSetAll(ctx, store, auditStore, data("set-all-monitoring.json"))
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
@@ -223,6 +224,7 @@ func main() {
 
 	cfg := handler.Config{
 		Store:           store,
+		SetAllMark:      data("set-all-monitoring.json"),
 		Users:           users,
 		Roles:           auth.NewRoleStore(data("roles.json")),
 		Secret:          secret,
