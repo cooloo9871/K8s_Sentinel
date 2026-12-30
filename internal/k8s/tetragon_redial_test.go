@@ -386,3 +386,28 @@ func TestOnlyTheStoredStreamsMakePeriods(t *testing.T) {
 		t.Fatalf("periods = %+v, want one that has not ended", periods)
 	}
 }
+
+// An agent whose container is started again in place, after the kubelet has
+// held it back for a while, is by then dialled every ten seconds. Its pod
+// changes when the container starts, which is before it listens: the dials
+// are close together again from that change on.
+func TestAnAgentStartedAgainInPlaceIsDialledSoonAgain(t *testing.T) {
+	step := 100 * time.Millisecond
+	set(t, &redialAfter, []time.Duration{0, step, step, step, step, 5 * time.Second})
+	port := agentPort(t)
+	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
+	time.Sleep(700 * time.Millisecond) // refused five times: the next dial is 5 s away
+
+	started := tetragonPod("tetragon-a", "w1", "127.0.0.1")
+	started.Status.ContainerStatuses = []corev1.ContainerStatus{{Name: "tetragon", RestartCount: 1}}
+	if _, err := s.typed.CoreV1().Pods("sentinel-system").Update(context.Background(), started, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(250 * time.Millisecond)
+	listening := time.Now()
+	agent := startStandIn(t, "127.0.0.1", port)
+	opened := agent.waitStreams(t, 1, 2*time.Second)
+	if took := opened.Sub(listening); took > 300*time.Millisecond {
+		t.Errorf("dialled %s after the agent listened, want on the short schedule", took)
+	}
+}

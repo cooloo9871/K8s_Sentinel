@@ -128,7 +128,8 @@ var redialAfter = []time.Duration{
 // agentStream is the stream kept open to one agent.
 type agentStream struct {
 	cancel context.CancelFunc
-	// Its pod has changed: whatever the dial is waiting for, it may be over.
+	// Its pod has changed: it is dialled now, and on the schedule from its
+	// start. An agent started again in place keeps its pod and its address.
 	kick chan struct{}
 }
 
@@ -296,6 +297,9 @@ func (s *Store) streamFromPodUntilDone(all, ctx context.Context, p podEndpoint, 
 		case <-ctx.Done():
 			return
 		case <-kick:
+			// Its container was started again, perhaps: it will listen in a
+			// moment, which is what the start of the schedule is for.
+			try = 0
 		case <-time.After(redialAfter[min(try, len(redialAfter)-1)]):
 		}
 	}

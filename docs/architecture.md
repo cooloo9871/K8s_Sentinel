@@ -458,7 +458,9 @@ second apart, then after 2, 5 and 10 seconds and every 10 seconds from then
 on: an agent takes seconds to load its programs before it listens, and its pod,
 which has no readiness probe, says nothing when it does. The schedule starts over only after a stream
 that stayed open 10 seconds, so an agent that takes the stream and drops it is
-not dialled in a loop, and a change to the agent's pod dials at once. Until
+not dialled in a loop. A change to the agent's pod starts it over too: a
+container started again in place keeps its pod and its address, and listens a
+moment after the change. Until
 v0.99 an agent was dialled 10 seconds after its stream ended and a new pod was
 found by the next listing, so up to 30 seconds of what its policies stopped
 were in no list.
