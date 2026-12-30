@@ -74,12 +74,22 @@ type TetragonEvent struct {
 	NetSrc     string  `json:"netSrc"`               // source "addr:port" from network kprobes
 	DropReason string  `json:"dropReason,omitempty"` // Cilium kernel drop reason, e.g. POLICY_DENIED
 	ProcessUID *uint32 `json:"processUid,omitempty"`
+	// Of a "protection-lost" event, which no agent sent: see coverage.go.
+	Lost *LostDetail `json:"lost,omitempty"`
 }
 
 // Severity classifies an event for retention, alerting and display. Actions
 // that actually prevented something — a process killed, a packet dropped —
 // are critical; pure observations are warnings.
 func (e TetragonEvent) Severity() string {
+	// A workload a policy no longer selects: what is lost is what the policy
+	// did, blocking or recording.
+	if e.Lost != nil {
+		if e.Lost.Mode == "Monitoring" {
+			return "warning"
+		}
+		return "critical"
+	}
 	if e.Blocked() {
 		return "critical"
 	}
@@ -99,7 +109,7 @@ func (e TetragonEvent) Blocked() bool {
 // come from the base sensor and belong to process discovery, and policy
 // denials are only synthesized when Hubble can name the denying policy.
 func (e TetragonEvent) IsSecurityEvent() bool {
-	return (e.HookKind() != "" || e.Type == "policy-deny") && e.PolicyName != ""
+	return (e.HookKind() != "" || e.Type == "policy-deny" || e.Type == EventProtectionLost) && e.PolicyName != ""
 }
 
 // HookKind names the hook that produced the event — kprobe, tracepoint, uprobe
@@ -407,6 +417,9 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, name string,
 		}
 		evt, ok := parseTetragonLog(line)
 		if !ok {
+			continue
+		}
+		if s.twin(&evt, proc.GetExecId()+"|"+evt.Function+"|"+evt.FilePath+"|"+evt.NetDest, time.Now()) {
 			continue
 		}
 		if evt.isOwnExportWrite() {

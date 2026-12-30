@@ -36,14 +36,61 @@ export interface PolicyRecord {
   inactive?: string
   /** Whether Tetragon loaded it is not known yet. Shown as nothing. */
   pending?: boolean
+  /** A change under way: the mode it is going to, and on how many nodes it is. */
+  change?: { mode?: string; loaded: number; of: number }
+  /** Why the last change was not made. */
+  notChanged?: string
+  // That change can be made without a temporary policy.
+  canApply?: boolean
+  /** What that writes: whose change it is, and the fields. */
+  offer?: { by?: string; changes: { path: string; before?: string; after?: string }[]; more?: number }
+  resourceVersion?: string
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */
   imageBlocked?: string
   ownLog?: boolean
+  /** How many pods it selects now. Absent when that could not be read. */
+  pods?: number
+  /** Workloads it selected and no longer selects all the running pods of. */
+  lost?: LostWorkload[]
   createdBy: string
   createdAt: string
   rawYaml: string
+}
+
+/** A workload a policy no longer selects all the running pods of. */
+export interface LostWorkload {
+  kind: string
+  name: string
+  namespace: string
+  notSelected: number
+  of: number
+  since?: string
+}
+
+/** One such with its policy: what stands now. */
+export interface ProtectionLost extends LostWorkload {
+  policy: string
+  policyNamespace?: string
+}
+
+/** What a Protection lost event says beyond what every security event has. */
+export interface LostDetail {
+  kind?: string
+  name?: string
+  policyNamespace?: string
+  mode: string
+  notSelected: number
+  of: number
+  selector?: string
+  podLabels?: string
+  containers?: string[]
+  since: string
+  policyGone?: boolean
+  /** Of a policy that lost several workloads at once: how many, and the first of them. */
+  count?: number
+  workloads?: LostWorkload[]
 }
 
 export interface TetragonEvent {
@@ -71,4 +118,6 @@ export interface CreatePolicyPayload {
   form?: PolicyFormInput
   action?: string
   rawYaml?: string
+  /** The version the editor read the policy at: an edit of an older one is refused. */
+  resourceVersion?: string
 }

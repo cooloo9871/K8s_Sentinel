@@ -5,6 +5,32 @@ import (
 	"strings"
 )
 
+// Selectors is where a policy made from the form applies: the pods and, of
+// them, the containers. The preview of the pods selected reads it too, so that
+// it cannot answer for another policy than the one Build makes.
+func Selectors(input PolicyFormInput) (*LabelSelector, *ContainerSelector) {
+	var pods *LabelSelector
+	if len(input.PodSelector) > 0 {
+		pods = &LabelSelector{MatchLabels: input.PodSelector}
+	}
+
+	// No container named is every container, sidecars and init containers
+	// among them, which is what a policy with no containerSelector says.
+	var names []string
+	for _, c := range input.Containers {
+		if c = strings.TrimSpace(c); c != "" {
+			names = append(names, c)
+		}
+	}
+	var containers *ContainerSelector
+	if len(names) > 0 {
+		containers = &ContainerSelector{MatchExpressions: []SelectorExpression{
+			{Key: "name", Operator: "In", Values: names},
+		}}
+	}
+	return pods, containers
+}
+
 // Build converts PolicyFormInput into a TracingPolicy CRD object.
 // action must be ActionPost ("Post") or ActionSigkill ("Sigkill").
 func Build(input PolicyFormInput, action string) (TracingPolicy, error) {
@@ -22,23 +48,7 @@ func Build(input PolicyFormInput, action string) (TracingPolicy, error) {
 		},
 	}
 
-	if len(input.PodSelector) > 0 {
-		tp.Spec.PodSelector = &LabelSelector{MatchLabels: input.PodSelector}
-	}
-
-	// No container named is every container, sidecars and init containers
-	// among them, which is what a policy with no containerSelector says.
-	var containers []string
-	for _, c := range input.Containers {
-		if c = strings.TrimSpace(c); c != "" {
-			containers = append(containers, c)
-		}
-	}
-	if len(containers) > 0 {
-		tp.Spec.ContainerSelector = &ContainerSelector{MatchExpressions: []SelectorExpression{
-			{Key: "name", Operator: "In", Values: containers},
-		}}
-	}
+	tp.Spec.PodSelector, tp.Spec.ContainerSelector = Selectors(input)
 
 	// Process rules: ONE kprobe with all values combined, matched exactly against
 	// the path the program is started by.

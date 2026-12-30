@@ -11,6 +11,11 @@ import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { useSecurityEvents, type DisplayEvent, type Severity } from '../layout/SecurityEventsProvider'
 import { quarantineApi, unrecordedApi } from '../api/client'
+import { protectionApi } from '../api/client'
+import { useNavigate } from 'react-router-dom'
+import { useAuth } from '../layout/AuthContext'
+import { useToast } from '../layout/AppToaster'
+import type { LostWorkload, ProtectionLost } from '../api/types'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { formatTWTime } from '../utils/time'
 import { exportCSV } from '../utils/exportEvents'
@@ -27,9 +32,121 @@ function RuleTypeBadge({ fn }: { fn: string }) {
     Network: 'bg-blue-500/15 text-blue-700',
     Process: 'bg-purple-500/15 text-purple-700',
     Kernel: 'bg-slate-500/15 text-slate-700',
+    'Protection lost': 'bg-destructive/10 text-destructive',
   }
   return (
-    <Badge className={`${styles[type]} text-[10px] font-medium`}>{type} Rule</Badge>
+    <Badge className={`${styles[type]} text-[10px] font-medium`}>{type === 'Protection lost' ? type : `${type} Rule`}</Badge>
+  )
+}
+
+// A Protection lost event is of a workload, not of a pod: "Kind/name" is where
+// an event has its pod.
+const isLost = (e: DisplayEvent) => e.function === 'protection-lost'
+const workloadOf = (e: DisplayEvent) => {
+  const [kind, ...name] = e.pod.split('/')
+  return { kind: e.lost?.kind ?? kind, name: e.lost?.name ?? name.join('/') }
+}
+// What ties an event to the loss that still stands: the policy, the workload,
+// and when it began, since the same workload may be lost again later.
+const lossKey = (policyNamespace: string | undefined, policy: string | undefined, namespace: string, kind: string, name: string, since: string | undefined) =>
+  [policyNamespace ?? '', policy ?? '', namespace, kind, name, since ?? ''].join('\u0000')
+const podsNotSelected = (l: { notSelected: number; of: number }) =>
+  l.notSelected === l.of ? `${l.of} pod${l.of === 1 ? '' : 's'}` : `${l.notSelected} of ${l.of} pods`
+// The workloads an event tells of, one or several, each with the loss that
+// still stands of it.
+const lossesOf = (e: DisplayEvent, standing: Map<string, ProtectionLost>) => {
+  const l = e.lost
+  const workloads: LostWorkload[] = l?.count
+    ? l.workloads ?? []
+    : [{ ...workloadOf(e), namespace: e.namespace, notSelected: l?.notSelected ?? 0, of: l?.of ?? 0, since: l?.since }]
+  return workloads.map(w => ({ ...w, standing: standing.get(lossKey(l?.policyNamespace, e.policyName, w.namespace, w.kind, w.name, w.since)) }))
+}
+type Loss = ReturnType<typeof lossesOf>[number]
+// How many pods an event's row says: as they are now, of what still stands.
+const podsOf = (e: DisplayEvent, losses: Loss[]) => {
+  if (!e.lost) return '—'
+  if (!losses.some(w => w.standing)) return podsNotSelected(e.lost)
+  const now = losses.map(w => w.standing ?? w)
+  return podsNotSelected({ notSelected: now.reduce((n, w) => n + w.notSelected, 0), of: now.reduce((n, w) => n + w.of, 0) })
+}
+
+// The detail of a Protection lost event. Each of its workloads has the loss
+// as it is now, when it has not ended: its numbers, and Dismiss.
+function LostDetailRow({ e, losses, onDismissed }: {
+  e: DisplayEvent
+  losses: Loss[]
+  onDismissed: () => void
+}) {
+  const navigate = useNavigate()
+  const toast = useToast()
+  const { user, can } = useAuth()
+  const [busy, setBusy] = useState(false)
+  const w = workloadOf(e)
+  const l = e.lost
+  const standing = losses[0]?.standing
+  const items: { label: string; value: string }[] = []
+  if (l?.count) {
+    const names = losses.map(w => `${w.kind} ${w.namespace}/${w.name}, ${podsNotSelected(w.standing ?? w)}`)
+    if (l.count > losses.length) names.push(`and ${l.count - losses.length} more`)
+    items.push({ label: 'Workloads', value: names.join('\n') })
+  } else {
+    items.push({ label: 'Workload', value: `${w.kind} ${w.name}` })
+  }
+  if (e.policyName) {
+    items.push({ label: 'Policy', value: l ? `${e.policyName} (${l.policyGone ? 'deleted' : l.mode})` : e.policyName })
+  }
+  if (l) {
+    if (!l.count) items.push({ label: 'Not selected', value: `${(standing ?? l).notSelected} of ${(standing ?? l).of} pods` })
+    if (l.selector) items.push({ label: 'Selector', value: l.selector })
+    if (l.podLabels) items.push({ label: 'Pod labels', value: l.podLabels })
+    if (l.containers?.length) items.push({ label: 'Pod containers', value: l.containers.join(', ') })
+    items.push({ label: 'Since', value: formatTWTime(l.since) })
+  } else {
+    items.push({ label: 'Time', value: formatTWTime(e.time) })
+  }
+  const mine = (namespace: string | undefined) => !user?.namespaces?.length || (!!namespace && user.namespaces.includes(namespace))
+  const mayDismiss = can('tracing', 'manage') ? losses.flatMap(w => w.standing && mine(w.namespace) ? [w.standing] : []) : []
+  const dismiss = async () => {
+    setBusy(true)
+    try {
+      for (const one of mayDismiss) await protectionApi.dismiss(one)
+      toast.success('Warning dismissed')
+      onDismissed()
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : 'Failed to dismiss')
+    } finally {
+      setBusy(false)
+    }
+  }
+  const canEdit = !!l && !l.policyGone && can('tracing', 'view') && mine(l.policyNamespace)
+  const canDismiss = mayDismiss.length > 0
+  return (
+    <TableRow className="bg-muted/30 hover:bg-muted/30">
+      <TableCell colSpan={7} className="py-3 pl-10 pr-6">
+        <div className="sticky left-10 w-[calc(100cqw-4rem)]">
+          <div className="flex flex-col gap-1 text-xs">
+            {items.map(({ label, value }) => (
+              <div key={label} className="flex min-w-0 gap-1.5">
+                <span className="shrink-0 whitespace-nowrap text-muted-foreground">{label}:</span>
+                <span className="font-mono min-w-0 flex-1" style={{ wordBreak: 'break-all', overflowWrap: 'break-word', whiteSpace: 'pre-wrap' }}>{value}</span>
+              </div>
+            ))}
+          </div>
+          {(canEdit || canDismiss) && (
+            <div className="mt-3 flex gap-2">
+              {canEdit && (
+                <Button variant="outline" size="sm" onClick={() => navigate(`/policies/tracing/${e.policyName}/edit?namespace=${l?.policyNamespace ?? ''}`)}>
+                  Edit policy
+                </Button>
+              )}
+              {canDismiss && (
+                <Button variant="outline" size="sm" disabled={busy} onClick={dismiss}>Dismiss</Button>
+              )}
+            </div>
+          )}
+        </div>
+      </TableCell>
+    </TableRow>
   )
 }
 
@@ -191,6 +308,21 @@ export function SecurityEventsPage() {
     return () => { gone = true; clearInterval(timer) }
   }, [])
 
+  // What is lost now, for the Protection lost events: read while the list
+  // has such an event, and after a Dismiss.
+  const [standing, setStanding] = useState<Map<string, ProtectionLost>>(new Map())
+  const anyLost = events.some(isLost)
+  const readStanding = useCallback(() =>
+    protectionApi.list()
+      .then(list => setStanding(new Map(list.map(l => [lossKey(l.policyNamespace, l.policy, l.namespace, l.kind, l.name, l.since), l]))))
+      .catch(() => {}), [])
+  useEffect(() => {
+    if (!anyLost) return
+    readStanding()
+    const timer = setInterval(readStanding, 10_000)
+    return () => clearInterval(timer)
+  }, [anyLost, readStanding])
+
   const namespaces = [...new Set(events.map(e => e.namespace).filter(Boolean))].sort()
 
   // Stable key derived from event content so expansions survive new events prepending.
@@ -295,6 +427,7 @@ export function SecurityEventsPage() {
               { key: 'File', label: 'File' },
               { key: 'Network', label: 'Network' },
               { key: 'Kernel', label: 'Kernel' },
+              { key: 'Protection lost', label: 'Protection lost' },
             ],
           },
         ]} />
@@ -375,6 +508,45 @@ export function SecurityEventsPage() {
                   }
                   const e = row.event
                   const key = eventKey(e)
+                  if (isLost(e)) {
+                    const losses = lossesOf(e, standing)
+                    // Several: the count stands with the pods, where it is not cut.
+                    const name = e.lost?.count ? '' : workloadOf(e).name
+                    return (
+                      <React.Fragment key={key}>
+                        <TableRow
+                          className={`cursor-pointer ${e.severity === 'critical' ? 'bg-destructive/5 hover:bg-destructive/10' : 'hover:bg-muted/50'}`}
+                          onClick={() => toggle(key)}
+                        >
+                          <TableCell className="py-2 pl-3 pr-0">
+                            {expanded.has(key)
+                              ? <IconChevronDown size={14} className="text-muted-foreground" />
+                              : <IconChevronRight size={14} className="text-muted-foreground" />}
+                          </TableCell>
+                          <TableCell>
+                            <SeverityBadge severity={e.severity} />
+                          </TableCell>
+                          <TableCell className="overflow-hidden">
+                            <div className="flex items-center gap-1.5 min-w-0">
+                              <RuleTypeBadge fn={e.function ?? ''} />
+                              {name && <span className="font-mono text-sm font-medium truncate" title={name}>{name}</span>}
+                            </div>
+                          </TableCell>
+                          <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
+                          <TableCell className="text-sm">{e.lost?.count ? `${e.lost.count} workloads, ` : ''}{podsOf(e, losses)}</TableCell>
+                          <TableCell className="max-w-[180px]">
+                            {e.policyName
+                              ? <Badge variant="outline" className="font-mono text-xs max-w-full truncate block" title={e.policyName}>{e.policyName}</Badge>
+                              : '—'}
+                          </TableCell>
+                          <TableCell>
+                            <RelativeTime iso={e.time} />
+                          </TableCell>
+                        </TableRow>
+                        {expanded.has(key) && <LostDetailRow e={e} losses={losses} onDismissed={readStanding} />}
+                      </React.Fragment>
+                    )
+                  }
                   return (
                   <React.Fragment key={key}>
                     <TableRow

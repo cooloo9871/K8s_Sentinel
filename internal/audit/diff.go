@@ -260,6 +260,7 @@ func Manifest(raw string) any {
 		}
 		if ann, ok := meta["annotations"].(map[string]any); ok {
 			delete(ann, "kubectl.kubernetes.io/last-applied-configuration")
+			delete(ann, "sentinel.io/last-change")
 		}
 	}
 	return Tree(obj)

@@ -37,6 +37,7 @@ const (
 	verbDisable    = "Disable"
 	verbQuarantine = "Quarantine"
 	verbRelease    = "Release"
+	verbDismiss    = "Dismiss"
 	verbScan       = "Scan"
 	verbTest       = audit.VerbTest
 	verbClear      = "Clear"
@@ -54,13 +55,14 @@ type auditSpec struct {
 // auditRoutes is every route that changes something. One that is added and
 // not put here, or in unauditedWrites, fails TestEveryWriteRouteIsAudited.
 var auditRoutes = map[string]auditSpec{
-	"POST /api/policies":             {kindTracing, verbCreate, "Create tracing policy"},
-	"POST /api/policies/image-lock":  {kindTracing, verbCreate, "Image Lockdown"},
-	"PUT /api/policies/{name}":       {kindTracing, verbChange, "Update tracing policy"},
-	"PUT /api/policies/{name}/mode":  {kindTracing, verbChange, "Set tracing policy mode"},
-	"DELETE /api/policies/{name}":    {kindTracing, verbDelete, "Delete tracing policy"},
-	"PUT /api/mode":                  {kindTracing, verbChange, "Set all tracing policies to Monitoring"},
-	"DELETE /api/discovery/profiles": {kindDiscovery, verbClear, "Clear behavior discovery"},
+	"POST /api/policies":              {kindTracing, verbCreate, "Create tracing policy"},
+	"POST /api/policies/image-lock":   {kindTracing, verbCreate, "Image Lockdown"},
+	"PUT /api/policies/{name}":        {kindTracing, verbChange, "Update tracing policy"},
+	"PUT /api/policies/{name}/mode":   {kindTracing, verbChange, "Set tracing policy mode"},
+	"POST /api/policies/{name}/apply": {kindTracing, verbChange, "Apply tracing policy without bridge"},
+	"DELETE /api/policies/{name}":     {kindTracing, verbDelete, "Delete tracing policy"},
+	"PUT /api/mode":                   {kindTracing, verbChange, "Set all tracing policies to Monitoring"},
+	"DELETE /api/discovery/profiles":  {kindDiscovery, verbClear, "Clear behavior discovery"},
 
 	"POST /api/templates":        {kindTemplate, verbCreate, "Create policy template"},
 	"PUT /api/templates/{id}":    {kindTemplate, verbChange, "Update policy template"},
@@ -69,6 +71,8 @@ var auditRoutes = map[string]auditSpec{
 	"POST /api/cnp":          {kindNetwork, verbCreate, "Create network policy"},
 	"PUT /api/cnp/{name}":    {kindNetwork, verbChange, "Update network policy"},
 	"DELETE /api/cnp/{name}": {kindNetwork, verbDelete, "Delete network policy"},
+
+	"POST /api/protection-lost/dismiss": {kindTracing, verbDismiss, "Dismiss protection warning"},
 
 	"POST /api/vap":                   {kindAdmission, verbCreate, "Create admission policy"},
 	"PUT /api/vap/{name}":             {kindAdmission, verbChange, "Update admission policy"},
@@ -124,6 +128,8 @@ var auditRoutes = map[string]auditSpec{
 var unauditedWrites = map[string]string{
 	"POST /api/policies/preview": "renders a form as YAML; nothing is saved",
 	"POST /api/selector-preview": "lists the pods a selector matches; nothing is saved",
+
+	"POST /api/protection-lost/check": "lists the workloads a save would stop selecting; nothing is saved",
 }
 
 // Sign-in and sign-out are recorded by their own handlers: they are outside

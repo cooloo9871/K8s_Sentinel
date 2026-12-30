@@ -7,10 +7,14 @@ import { useAuth } from '../layout/AuthContext'
 // silently governs nothing) or everything. This line answers "which pods would
 // this govern, right now" while the selector is being typed, which is the
 // cheapest place to catch either.
-export function SelectorPreview({ namespace, matchLabels, onContainers }: {
+export function SelectorPreview({ namespace, matchLabels, tracing, onContainers }: {
   // "" means every namespace.
   namespace: string
   matchLabels: Record<string, string>
+  // For a Tracing Policy, with the containers it names: the pods are then the
+  // ones the server works out as Tetragon selects them, which is also what the
+  // policy list counts.
+  tracing?: { containers: string[] }
   // Told the containers of the pods selected, and none when they are not known.
   onContainers?: (names: string[]) => void
 }) {
@@ -24,11 +28,12 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
   // it would leave the line blank for half a second every time the form opens.
   const rendered = useRef(false)
 
-  const key = namespace + '\u0000' + JSON.stringify(matchLabels)
+  const containers = (tracing?.containers ?? []).map(c => c.trim()).filter(Boolean)
+  const key = namespace + '\u0000' + JSON.stringify(matchLabels) + '\u0000' + JSON.stringify(containers)
   const hasLabels = Object.keys(matchLabels).length > 0
   // Everything in the cluster needs no query to describe, and asking would
   // list every pod there is on each keystroke.
-  const wholeCluster = !hasLabels && namespace === ''
+  const wholeCluster = !hasLabels && namespace === '' && containers.length === 0
   // An account limited to namespaces cannot ask about every namespace, and
   // cannot make a policy for them either: it has a namespace to choose first.
   const { limited } = useAuth()
@@ -40,7 +45,7 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
     const delay = rendered.current ? 400 : 0
     rendered.current = true
     const t = setTimeout(() => {
-      selectorApi.preview(namespace, matchLabels)
+      selectorApi.preview(namespace, matchLabels, tracing && { containers })
         .then(r => { if (!stale) { setResult({ key, data: r }); onContainers?.(r.containers ?? []) } })
         .catch(() => { if (!stale) { setFailedKey(key); onContainers?.([]) } })
     }, delay)
@@ -73,10 +78,25 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
   if (result?.key !== key) return null
   const { total, pods } = result.data
 
+  // Naming a container narrows the selection as a label does.
+  const named = containers.length > 0
+  const every = !hasLabels && !named
   if (total === 0) {
+    if (every) {
+      return (
+        <p className="text-[11px] text-amber-600">
+          No labels: selects every pod {where}, currently none.
+        </p>
+      )
+    }
+    // With pods that carry the labels, it is the containers named that
+    // select nothing: none of them runs there.
+    const byContainer = named && (!hasLabels || (result.data.containers ?? []).length > 0)
     return (
       <p className="text-[11px] text-destructive">
-        Selects no pods {where} right now. A typo in a label selects nothing, silently.
+        Selects no pods {where} right now. {byContainer
+          ? 'None of the containers named is running.'
+          : 'A typo in a label selects nothing, silently.'}
       </p>
     )
   }
@@ -84,10 +104,10 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
   const shown = names.slice(0, 5).join(', ')
   const more = total - Math.min(5, names.length)
   return (
-    <p className={`text-[11px] ${hasLabels ? 'text-muted-foreground' : 'text-amber-600'}`}>
-      {hasLabels
-        ? `Selects ${total} pod${total === 1 ? '' : 's'} ${where}: `
-        : `No labels: selects every pod ${where}, currently ${total}. `}
+    <p className={`text-[11px] ${every ? 'text-amber-600' : 'text-muted-foreground'}`}>
+      {every
+        ? `No labels: selects every pod ${where}, currently ${total}. `
+        : `Selects ${total} pod${total === 1 ? '' : 's'} ${where}: `}
       {shown}{more > 0 ? ` and ${more} more` : ''}
     </p>
   )

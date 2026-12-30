@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io/fs"
 	"log"
 	"net"
@@ -82,6 +84,9 @@ func main() {
 	store.KeepPolicyLoads(ctx)
 	store.StartDiscoveryLoop(ctx)
 	store.StartImageLockLoop(ctx)
+	// What each Tracing Policy has selected, so that a workload one stops
+	// selecting is reported.
+	store.StartCoverage(ctx, data("coverage.json"), securityStore.LostRecalled())
 	// Single Tetragon stream — the security store reads it, and the alert and
 	// rsyslog dispatchers the store, rather than opening independent streams.
 	store.StartTetragonBroadcast(ctx)
@@ -117,6 +122,16 @@ func main() {
 
 	alerts := alert.NewStore(data("alerts.json"))
 	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
+	// The proof of a temporary policy is made with a key that outlives this
+	// pod and is the same for every Sentinel of the install: the Secret the
+	// installers make. Without it, one of this pod's own.
+	store.SetBridgeKeys(bridgeKeyFiles(data)...)
+	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
+	setAllFinished := make(chan struct{})
+	go func() {
+		defer close(setAllFinished)
+		handler.FinishSetAll(ctx, store, auditStore, data("set-all-monitoring.json"))
+	}()
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
@@ -216,6 +231,7 @@ func main() {
 
 	cfg := handler.Config{
 		Store:           store,
+		SetAllMark:      data("set-all-monitoring.json"),
 		Users:           users,
 		Roles:           auth.NewRoleStore(data("roles.json")),
 		Secret:          secret,
@@ -293,6 +309,13 @@ func main() {
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
 	}
+	// A Set all to Monitoring that is being finished after a kill is waited
+	// for, as one that a request started is by the shutdown above. One that
+	// takes longer keeps its mark, and the next Sentinel carries on.
+	select {
+	case <-setAllFinished:
+	case <-shutdownCtx.Done():
+	}
 	// The events received and not yet stored or written: the lists are
 	// written a second behind what arrives.
 	<-securityStopped
@@ -340,4 +363,31 @@ func spaHandler(fsys http.FileSystem) http.Handler {
 		w.Header().Set("Cache-Control", cache)
 		fileServer.ServeHTTP(w, r)
 	}))
+}
+
+// bridgeKeySecretFile is the key of the Secret sentinel-bridge-key, as
+// deploy/sentinel.yaml mounts it: the key the proofs of temporary policies are
+// made with. A key of its own: the audit webhook's token is given to every
+// API server and sent in a URL.
+const bridgeKeySecretFile = "/etc/sentinel/bridge-key/key"
+
+// bridgeKeyFiles are the files the key is read from, the first that has one
+// being the one new proofs are made with: the Secret, and after it a file of
+// the data directory, for an install without the Secret.
+func bridgeKeyFiles(data func(string) string) []string {
+	return []string{bridgeKeySecretFile, bridgeKeyFile(data("bridge.key"))}
+}
+
+// bridgeKeyFile makes the file with this install's own key material for the
+// proofs of temporary policies, when it is not there, and returns its path.
+func bridgeKeyFile(path string) string {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err == nil {
+			if err := os.WriteFile(path, []byte(hex.EncodeToString(key)), 0o600); err != nil {
+				log.Printf("bridge key: %v", err)
+			}
+		}
+	}
+	return path
 }

@@ -55,6 +55,9 @@ type Config struct {
 	// neither the endpoint takes nothing.
 	AuditWebhookToken     string
 	AuditWebhookTokenFile string
+	// The file that says a Set all to Monitoring is under way: see
+	// FinishSetAll. Left out, none is kept.
+	SetAllMark string
 	// Where the audit webhook says what it received and refused. Left out, it
 	// is the store's.
 	Ingestion *k8s.IngestionHealth
@@ -147,18 +150,30 @@ func New(cfg Config) http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage))
 				r.Group(func(r chi.Router) {
-					r.Use(logGate)
+					r.Use(logGate, saysWhatStops(cfg.Store))
 					r.Post("/api/policies", createPolicy(cfg.Store))
 					r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
 					r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
 					r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
+					r.Post("/api/policies/{name}/apply", applyWithoutBridge(cfg.Store))
 					r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
 					r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
 				})
 				r.Group(func(r chi.Router) {
 					r.Use(clusterWide, logGate)
-					r.Put("/api/mode", setMode(cfg.Store))
+					r.Put("/api/mode", setMode(cfg.Store, cfg.SetAllMark))
 				})
+			})
+		})
+
+		// The workloads a Tracing Policy no longer selects.
+		r.Group(func(r chi.Router) {
+			r.Use(need(auth.AreaTracing, view))
+			r.Get("/api/protection-lost", listProtectionLost(cfg.Store))
+			r.Group(func(r chi.Router) {
+				r.Use(need(auth.AreaTracing, manage))
+				r.Post("/api/protection-lost/check", bounded(stopsSelecting(cfg.Store)))
+				r.With(logGate).Post("/api/protection-lost/dismiss", dismissProtectionLost(cfg.Store, cfg.Security))
 			})
 		})
 

@@ -16,4 +16,9 @@ describe('ruleType', () => {
     expect(ruleType('/usr/lib/libssl.so:SSL_write')).toBe('Kernel')
     expect(ruleType('')).toBeNull()
   })
+
+  // Not a kernel function: a workload a policy no longer selects.
+  it('knows a Protection lost event', () => {
+    expect(ruleType('protection-lost')).toBe('Protection lost')
+  })
 })
