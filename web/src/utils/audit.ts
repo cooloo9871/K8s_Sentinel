@@ -8,6 +8,8 @@ export function statusText(status: number): string {
   if (status === 202) return 'Started'
   // Not ended as a change should: the entry says what is missing or left.
   if (status === 207) return 'Incomplete'
+  // Changed past Sentinel: made, with no temporary policy.
+  if (status === 203) return 'Not bridged'
   if (status >= 200 && status < 300) return 'Success'
   switch (status) {
     case 424: return 'Not changed'
@@ -21,6 +23,11 @@ export function statusText(status: number): string {
   }
   if (status >= 500) return 'Error'
   return 'Failed'
+}
+
+/** Whether an entry ended as a change should. */
+export function wentWell(status: number): boolean {
+  return status >= 200 && status < 300 && status !== 207 && status !== 203
 }
 
 /** Which one was acted on. An entry from before v0.96 may have only `target`. */

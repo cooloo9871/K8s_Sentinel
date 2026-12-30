@@ -55,6 +55,9 @@ type PolicyRecord struct {
 	// The workload ("Kind/name") an image lock was made for. Sentinel writes
 	// such a policy's list itself, so it is not edited by hand.
 	ImageLock string `json:"imageLock,omitempty"`
+	// What applies the policy from somewhere else, and puts its own version
+	// back over a change made here: see ownerOf.
+	Owner *PolicyOwner `json:"owner,omitempty"`
 	// The image an image lock in Protect keeps from starting: its files are
 	// not on the list, and are only read once a container of it runs.
 	ImageBlocked string `json:"imageBlocked,omitempty"`
@@ -97,6 +100,7 @@ type Store struct {
 	policyLoads policyLoads
 	bridges     bridges
 	bridgeKeys  bridgeKeys
+	outside     outside
 
 	// The security events of every agent's stream, and the denials made
 	// from flows, on their way to the Security Events store.
@@ -202,7 +206,6 @@ type Store struct {
 // not carry, read by exec in the Tetragon container: see procNames.
 func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *rest.Config, templatesFile string) *Store {
 	s := &Store{
-		client:       client,
 		typed:        typed,
 		restCfg:      restCfg,
 		Discovery:    NewDiscoveryProfileStore(),
@@ -219,6 +222,10 @@ func NewStore(client dynamic.Interface, typed kubernetes.Interface, restCfg *res
 		ingestion:    NewIngestionHealth(),
 		unrecorded:   newUnrecordedPeriods(),
 		flowAgent:    newFlowTranslator(),
+	}
+	// Every tracing policy this writes carries Sentinel's mark: see outside.go.
+	if client != nil {
+		s.client = signing{client, s}
 	}
 	s.tetragonQueue = newSecurityEventQueue(maxQueuedBytes, func(e TetragonEvent) {
 		s.tetragonLost.Add(e.Namespace, e.Severity(), 1, "more arrived than could be stored")
@@ -991,6 +998,16 @@ func (s *Store) Delete(ctx context.Context, name, namespace string) (held string
 			return "", fmt.Errorf("delete policy %q: %w", name, err)
 		}
 	}
+	if orig != nil {
+		resource := tracingPolicyGVR.Resource
+		if namespace != "" {
+			resource = tracingPolicyNamespacedGVR.Resource
+		}
+		// As it is now: the end of its change may have been written on it.
+		if now, gerr := ri.Get(ctx, name, metav1.GetOptions{}); gerr == nil && now.GetUID() == orig.GetUID() {
+			s.markDeleted(ctx, ri, resource, now)
+		}
+	}
 	if err := ri.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
 		return "", fmt.Errorf("delete policy %q: %w", name, err)
 	}
@@ -1604,7 +1621,7 @@ func (s *Store) stopOne(ctx context.Context, obj, bridge *unstructured.Unstructu
 		if changed, _ := rewriteActions(obj.Object, policy.ActionPost); changed == 0 {
 			return left, stays
 		}
-		if _, err = ri.Update(ctx, obj, metav1.UpdateOptions{}); !k8serrors.IsConflict(err) || try == 3 {
+		if _, err = ri.Update(asRead(ctx), obj, metav1.UpdateOptions{}); !k8serrors.IsConflict(err) || try == 3 {
 			return left, errors.Join(stays, err)
 		}
 	}
@@ -1841,6 +1858,7 @@ func toRecord(item unstructured.Unstructured, scope string) (PolicyRecord, error
 		Mode:            detectMode(item.Object),
 		Unconditional:   hasUnconditional(item.Object),
 		ImageLock:       item.GetAnnotations()[annotationImageLock],
+		Owner:           ownerOf(&item),
 		CreatedBy:       createdBy,
 		CreatedAt:       createdAt,
 		RawYAML:         string(rawYAML),

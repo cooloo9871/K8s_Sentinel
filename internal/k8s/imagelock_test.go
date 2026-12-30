@@ -48,6 +48,7 @@ func imageLockStore(t *testing.T, files map[string][]string, objs ...runtime.Obj
 		tracingPolicyGVR:           "TracingPolicyList",
 		tracingPolicyNamespacedGVR: "TracingPolicyNamespacedList",
 	})
+	dryRuns(dyn)
 	answerImageFiles(t, files)
 	return NewStore(dyn, k8sfake.NewSimpleClientset(objs...), nil, "")
 }

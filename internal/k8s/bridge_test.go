@@ -38,9 +38,16 @@ type cluster struct {
 	// The key material every Sentinel of the install is given.
 	key string
 
-	mu     sync.Mutex
-	uids   int
-	agents map[string]*standIn // by node
+	mu   sync.Mutex
+	uids int
+	// Counted up at every write, as the versions of a cluster are; and how
+	// far the server's clock is ahead of Sentinel's.
+	version int
+	ahead   time.Duration
+	// Whether the server fills in what a manifest leaves out, as the
+	// definition of a tracing policy has it do.
+	defaults bool
+	agents   map[string]*standIn // by node
 	// Called under mu before a policy is updated, with what is stored.
 	onUpdate func(stored, next *unstructured.Unstructured)
 	// What the server answers to a delete of a bridge, when set.
@@ -118,10 +125,20 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 		switch action.GetVerb() {
 		case "create":
 			obj := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured)
+			c.fillIn(obj)
+			// Asked for and not made: answered with what would be stored.
+			if len(action.(k8stesting.CreateActionImpl).CreateOptions.DryRun) > 0 {
+				if _, err := c.client.Tracker().Get(gvr, obj.GetNamespace(), obj.GetName()); err == nil {
+					return true, nil, k8serrors.NewAlreadyExists(gvr.GroupResource(), obj.GetName())
+				}
+				return true, obj, nil
+			}
 			c.uids++
 			obj.SetUID(types.UID(fmt.Sprintf("0000%04d-aaaa-bbbb-cccc-dddddddddddd", c.uids)))
 			obj.SetGeneration(1)
-			obj.SetResourceVersion("1")
+			c.version++
+			obj.SetResourceVersion(fmt.Sprint(c.version))
+			obj.SetCreationTimestamp(metav1.NewTime(time.Now().Add(c.ahead)))
 			c.writes = append(c.writes, "create "+policyKey(obj.GetNamespace(), obj.GetName()))
 		case "update":
 			obj := action.(k8stesting.UpdateAction).GetObject().(*unstructured.Unstructured)
@@ -136,15 +153,21 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 			if obj.GetResourceVersion() != was.GetResourceVersion() {
 				return true, nil, k8serrors.NewConflict(gvr.GroupResource(), obj.GetName(), errors.New("the object has been modified"))
 			}
+			c.fillIn(obj)
+			// What the server gave the object stays, whatever an update says.
+			obj.SetUID(was.GetUID())
+			obj.SetCreationTimestamp(was.GetCreationTimestamp())
+			if len(action.(k8stesting.UpdateActionImpl).UpdateOptions.DryRun) > 0 {
+				return true, obj, nil
+			}
 			if c.onUpdate != nil {
 				c.onUpdate(was, obj)
 			}
 			if !reflect.DeepEqual(specOf(was), specOf(obj)) {
 				obj.SetGeneration(was.GetGeneration() + 1)
 			}
-			var version int
-			fmt.Sscan(was.GetResourceVersion(), &version)
-			obj.SetResourceVersion(fmt.Sprint(version + 1))
+			c.version++
+			obj.SetResourceVersion(fmt.Sprint(c.version))
 			c.writes = append(c.writes, "update "+policyKey(obj.GetNamespace(), obj.GetName()))
 		case "delete":
 			a := action.(k8stesting.DeleteAction)
@@ -174,6 +197,46 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 	}
 	t.Cleanup(func() { tracingPoliciesOn = prev })
 	return c
+}
+
+// fillIn adds to a policy what the server stores where a manifest says
+// nothing.
+func (c *cluster) fillIn(obj *unstructured.Unstructured) {
+	if !c.defaults {
+		return
+	}
+	hooks, _, _ := unstructured.NestedSlice(obj.Object, "spec", "kprobes")
+	for _, h := range hooks {
+		if hook, ok := h.(map[string]any); ok {
+			if _, said := hook["return"]; !said {
+				hook["return"] = false
+			}
+		}
+	}
+	if hooks != nil {
+		_ = unstructured.SetNestedSlice(obj.Object, hooks, "spec", "kprobes")
+	}
+}
+
+// dryRuns has a fake cluster answer a write that is only asked for (a dry
+// run) with what it was sent, and store nothing, as an API server does.
+func dryRuns(c *dynfake.FakeDynamicClient) {
+	c.PrependReactor("*", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		switch a := action.(type) {
+		case k8stesting.CreateActionImpl:
+			if len(a.CreateOptions.DryRun) > 0 {
+				if _, err := c.Tracker().Get(a.GetResource(), a.GetNamespace(), a.GetObject().(*unstructured.Unstructured).GetName()); err == nil {
+					return true, nil, k8serrors.NewAlreadyExists(a.GetResource().GroupResource(), a.GetObject().(*unstructured.Unstructured).GetName())
+				}
+				return true, a.GetObject(), nil
+			}
+		case k8stesting.UpdateActionImpl:
+			if len(a.UpdateOptions.DryRun) > 0 {
+				return true, a.GetObject(), nil
+			}
+		}
+		return false, nil, nil
+	})
 }
 
 func gvrOf(obj *unstructured.Unstructured) schema.GroupVersionResource {
@@ -418,7 +481,7 @@ func TestAModeSwitchIsMadeBehindABridge(t *testing.T) {
 	if updates != 1 {
 		t.Errorf("writes: %v", c.writes)
 	}
-	if now.GetAnnotations()[annotationCreatedBy] != "alice" || now.GetLabels()["team"] != "shop" || len(now.GetAnnotations()) != 2 || now.GetAnnotations()[annotationLastChange] == "" {
+	if now.GetAnnotations()[annotationCreatedBy] != "alice" || now.GetLabels()["team"] != "shop" || len(now.GetAnnotations()) != 3 || now.GetAnnotations()[annotationLastChange] == "" || now.GetAnnotations()[annotationWritten] == "" {
 		t.Errorf("the policy's own labels and annotations: %v %v", now.GetLabels(), now.GetAnnotations())
 	}
 }

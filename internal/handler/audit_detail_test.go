@@ -86,6 +86,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		lists[schema.GroupVersionResource{Group: gvr[0], Version: gvr[1], Resource: gvr[2]}] = kind
 	}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists)
+	dryRuns(dyn)
 	typed := k8sfake.NewSimpleClientset()
 	cluster := k8s.NewStore(clientOver(dyn), typed, nil, at("templates.json"))
 	cluster.LoadInternalNetworks(at("internal-networks.json"))

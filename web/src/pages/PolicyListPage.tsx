@@ -24,6 +24,7 @@ import { policyApi, modeApi, namespaceApi } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import type { PolicyRecord } from '../api/types'
+import { ownerSays } from '../utils/policyOwner'
 
 // The list does not wait for Tetragon, which takes seconds to load a policy
 // and one policy at a time. After a change, and while a policy's state is not
@@ -535,6 +536,7 @@ export function PolicyListPage() {
               <div>
                 Switch <strong>{pendingModeChange?.policy.name}</strong> to{' '}
                 <strong>{pendingModeChange?.mode.toUpperCase()}</strong>?
+                {pendingModeChange?.policy.owner && <p className="mt-2">{ownerSays(pendingModeChange.policy.owner)}</p>}
                 {pendingModeChange?.mode === 'Protect' && (
                   <p className="mt-2 text-destructive">
                     ⚠ Protect mode will actively kill violating processes for this policy.
@@ -567,8 +569,11 @@ export function PolicyListPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Policy</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete <strong>{deleteTarget?.name}</strong>?
+            <AlertDialogDescription asChild>
+              <div>
+                Are you sure you want to delete <strong>{deleteTarget?.name}</strong>?
+                {deleteTarget?.owner && <p className="mt-2">{ownerSays(deleteTarget.owner)}</p>}
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

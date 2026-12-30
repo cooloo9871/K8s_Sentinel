@@ -1,6 +1,10 @@
 import { useEffect, useState } from 'react'
 import { useNavigate, useParams, useSearchParams, useLocation } from 'react-router-dom'
 import { Button } from '@/components/ui/button'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Label } from '@/components/ui/label'
 import {
@@ -17,7 +21,8 @@ import { useAuth } from '../layout/AuthContext'
 import { PolicyForm } from '../components/PolicyForm/PolicyForm'
 import { YamlEditor } from '../components/YamlEditor'
 import { yamlToForm } from '../utils/yamlToForm'
-import type { PolicyFormInput } from '../api/types'
+import { ownerSays } from '../utils/policyOwner'
+import type { PolicyFormInput, PolicyOwner } from '../api/types'
 
 const EMPTY_FORM: PolicyFormInput = {
   name: '',
@@ -71,6 +76,9 @@ export function PolicyEditPage() {
   const [formCapable, setFormCapable] = useState(false)
   // An image lock's list is written by Sentinel, so it opens to be read.
   const [managed, setManaged] = useState(false)
+  // What applies the policy from a repository, and whether Apply is asking.
+  const [owner, setOwner] = useState<PolicyOwner>()
+  const [asking, setAsking] = useState(false)
   const action = policyMode === 'Protect' ? 'Sigkill' : 'Post'
 
   // Clear the prefill from browser history after consuming it once.
@@ -97,6 +105,7 @@ export function PolicyEditPage() {
           setReadAt(r.resourceVersion)
           setPolicyMode(r.mode === 'Protect' ? 'Protect' : 'Monitoring')
           setManaged(!!r.imageLock)
+          setOwner(r.owner)
           // A manifest applied with kubectl opens as the YAML its author wrote,
           // the same way Admission Policy and Network Policy treat anything not
           // built here — even when the form could show it, a save from the form
@@ -253,7 +262,7 @@ export function PolicyEditPage() {
           <Button variant="outline" onClick={() => navigate('/policies/tracing')}>
             Cancel
           </Button>
-          <Button onClick={handleSave} disabled={loading || (mode === 'form' && (!formValues.name.trim() || !!formError))}>
+          <Button onClick={owner ? () => setAsking(true) : handleSave} disabled={loading || (mode === 'form' && (!formValues.name.trim() || !!formError))}>
             {loading ? 'Applying...' : 'Apply'}
           </Button>
         </div>
@@ -277,6 +286,19 @@ export function PolicyEditPage() {
           }}
         />
       )}
+
+      <AlertDialog open={asking} onOpenChange={setAsking}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Apply?</AlertDialogTitle>
+            <AlertDialogDescription>{owner && ownerSays(owner)}</AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleSave}>Apply</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </>
   )
 }

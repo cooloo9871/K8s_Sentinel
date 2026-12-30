@@ -50,9 +50,17 @@ export interface PolicyRecord {
   /** The image an image lock in Protect keeps from starting. */
   imageBlocked?: string
   ownLog?: boolean
+  /** What applies it from a repository: an Argo CD application, a Flux Kustomization or HelmRelease, a Helm release. */
+  owner?: PolicyOwner
   createdBy: string
   createdAt: string
   rawYaml: string
+}
+
+export interface PolicyOwner {
+  tool: string
+  kind: string
+  name: string
 }
 
 export interface TetragonEvent {

@@ -13,12 +13,12 @@ import { ScopeFilter } from '../components/ScopeFilter'
 import { CELL_WRAP } from '../components/SettingsLayout'
 import { formatTWTime, parseTWTime } from '../utils/time'
 import {
-  auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, type AuditFilter,
+  auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, wentWell, type AuditFilter,
 } from '../utils/audit'
 
 function StatusBadge({ status }: { status: number }) {
   return (
-    <Badge variant={status >= 200 && status < 300 && status !== 207 ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
+    <Badge variant={wentWell(status) ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
       {statusText(status)}
     </Badge>
   )

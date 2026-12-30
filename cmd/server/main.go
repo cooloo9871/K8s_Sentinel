@@ -124,6 +124,7 @@ func main() {
 	// installers make. Without it, one of this pod's own.
 	store.SetBridgeKeys(bridgeKeyFiles(data)...)
 	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
+	store.StartOutside(ctx, data("policies-seen.json"), handler.OutsideAudit(auditStore), handler.OutsideAudited(auditStore))
 	setAllFinished := make(chan struct{})
 	go func() {
 		defer close(setAllFinished)

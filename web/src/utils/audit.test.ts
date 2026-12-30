@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { AuditEntry } from '../api/client'
-import { auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText } from './audit'
+import { auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, wentWell } from './audit'
 
 // As v0.95 recorded them.
 const old: AuditEntry = {
@@ -58,6 +58,12 @@ describe('what is shown of the log', () => {
     expect(statusText(207)).toBe('Incomplete')
     expect(statusText(403)).toBe('Denied')
     expect(statusText(507)).toBe('Not recorded')
+    // Changed past Sentinel: made, and with no temporary policy.
+    expect(statusText(203)).toBe('Not bridged')
+  })
+  it('marks what did not end as a change should', () => {
+    expect([200, 201, 202, 204].map(wentWell)).toEqual([true, true, true, true])
+    expect([203, 207, 400, 424, 500].map(wentWell)).toEqual([false, false, false, false, false])
   })
   it('gives sizes a unit', () => {
     expect(formatBytes(512)).toBe('512 B')

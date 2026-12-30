@@ -482,13 +482,19 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 	return true, nil
 }
 
+// ownMark reports whether an annotation is one Sentinel writes on a policy
+// for itself: no part of what an edit asks for.
+func ownMark(k string) bool {
+	return k == annotationLastChange || k == annotationWritten || k == annotationDeleted
+}
+
 // metaOf is the labels and annotations of an object, as a bridge records them
 // for its policy. Not the mark of the policy's last change: that is the
 // bridge's to write.
 func metaOf(obj *unstructured.Unstructured) string {
 	ann := map[string]string{}
 	for k, v := range obj.GetAnnotations() {
-		if k != annotationLastChange {
+		if !ownMark(k) {
 			ann[k] = v
 		}
 	}
@@ -513,7 +519,7 @@ type metaChanges struct{ Labels, Annotations metaChange }
 func changeOf(was, to map[string]string) metaChange {
 	var c metaChange
 	for k, v := range to {
-		if old, ok := was[k]; (!ok || old != v) && k != annotationLastChange {
+		if old, ok := was[k]; (!ok || old != v) && !ownMark(k) {
 			if c.Set == nil {
 				c.Set = map[string]string{}
 			}
@@ -521,7 +527,7 @@ func changeOf(was, to map[string]string) metaChange {
 		}
 	}
 	for k := range was {
-		if _, ok := to[k]; !ok && k != annotationLastChange {
+		if _, ok := to[k]; !ok && !ownMark(k) {
 			c.Remove = append(c.Remove, k)
 		}
 	}
@@ -1203,6 +1209,7 @@ func (s *Store) removeEnded(ctx context.Context) {
 	for uid, key := range ended {
 		namespace, name, _ := strings.Cut(key, "/")
 		ri := s.policies(namespace)
+		s.outside.own(uid)
 		err := ri.Delete(ctx, name, metav1.DeleteOptions{Preconditions: &metav1.Preconditions{UID: ptrTo(types.UID(uid))}})
 		now, gerr := ri.Get(ctx, name, metav1.GetOptions{})
 		switch {

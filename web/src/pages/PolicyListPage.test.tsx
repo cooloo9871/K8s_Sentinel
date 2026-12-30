@@ -333,6 +333,18 @@ describe('a policy whose mode is being switched', () => {
   })
 })
 
+describe('a policy that something else applies from a repository', () => {
+  it('says so before it is deleted', async () => {
+    server.answers = [[policy({ owner: { tool: 'Helm', kind: 'release', name: 'shop/policies' } }), policy({ name: 'other' })]]
+    await open()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+    expect(screen.getByText('Helm release shop/policies owns this policy and will put its own version back.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[1])
+    expect(screen.queryByText(/owns this policy/)).toBeNull()
+  })
+})
+
 describe('a policy that the cluster keeps', () => {
   it('is not said to be deleted', async () => {
     server.answers = [[policy()]]
