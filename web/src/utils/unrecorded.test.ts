@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { periodText, unrecordedLabel, withUnrecorded, type Unrecorded } from './unrecorded'
 
 const ev = (id: string, time: string) => ({ id, time })
@@ -66,13 +66,77 @@ describe('withUnrecorded', () => {
     expect(rows.slice(0, 2).map(r => 'gap' in r && [r.gap.nodes, r.gap.to])).toEqual([[['w1', 'w3'], undefined], [['w2'], at('06:02:40')]])
   })
 
-  it('keeps apart two periods of one node, and two with an event between them', () => {
+  it('makes one row of the periods of a node with no event between them, that says how much and holds each', () => {
     const rows = withUnrecorded(events, [
       { node: 'w1', from: at('06:02:30'), to: at('06:02:40') },
       { node: 'w1', from: at('06:02:22'), to: at('06:02:26') },
       { node: 'w2', from: at('06:02:10'), to: at('06:02:25') },
+      { node: 'w1', from: at('06:02:05'), to: at('06:02:08') },
     ])
-    expect(rows.map(r => 'event' in r ? r.event.id : r.gap.nodes.join('+'))).toEqual(['w1', 'w1', 'c', 'w2', 'b', 'a'])
+    expect(rows.map(r => 'event' in r ? r.event.id : r.gap.nodes.join('+'))).toEqual(['w1', 'c', 'w2', 'w1', 'b', 'a'])
+    const gap = 'gap' in rows[0] ? rows[0].gap : null
+    expect([gap?.from, gap?.to, gap?.seconds]).toEqual([at('06:02:22'), at('06:02:40'), 14])
+    expect(gap?.parts?.map(p => [p.nodes, p.from, p.to])).toEqual([
+      [['w1'], at('06:02:30'), at('06:02:40')],
+      [['w1'], at('06:02:22'), at('06:02:26')],
+    ])
+    expect('gap' in rows[3] && rows[3].gap.parts).toBeUndefined()
+  })
+
+  it('makes one row of them all when no event is shown, one for each set of nodes', () => {
+    // Sentinel restarted three times, and w1's agent twice by itself.
+    const periods: Unrecorded[] = [
+      // Each node 20 s, a moment apart: 60 s of each was not recorded, not more.
+      ...['01', '03', '05'].flatMap(h => ['w1', 'w2'].map((node, i) => ({ node, from: at(`${h}:00:00.${i}`), to: at(`${h}:00:20.${i}`) }))),
+      { node: 'w1', from: at('02:00:00'), to: at('02:00:05') },
+      { node: 'w1', from: at('04:00:00'), to: at('04:00:05') },
+    ]
+    const rows = withUnrecorded([], periods).map(r => 'gap' in r ? r.gap : null)
+    expect(rows.map(g => [g?.nodes, g?.from, g?.to, g?.seconds, g?.parts?.length])).toEqual([
+      [['w1', 'w2'], at('01:00:00.0'), at('05:00:20.1'), 60, 3],
+      [['w1'], at('02:00:00'), at('04:00:05'), 10, 2],
+    ])
+  })
+
+  it('leaves one that still lasts a row of its own', () => {
+    const rows = withUnrecorded([], [
+      { node: 'w1', from: at('06:02:30') },
+      { node: 'w1', from: at('06:02:22'), to: at('06:02:26') },
+    ])
+    expect(rows.map(r => 'gap' in r && [r.gap.to, r.gap.parts])).toEqual([[undefined, undefined], [at('06:02:26'), undefined]])
+  })
+
+  it('shows the nodes whose oldest periods became one over the same time as one row', () => {
+    const periods: Unrecorded[] = ['w3', 'w1', 'w2'].map((node, i) => (
+      { node, from: `2026-12-29T01:00:00.${i}00Z`, to: `2026-12-29T05:00:00.${i}50Z`, seconds: 600 + i / 10 }))
+    periods.push({ node: 'w4', from: at('01:00:00'), to: at('05:00:00'), seconds: 900 })
+    periods.push({ node: 'w5', from: at('01:00:00'), to: at('05:00:00') })
+    const rows = withUnrecorded(events, periods)
+    expect(rows.map(r => 'gap' in r && [r.gap.nodes, r.gap.seconds])).toEqual(
+      [false, false, [['w1', 'w2', 'w3'], 600.2], [['w4'], 900], [['w5'], undefined], false])
+  })
+
+  it('never says more was not recorded than the time it spans', () => {
+    // Periods of one node that overlap, as after its clock was set back.
+    const joined = withUnrecorded(events, [{ node: 'w1', from: at('01:00:00'), to: at('01:04:20'), seconds: 510 }])
+    expect('gap' in joined[2] && joined[2].gap.seconds).toBe(260)
+    const two = withUnrecorded([], [
+      { node: 'w1', from: at('01:00:00'), to: at('01:04:00') },
+      { node: 'w1', from: at('01:00:10'), to: at('01:04:20') },
+    ])
+    expect('gap' in two[0] && two[0].gap.seconds).toBe(260)
+  })
+
+  it('parses each date once, however many events there are', () => {
+    const t0 = Date.parse(at('00:00:00'))
+    const many = Array.from({ length: 7000 }, (_, i) => ev(String(i), new Date(t0 - i * 90_000).toISOString()))
+    const periods: Unrecorded[] = Array.from({ length: 2000 }, (_, i) => (
+      { node: 'w1', from: new Date(t0 - i * 310_000).toISOString(), to: new Date(t0 - i * 310_000 + 10_000).toISOString() }))
+    const parse = vi.spyOn(Date, 'parse')
+    withUnrecorded(many, periods)
+    const calls = parse.mock.calls.length
+    parse.mockRestore()
+    expect(calls).toBeLessThanOrEqual(many.length + 2 * periods.length)
   })
 
   it('is only the events with no periods', () => {
@@ -91,6 +155,14 @@ describe('unrecordedLabel', () => {
   })
   it('has no end and no length while it lasts', () => {
     expect(unrecordedLabel({ nodes: ['w2'], from: at('06:02:11') })).toBe('w2 · not recorded · 2026/12/29 14:02:11 –')
+  })
+  it('says how much of the time was not recorded when it stands for several periods', () => {
+    expect(unrecordedLabel({ nodes: ['w1'], from: at('00:00:00'), to: at('17:30:00'), seconds: 3000 }))
+      .toBe('w1 · not recorded · 2026/12/29 08:00:00 – 2026/12/30 01:30:00 · 50 min 0 s of 17 h 30 min')
+  })
+  it('gives only the length when all of it was not recorded', () => {
+    expect(unrecordedLabel({ nodes: ['w1'], from: at('01:00:00'), to: at('01:04:20'), seconds: 260 }))
+      .toBe('w1 · not recorded · 2026/12/29 09:00:00 – 09:04:20 · 4 min 20 s')
   })
   it('names up to three nodes and counts more', () => {
     expect(unrecordedLabel({ nodes: ['m1', 'w1', 'w2'], from: at('06:02:11'), to: at('06:03:16') }))

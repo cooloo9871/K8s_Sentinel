@@ -348,64 +348,136 @@ func TestPeriodsAreKeptAsLongAsTheEvents(t *testing.T) {
 	}
 }
 
-// One node whose agent keeps coming back does not take the place of the other
-// nodes' periods, and none of its own time is dropped: the periods closest to
-// each other become one.
-func TestANodesPeriodsAreBoundedWithoutLosingAny(t *testing.T) {
+// An agent that starts again every five minutes, the longest the kubelet holds
+// one back, for a day: ten seconds not recorded each time, fifty minutes in
+// all. What was recorded between them is not shown as not recorded.
+func TestTimeThatWasRecordedIsNotShownAsNotRecorded(t *testing.T) {
 	u, c := periodsAt("2026-12-29T08:00:00Z")
+	for i := 0; i < 300; i++ {
+		stream := fmt.Sprint(i)
+		u.opened("w1", stream)
+		c.pass(5 * time.Minute)
+		u.ended("w1", stream, c.now())
+		c.pass(10 * time.Second)
+	}
+	u.opened("w1", "last")
+
+	var shown, longest time.Duration
+	for _, p := range u.list() {
+		d := p.To.Sub(p.From)
+		shown += d
+		longest = max(longest, d)
+	}
+	if shown != 50*time.Minute || longest != 10*time.Second {
+		t.Errorf("%s shown as not recorded, the longest row %s: want 50m0s and 10s", shown, longest)
+	}
+}
+
+// Over the limit the oldest periods of the node that has the most are kept as
+// one that says how much of its time was not recorded: no second more, none
+// less, and the other nodes keep theirs.
+func TestOverTheLimitTheOldestBecomeOneThatSaysHowMuch(t *testing.T) {
+	u, c := periodsAt("2026-12-29T08:00:00Z")
+	u.keptFor = func() time.Duration { return 90 * 24 * time.Hour }
 	u.opened("other", "a")
 	c.pass(time.Minute)
 	u.ended("other", "a", c.now())
 	c.pass(time.Minute)
 	u.opened("other", "b")
 
-	var made []Unrecorded
-	for i := 0; i < 1200; i++ {
+	began := c.in(5 * time.Minute)
+	const made = maxUnrecorded + 500
+	for i := 0; i < made; i++ {
 		stream := fmt.Sprint(i)
 		u.opened("w1", stream)
-		// Now and then it stays up for an hour.
-		c.pass(15 * time.Second)
-		if i%20 == 0 {
-			c.pass(time.Hour)
-		}
-		from := c.now()
-		u.ended("w1", stream, from)
-		c.pass(time.Second)
-		to := c.now()
-		made = append(made, Unrecorded{Node: "w1", From: from, To: &to})
+		c.pass(5 * time.Minute)
+		u.ended("w1", stream, c.now())
+		c.pass(10 * time.Second)
 	}
 	u.opened("w1", "last")
+	ended := c.now()
 
-	var w1, other []Unrecorded
-	for _, p := range u.list() {
-		if p.Node == "w1" {
-			w1 = append(w1, p)
-		} else {
-			other = append(other, p)
+	got := u.list() // the latest first
+	if len(got) != maxUnrecorded {
+		t.Fatalf("%d periods kept, want %d", len(got), maxUnrecorded)
+	}
+	if p := got[len(got)-1]; p.Node != "other" || p.Seconds != 0 || p.To.Sub(p.From) != time.Minute {
+		t.Errorf("the other node's period = %+v, want its one of a minute", p)
+	}
+	var seconds float64
+	for _, p := range got[:len(got)-2] {
+		if p.Node != "w1" || p.Seconds != 0 || p.To.Sub(p.From) != 10*time.Second {
+			t.Fatalf("%+v: want a period of w1 of 10 s, as it was", p)
+		}
+		seconds += 10
+	}
+	oldest := got[len(got)-2]
+	// The 2000 are the other node's one, w1's 1998 as they were, and this.
+	if want := float64(made-(maxUnrecorded-2)) * 10; oldest.Node != "w1" || oldest.Seconds != want || !oldest.From.Equal(began) {
+		t.Errorf("the oldest of w1 = %+v, want from %s with %v s not recorded", oldest, began, want)
+	}
+	if next := got[len(got)-3]; !oldest.To.Before(next.From) {
+		t.Errorf("the oldest of w1 ends %s, after the next begins, %s", oldest.To, next.From)
+	}
+	if seconds += oldest.Seconds; seconds != made*10 {
+		t.Errorf("%v s said to be not recorded between %s and %s, want %d", seconds, began, ended, made*10)
+	}
+}
+
+// Periods of one node that overlap, as after its clock was set back: the time
+// not recorded is never more than the time the period spans.
+func TestAJoinedPeriodNeverSaysMoreThanItSpans(t *testing.T) {
+	u, c := periodsAt("2026-12-29T08:00:00Z")
+	u.keptFor = func() time.Duration { return 90 * 24 * time.Hour }
+	start := c.now()
+	period := func(from, to time.Duration) Unrecorded {
+		end := start.Add(to)
+		return Unrecorded{Node: "w1", From: start.Add(from), To: &end}
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second Unrecorded
+		span          time.Duration
+	}{
+		{"the second begins before the first ends", period(0, 4*time.Minute), period(10*time.Second, 260*time.Second), 260 * time.Second},
+		{"the second lies inside the first", period(0, 10*time.Minute), period(time.Minute, 2*time.Minute), 10 * time.Minute},
+	} {
+		u.periods = []Unrecorded{tc.first, tc.second}
+		for i := 0; i < maxUnrecorded-1; i++ {
+			u.periods = append(u.periods, period(time.Hour+time.Duration(i)*time.Minute, time.Hour+time.Duration(i)*time.Minute+time.Second))
+		}
+		u.bound()
+		got := u.periods[0]
+		if len(u.periods) != maxUnrecorded || !got.From.Equal(start) || got.To.Sub(got.From) != tc.span || got.Seconds != tc.span.Seconds() {
+			t.Errorf("%s: %d periods, the oldest %v s of %s, want %d and %v s of %s",
+				tc.name, len(u.periods), got.Seconds, got.To.Sub(got.From), maxUnrecorded, tc.span.Seconds(), tc.span)
 		}
 	}
-	if len(other) != 1 || other[0].To.Sub(other[0].From) != time.Minute {
-		t.Errorf("the other node's periods = %+v, want its one of a minute", other)
+}
+
+// The file of v0.100.0, which kept 100 periods of each node, is read as it is.
+func TestTheFileOfTheVersionBeforeIsRead(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "unrecorded.json")
+	old := `{"periods":[` +
+		`{"node":"w1","from":"2026-12-29T07:00:00Z","to":"2026-12-29T07:00:10Z"},` +
+		`{"node":"w2","from":"2026-12-29T07:30:00Z"}],` +
+		`"streaming":{"at":"2026-12-29T07:59:00Z","nodes":["w1"]},"exited":"2026-12-29T07:59:05Z"}`
+	if err := os.WriteFile(path, []byte(old), 0600); err != nil {
+		t.Fatal(err)
 	}
-	if len(w1) != maxUnrecordedPerNode {
-		t.Errorf("%d periods of the node kept, want %d", len(w1), maxUnrecordedPerNode)
+	u, _ := periodsAt("2026-12-29T08:00:00Z")
+	u.load(path, time.Time{})
+	got := u.list()
+	if len(got) != 3 || got[0].Node != "w1" || got[0].To != nil || got[1].Node != "w2" || got[1].To != nil ||
+		got[2].To == nil || got[2].To.Sub(got[2].From) != 10*time.Second || got[2].Seconds != 0 {
+		t.Fatalf("periods = %+v, want the two of the file and Sentinel's time away on w1", got)
 	}
-	for _, m := range made {
-		in := false
-		for _, p := range w1 {
-			in = in || !p.From.After(m.From) && !p.To.Before(*m.To)
-		}
-		if !in {
-			t.Fatalf("the time from %s to %s is in no period any more", m.From, m.To)
-		}
-	}
-	// The long stays are still between periods: what was joined is the short.
-	var covered time.Duration
-	for _, p := range w1 {
-		covered += p.To.Sub(p.From)
-	}
-	if whole := made[len(made)-1].To.Sub(made[0].From); covered > whole/4 {
-		t.Errorf("%s of %s is said to be not recorded: too much was joined", covered, whole)
+	// And what is written is what that version reads: the same names, and one
+	// it does not know only on a period that stands for several.
+	u.save(true)
+	data, _ := os.ReadFile(path)
+	if strings.Contains(string(data), "seconds") {
+		t.Errorf("the file says seconds of a period that stands for one:\n%s", data)
 	}
 }
 
