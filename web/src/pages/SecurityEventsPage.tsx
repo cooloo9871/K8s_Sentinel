@@ -225,9 +225,10 @@ export function SecurityEventsPage() {
     })
 
   // A row of many nodes names them when clicked; one that stands for several
-  // rows shows them below it.
+  // rows shows them below it. Its key is what stays when a further period
+  // joins it, so that it does not close while it is read.
   const gapRows = (gap: UnrecordedRow): React.ReactNode => {
-    const key = unrecordedLabel(gap)
+    const key = `${gap.parts ? 'rows ' : ''}${gap.nodes.join()} ${gap.from}`
     const open = expanded.has(key)
     const label = unrecordedLabel(gap, open && !gap.parts)
     const Chevron = open ? IconChevronDown : IconChevronRight

@@ -117,6 +117,48 @@ describe('the security events list', () => {
     expect(rows()).toEqual([one])
   })
 
+  it('keeps a row open when a further period joins it', async () => {
+    // A node in a restart loop, with no newer event: the row grows as it is read.
+    server.events = []
+    server.periods = [
+      period('w1', '2026-12-29T06:02:11Z', '2026-12-29T06:02:15Z'),
+      period('w1', '2026-12-29T03:00:00Z', '2026-12-29T03:00:10Z'),
+    ]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /14 s of/ }))
+    expect(rows()).toHaveLength(3)
+    server.periods = [period('w1', '2026-12-29T06:03:00Z', '2026-12-29T06:03:06Z'), ...server.periods as Unrecorded[]]
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(rows()).toEqual([
+      'w1 · not recorded · 2026/12/29 11:00:00 – 14:03:06 · 20 s of 3 h 3 min',
+      'w1 · not recorded · 2026/12/29 14:03:00 – 14:03:06 · 6 s',
+      'w1 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s',
+      'w1 · not recorded · 2026/12/29 11:00:00 – 11:00:10 · 10 s',
+    ])
+  })
+
+  it('keeps it open when its two oldest periods become one at the limit', async () => {
+    server.events = []
+    server.periods = [
+      period('w1', '2026-12-29T06:02:11Z', '2026-12-29T06:02:15Z'),
+      period('w1', '2026-12-29T03:00:00Z', '2026-12-29T03:00:10Z'),
+      period('w1', '2026-12-29T01:00:00Z', '2026-12-29T01:00:10Z'),
+    ]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: /24 s of/ }))
+    expect(rows()).toHaveLength(4)
+    server.periods = [
+      period('w1', '2026-12-29T06:02:11Z', '2026-12-29T06:02:15Z'),
+      { node: 'w1', from: '2026-12-29T01:00:00Z', to: '2026-12-29T03:00:10Z', seconds: 20 },
+    ]
+    await act(async () => { await vi.advanceTimersByTimeAsync(10_000) })
+    expect(rows()).toEqual([
+      'w1 · not recorded · 2026/12/29 09:00:00 – 14:02:15 · 24 s of 5 h 2 min',
+      'w1 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s',
+      'w1 · not recorded · 2026/12/29 09:00:00 – 11:00:10 · 20 s of 2 h 0 min',
+    ])
+  })
+
   it('reads them again by itself', async () => {
     await open()
     expect(rows()).toHaveLength(3)
