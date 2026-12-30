@@ -75,6 +75,14 @@ describe('withUnrecorded', () => {
     expect(rows.map(r => 'event' in r ? r.event.id : r.gap.nodes.join('+'))).toEqual(['w1', 'w1', 'c', 'w2', 'b', 'a'])
   })
 
+  it('gives a period that stands for several its own row, with how much of it was not recorded', () => {
+    const rows = withUnrecorded(events, [
+      { node: 'w1', from: at('01:00:00'), to: at('05:00:00'), seconds: 600 },
+      { node: 'w2', from: at('01:00:00'), to: at('05:00:00') },
+    ])
+    expect(rows.map(r => 'gap' in r && [r.gap.nodes, r.gap.seconds])).toEqual([false, false, [['w1'], 600], [['w2'], undefined], false])
+  })
+
   it('is only the events with no periods', () => {
     expect(withUnrecorded(events, [])).toEqual(events.map(event => ({ event })))
   })
@@ -91,6 +99,10 @@ describe('unrecordedLabel', () => {
   })
   it('has no end and no length while it lasts', () => {
     expect(unrecordedLabel({ nodes: ['w2'], from: at('06:02:11') })).toBe('w2 · not recorded · 2026/12/29 14:02:11 –')
+  })
+  it('says how much of the time was not recorded when it stands for several periods', () => {
+    expect(unrecordedLabel({ nodes: ['w1'], from: at('00:00:00'), to: at('17:30:00'), seconds: 3000 }))
+      .toBe('w1 · not recorded · 2026/12/29 08:00:00 – 2026/12/30 01:30:00 · 50 min 0 s of 17 h 30 min')
   })
   it('names up to three nodes and counts more', () => {
     expect(unrecordedLabel({ nodes: ['m1', 'w1', 'w2'], from: at('06:02:11'), to: at('06:03:16') }))

@@ -495,10 +495,18 @@ time away. A version without the file that ran meanwhile was recording until
 it last wrote anything to the data directory (`LastWrite`), and the period
 begins there when that is later; without the file, or with one that cannot be
 read, which is logged, that is where every node's period begins. These are
-times of Sentinel's own clock: an event's time is of its node's. A node has
-100 periods at most. None is dropped for that: the two closest to each other
-become one, so an agent that keeps crashing ends as fewer and longer periods,
-and takes no room from the other nodes.
+times of Sentinel's own clock: an event's time is of its node's. 2000 periods
+are kept at most, of all nodes together, which is a file of about 220 KB.
+Over that, the node that has the most gives up one: its two oldest become one
+period from the beginning of the first to the end of the second, with the
+seconds of it that were not recorded (`seconds`), and Security Events shows
+that row as `50 min 0 s of 17 h 30 min`. No time is dropped and none that was
+recorded is shown as not recorded; what is lost is when exactly within that
+row. The other nodes keep their periods. Until v0.100 the limit was 100 for
+each node and the two closest were joined without that number, so the time
+between them, which was recorded, was shown as not recorded: an agent that
+started again every 5 minutes for a day was shown as 17 h 30 min for its 50
+minutes. Periods joined by that version stay as it wrote them.
 `GET /api/security-events/unrecorded` lists them to every account that reads
 the events, since a period names only a node. They are not events: no count,
 retention limit, alert or export includes them. The events of such a period

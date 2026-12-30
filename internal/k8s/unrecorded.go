@@ -22,12 +22,17 @@ type Unrecorded struct {
 	From time.Time `json:"from"`
 	// Unset while it lasts.
 	To *time.Time `json:"to,omitempty"`
+	// Set when this stands for the node's oldest periods, which are no longer
+	// kept one by one: how many seconds between From and To were not
+	// recorded. The rest of that time was.
+	Seconds float64 `json:"seconds,omitempty"`
 }
 
-// maxUnrecordedPerNode bounds the periods kept of one node. An agent that keeps
-// crashing makes one each time it comes back, and they are not to take the
-// place of the other nodes' periods.
-const maxUnrecordedPerNode = 100
+// maxUnrecorded bounds the periods kept, of all nodes together: what the file,
+// the memory and the page can be at most. About 110 bytes each, so the file
+// is 220 KB at the limit. An agent held back by the kubelet for the five
+// minutes that is its longest makes 288 a day.
+const maxUnrecorded = 2000
 
 // streamLasted is how long a stream has to stay open to count as one that
 // worked. One that ends sooner without a message never recorded anything, and
@@ -119,9 +124,7 @@ func (u *unrecordedPeriods) load(path string, alive time.Time) {
 			u.periods = append(u.periods, Unrecorded{Node: node, From: stopped})
 		}
 	}
-	for node := range u.count() {
-		u.bound(node)
-	}
+	u.bound()
 	u.dirty = true
 }
 
@@ -247,50 +250,55 @@ func (u *unrecordedPeriods) ended(node, stream string, heard time.Time) bool {
 // add keeps a period. The caller holds u.mu.
 func (u *unrecordedPeriods) add(p Unrecorded) {
 	u.periods = append(u.periods, p)
-	u.bound(p.Node)
+	u.bound()
 }
 
-// count is how many periods each node has. The caller holds u.mu.
-func (u *unrecordedPeriods) count() map[string]int {
-	n := map[string]int{}
-	for _, p := range u.periods {
-		n[p.Node]++
-	}
-	return n
-}
-
-// bound keeps no more than maxUnrecordedPerNode periods of a node. None is
-// dropped: the two with the least time between them become one, which says of
-// that time too that it was not recorded. That is said of a few seconds too
-// many, and of no second too few. The caller holds u.mu.
-func (u *unrecordedPeriods) bound(node string) {
-	for {
-		var own []int
-		for i, p := range u.periods {
-			if p.Node == node {
-				own = append(own, i)
+// bound keeps no more than maxUnrecorded periods. Over that, the node that has
+// the most gives up one: its two oldest become one that runs from the first to
+// the end of the second and says how much of that time was not recorded. No
+// second is dropped and none is added, the other nodes keep theirs, and what
+// is lost is when exactly, within that time, the node was not recorded. The
+// caller holds u.mu.
+func (u *unrecordedPeriods) bound() {
+	for len(u.periods) > maxUnrecorded {
+		count := map[string]int{}
+		most := ""
+		for _, p := range u.periods {
+			if count[p.Node]++; count[p.Node] > count[most] {
+				most = p.Node
 			}
 		}
-		if len(own) <= maxUnrecordedPerNode {
-			return
-		}
-		// They are in the order they began, and only the last may be open.
-		at, least := -1, time.Duration(0)
-		for k := 0; k+1 < len(own); k++ {
-			a, b := u.periods[own[k]], u.periods[own[k+1]]
-			if a.To == nil {
+		// They are in the order they began, and only a node's last may be open.
+		first, second := -1, -1
+		for i, p := range u.periods {
+			if p.Node != most {
 				continue
 			}
-			if gap := b.From.Sub(*a.To); at < 0 || gap < least {
-				at, least = k, gap
+			if first < 0 {
+				first = i
+			} else {
+				second = i
+				break
 			}
 		}
-		if at < 0 {
+		// More nodes than the limit, each with its one period: all are kept.
+		if second < 0 || u.periods[first].To == nil || u.periods[second].To == nil {
 			return
 		}
-		u.periods[own[at]].To = u.periods[own[at+1]].To
-		u.periods = append(u.periods[:own[at+1]], u.periods[own[at+1]+1:]...)
+		a, b := &u.periods[first], u.periods[second]
+		a.Seconds = notRecorded(*a) + notRecorded(b)
+		a.To = b.To
+		u.periods = append(u.periods[:second], u.periods[second+1:]...)
 	}
+}
+
+// notRecorded is how many seconds of a period that has ended were not
+// recorded: all of it, unless it stands for several.
+func notRecorded(p Unrecorded) float64 {
+	if p.Seconds > 0 {
+		return p.Seconds
+	}
+	return p.To.Sub(p.From).Seconds()
 }
 
 // gone ends the period of a node that is no longer in the cluster: nothing
