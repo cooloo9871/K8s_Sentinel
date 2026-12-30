@@ -222,8 +222,13 @@ func TestAMultiPlatformImage(t *testing.T) {
 	if got := c.Check(bg, repo+":multi", elsewhere, keys); got.Status != NotSigned || got.Digest != elsewhere {
 		t.Errorf("not one of its platforms: %+v", got)
 	}
-	if got := c.Check(bg, repo+":unsigned", arm, keys); got.Status != NotSigned {
+	if got := entered(reg, newClock()).Check(bg, repo+":unsigned", arm, keys); got.Status != NotSigned {
 		t.Errorf("one platform of an unsigned one: %+v", got)
+	}
+	// Once a signed multi-platform image is known to list a digest, that
+	// holds for the digest under whatever tag a Pod names it.
+	if got := c.Check(bg, repo+":unsigned", arm, keys); got.Status != Signed || got.SignedDigest != top {
+		t.Errorf("a platform known to be of a signed one, under another tag: %+v", got)
 	}
 	// Without a tag there is nothing to say which multi-platform image.
 	if got := c.Check(bg, repo+"@"+amd, "", keys); got.Status != NotSigned {
@@ -248,8 +253,8 @@ func TestWhatACheckAsksOfTheRegistry(t *testing.T) {
 	}{
 		{"without the referrers API", false, want{
 			signed3:  []string{"HEAD manifests/TAG", "GET referrers/IMAGE", "GET manifests/sha256-IMAGE", "GET manifests/BUNDLE", "GET blobs/BLOB"},
-			signed2:  []string{"HEAD manifests/TAG", "GET manifests/sha256-IMAGE", "GET manifests/sha256-IMAGE.sig", "GET blobs/BLOB"},
-			unsigned: []string{"HEAD manifests/TAG", "GET manifests/sha256-IMAGE", "GET manifests/sha256-IMAGE.sig"},
+			signed2:  []string{"HEAD manifests/TAG", "GET referrers/IMAGE", "GET manifests/sha256-IMAGE", "GET manifests/sha256-IMAGE.sig", "GET blobs/BLOB"},
+			unsigned: []string{"HEAD manifests/TAG", "GET referrers/IMAGE", "GET manifests/sha256-IMAGE", "GET manifests/sha256-IMAGE.sig"},
 		}},
 		{"with the referrers API", true, want{
 			signed3:  []string{"HEAD manifests/TAG", "GET referrers/IMAGE", "GET manifests/BUNDLE", "GET blobs/BLOB"},

@@ -16,22 +16,43 @@
 // The first check of an image is, at most, one request for what the tag
 // points to (none when the digest is known), one or two for the list of what
 // refers to the image, and two for each signature read, until one is by a
-// key: 4 or 5 requests for a signed image, 3 or 4 for one that is not signed.
-// A registry that hands out tokens is asked for one per repository, two more
+// key: 4 requests for a signed image on a registry with the referrers API
+// and 5 on one without, 3 and 4 for one that is not signed, and one more for
+// an unsigned image known by a digest, to ask whether the registry has it. A
+// registry that hands out tokens is asked for one per repository, two more
 // requests, and again when it runs out (60 seconds to 10 minutes).
 //
 // After that the answers are kept in memory: "signed by this key" for 24
 // hours, "not signed" for 30 seconds, what a tag points to for 10 seconds. So
-// a cluster of N signed images costs their registries about 5 N requests
-// when Sentinel starts and once a day after, and one request for each look at
-// a tag in between. Whoever calls decides how often that is.
+// an image that is signed and known by its digest costs nothing more for a
+// day; one known by its tag costs one request at each look more than 10
+// seconds after the last; and one that is not signed is asked about in full
+// at each look more than 30 seconds after the last. Whoever calls decides
+// how often it looks.
 //
 // Every one of these is bounded whatever the registry answers: 50 requests
 // and 30 seconds a check, 10 seconds and 1 MiB an answer, 10 signatures of
-// each format an image, 4 requests at a time over all registries and 10 a
-// second to one. A registry that fails, or says it is asked too often, is
-// left alone for a while, and the checks of it in that time are answered
-// from the failure.
+// each format an image and 5 pages of a list, one check at a time of one
+// registry and 4 over all, each sending one request at a time, and no more
+// than 10 requests a second to one registry. A check waits its turn for as
+// long as it must, and its 30 seconds begin when the turn comes. A registry
+// that fails, or says it is asked too often, is left alone for a while, and
+// the checks of it in that time are answered from the failure.
+//
+// # What "signed" means
+//
+// That a signature by the key over this digest is in the registry: what
+// `cosign verify --key KEY --insecure-ignore-tlog` means (cosign 3:
+// `--rekor-threshold=0`). The transparency log is not asked, signed
+// timestamps are not read, and a certificate is not a key: a keyless
+// signature is "not signed". An answer of "signed" is kept for 24 hours, so a
+// signature taken out of the registry is missed for up to that long; a key
+// taken out of the policy is missed at once.
+//
+// A node may report the digest of its own platform's image where the
+// signature is of the multi-platform image a tag points to. Such a digest is
+// signed once a signed multi-platform image of its repository is found to
+// list it, and that is kept for the digest, under whatever tag it is named.
 //
 // # Where it will go
 //
@@ -42,6 +63,12 @@
 // Sentinel under Registries, which is for an Admin of the whole cluster to
 // do: those are reached wherever they are, with their login, their
 // certificate authority, and over plain HTTP if entered so.
+//
+// The login of an entered registry goes to the registry and to the token
+// service the registry names, on whatever host that is, as a container
+// runtime's does; it is not sent where the registry merely redirects. For
+// an entered registry neither of those is held to public addresses: such a
+// registry keeps its images in a store of its own often enough.
 package imagesig
 
 import (
@@ -125,7 +152,9 @@ type Options struct {
 	lookup  func(context.Context, string) ([]netip.Addr, error)
 	spacing time.Duration
 	timeout time.Duration
-	onSend  func(host string)
+	// How long one check may take, once its turn has come.
+	checkTimeout time.Duration
+	onSend       func(host string)
 }
 
 // Checker checks images and remembers the answers. One is enough for a
@@ -157,6 +186,9 @@ func New(opts Options) *Checker {
 	}
 	if opts.timeout == 0 {
 		opts.timeout = requestTimeout
+	}
+	if opts.checkTimeout == 0 {
+		opts.checkTimeout = checkTimeout
 	}
 	if opts.spacing == 0 {
 		opts.spacing = requestSpacing
@@ -204,13 +236,61 @@ func (c *Checker) Check(ctx context.Context, image, running string, keys []Key) 
 	if len(keys) == 0 {
 		return Result{Status: NotChecked, Code: CodeImageName, Reason: "The policy has no key", At: c.now()}
 	}
-	ctx, cancel := context.WithTimeout(ctx, checkTimeout)
+	if res, ok := c.remembered(ref, running, keys); ok {
+		return res
+	}
+	// One check of a registry at a time, and four over all. A check waits
+	// here for as long as it must: once it has begun, what it waits for is
+	// its registry and nothing else, so that a registry is never said to be
+	// slow because the verifier was busy.
+	e := c.endpoint(ref.Registry)
+	for _, place := range []chan struct{}{e.turn, c.slots} {
+		select {
+		case place <- struct{}{}:
+			defer func() { <-place }()
+		case <-ctx.Done():
+			return Result{Status: NotChecked, Code: CodeTimeout, Reason: "The check was given up before its turn came", At: c.now()}
+		}
+	}
+	ctx, cancel := context.WithTimeout(ctx, c.opts.checkTimeout)
 	defer cancel()
-	s := &session{c: c, e: c.endpoint(ref.Registry), ctx: ctx}
+	s := &session{c: c, e: e, ctx: ctx}
 
 	res := c.check(s, ref, running, keys)
 	res.Requests = s.requests
 	return res
+}
+
+// remembered answers without a turn for an image known to be signed.
+func (c *Checker) remembered(ref Ref, running string, keys []Key) (Result, bool) {
+	digest := running
+	if digest == "" {
+		digest = ref.Digest
+	}
+	now := c.now()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if digest == "" {
+		kept, ok := c.tags[ref.Registry+"/"+ref.Repository+":"+ref.Tag]
+		if !ok || now.Sub(kept.at) >= tagFor {
+			return Result{}, false
+		}
+		digest = kept.digest
+	}
+	return c.keptSigned(ref.Registry+"/"+ref.Repository+"@"+digest, keys, now)
+}
+
+// keptSigned is the kept answer that one of the keys signed. Only the keys
+// the policy has now are asked about, so what a removed key once signed is
+// not found again. c.mu is held.
+func (c *Checker) keptSigned(at string, keys []Key, now time.Time) (Result, bool) {
+	for _, k := range keys {
+		if r, ok := c.signed[at+"|"+k.Fingerprint]; ok && now.Sub(r.At) < signedFor {
+			r.Key = k.Name
+			return r, true
+		}
+	}
+	return Result{}, false
 }
 
 func (c *Checker) check(s *session, ref Ref, running string, keys []Key) Result {
@@ -226,7 +306,9 @@ func (c *Checker) check(s *session, ref Ref, running string, keys []Key) Result 
 		}
 		digest = d
 	}
-	res, err := c.checkDigest(s, ref, digest, keys)
+	// A digest that was not just read from the registry may be one it does
+	// not have.
+	res, err := c.checkDigest(s, ref, digest, keys, !known)
 	if err != nil {
 		return c.notChecked(s, digest, err)
 	}
@@ -249,14 +331,19 @@ func (c *Checker) check(s *session, ref Ref, running string, keys []Key) Result 
 	if !lists {
 		return res
 	}
-	via, err := c.checkDigest(s, ref, top, keys)
+	via, err := c.checkDigest(s, ref, top, keys, true)
 	if err != nil {
 		return c.notChecked(s, digest, err)
 	}
 	if via.Status != Signed {
 		return res
 	}
+	// Kept for this digest too: neither what the multi-platform image lists
+	// nor its signature can change.
 	via.Digest = digest
+	c.mu.Lock()
+	keep(c.signed, ref.Registry+"/"+ref.Repository+"@"+digest+"|"+via.Fingerprint, via, signedFor, c.now())
+	c.mu.Unlock()
 	return via
 }
 
@@ -430,18 +517,16 @@ func keysID(keys []Key) string {
 // checkDigest answers for one digest in one repository: from what is kept,
 // or from the registry. A signature is looked for where the image is: one
 // beside the same digest in another repository is not read.
-func (c *Checker) checkDigest(s *session, ref Ref, digest string, keys []Key) (Result, error) {
+//
+// exists says the registry is known to have the image. Of one it may not
+// have, "not signed" is not said before it has been asked.
+func (c *Checker) checkDigest(s *session, ref Ref, digest string, keys []Key, exists bool) (Result, error) {
 	at := ref.Registry + "/" + ref.Repository + "@" + digest
 	now := c.now()
 	c.mu.Lock()
-	// Only the keys the policy has now are asked about, so what a removed
-	// key once signed is not found again.
-	for _, k := range keys {
-		if r, ok := c.signed[at+"|"+k.Fingerprint]; ok && now.Sub(r.At) < signedFor {
-			c.mu.Unlock()
-			r.Key = k.Name
-			return r, nil
-		}
+	if r, ok := c.keptSigned(at, keys, now); ok {
+		c.mu.Unlock()
+		return r, nil
 	}
 	// And "not signed" was said of exactly these keys.
 	r, ok := c.unsigned[at+"|"+keysID(keys)]
@@ -457,6 +542,11 @@ func (c *Checker) checkDigest(s *session, ref Ref, digest string, keys []Key) (R
 	if err != nil {
 		return Result{}, err
 	}
+	if res.Status == NotSigned && res.Signatures == 0 && !exists {
+		if err := s.has(ref, digest); err != nil {
+			return Result{}, err
+		}
+	}
 	res.Digest, res.At = digest, c.now()
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -466,6 +556,21 @@ func (c *Checker) checkDigest(s *session, ref Ref, digest string, keys []Key) (R
 		keep(c.unsigned, at+"|"+keysID(keys), res, notSignedFor, res.At)
 	}
 	return res, nil
+}
+
+// has asks the registry whether it has the image.
+func (s *session) has(ref Ref, digest string) error {
+	resp, err := s.get(http.MethodHead, "/v2/"+ref.Repository+"/manifests/"+digest, acceptManifest, scope(ref), 0)
+	if err != nil {
+		return err
+	}
+	switch resp.status {
+	case http.StatusOK:
+		return nil
+	case http.StatusNotFound:
+		return fail(CodeNotFound, "the registry has no image of this name and digest")
+	}
+	return fail(CodeAnswer, "the registry answered HTTP %d for the image", resp.status)
 }
 
 // keep stores an answer, making room first: of what has run out, and if the
@@ -500,7 +605,7 @@ func (c *Checker) read(s *session, ref Ref, digest string, keys []Key) (Result, 
 		}
 	}
 
-	bundles, err := c.referrers(s, ref, digest)
+	bundles, unread, err := c.referrers(s, ref, digest)
 	if err != nil {
 		return Result{}, err
 	}
@@ -529,7 +634,10 @@ func (c *Checker) read(s *session, ref Ref, digest string, keys []Key) (Result, 
 		return Result{}, fail(CodeAnswer, "the registry answered HTTP %d for the image's signatures", resp.status)
 	}
 	var m manifest
-	if resp.status == http.StatusOK && json.Unmarshal(resp.body, &m) == nil {
+	if resp.status == http.StatusOK {
+		if json.Unmarshal(resp.body, &m) != nil {
+			return Result{}, fail(CodeAnswer, "the registry's signature tag of the image cannot be read")
+		}
 		var layers []descriptor
 		for _, l := range m.Layers {
 			if l.Annotations[legacyAnnotation] != "" {
@@ -564,6 +672,8 @@ func (c *Checker) read(s *session, ref Ref, digest string, keys []Key) (Result, 
 	}
 
 	switch {
+	case unread:
+		return Result{}, fail(CodeTooMany, "the registry lists what refers to the image in more than the %d pages the verifier reads, and no signature by one of the policy's keys is in those", maxReferrerPages)
 	case more > 0:
 		// Not "not signed": the one by a key may be among those not read.
 		return Result{}, fail(CodeTooMany, "the image has %d more signatures than the %d of each kind the verifier reads, and none of those read is by one of the policy's keys", more, maxSignatures)
@@ -584,57 +694,85 @@ func plural(n int, word string) string {
 
 // referrers lists the Sigstore bundles that refer to a digest: from the
 // referrers API, or on a registry without it from the tag that stands in.
-func (c *Checker) referrers(s *session, ref Ref, digest string) ([]descriptor, error) {
-	e := s.e
-	e.mu.Lock()
-	skipAPI := !e.referrers && c.now().Sub(e.referrersAt) < referrersMemory && !e.referrersAt.IsZero()
-	e.mu.Unlock()
+// unread says the list went on beyond the pages that are read.
+//
+// Whether a registry has the API is asked every time. What one repository
+// answers says nothing of the next: a Pod may name a repository the registry
+// does not have.
+func (c *Checker) referrers(s *session, ref Ref, digest string) (out []descriptor, unread bool, err error) {
+	add := func(body []byte) error {
+		var index manifest
+		if json.Unmarshal(body, &index) != nil {
+			return fail(CodeAnswer, "the registry's list of what refers to the image cannot be read")
+		}
+		for _, d := range index.Manifests {
+			if strings.HasPrefix(d.ArtifactType, bundleTypePrefix) && digestRE.MatchString(d.Digest) {
+				out = append(out, d)
+			}
+		}
+		return nil
+	}
 
-	var body []byte
-	if !skipAPI {
-		resp, err := s.get(http.MethodGet, "/v2/"+ref.Repository+"/referrers/"+digest, acceptIndex, scope(ref), maxManifestBytes)
+	path := "/v2/" + ref.Repository + "/referrers/" + digest
+	for page := 1; ; page++ {
+		resp, err := s.get(http.MethodGet, path, acceptIndex, scope(ref), maxManifestBytes)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		// A registry without the API answers 404, or 400 or 405 for a path
 		// it takes to be something else.
-		has := resp.status == http.StatusOK
-		if !has && resp.status != http.StatusNotFound && resp.status != http.StatusBadRequest && resp.status != http.StatusMethodNotAllowed {
-			return nil, fail(CodeAnswer, "the registry answered HTTP %d for what refers to the image", resp.status)
+		if page == 1 && (resp.status == http.StatusNotFound || resp.status == http.StatusBadRequest || resp.status == http.StatusMethodNotAllowed) {
+			break
 		}
-		e.mu.Lock()
-		e.referrers, e.referrersAt = has, c.now()
-		e.mu.Unlock()
-		if has {
-			body = resp.body
+		if resp.status != http.StatusOK {
+			return nil, false, fail(CodeAnswer, "the registry answered HTTP %d for what refers to the image", resp.status)
+		}
+		if err := add(resp.body); err != nil {
+			return nil, false, err
+		}
+		next := nextPage(resp.header.Get("Link"))
+		if next == "" {
+			return out, false, nil
+		}
+		if page == maxReferrerPages {
+			return out, true, nil
+		}
+		// The next page is on the registry, wherever the link points.
+		u, err := url.Parse(next)
+		if err != nil || (u.Host != "" && "//"+u.Host != strings.TrimPrefix(strings.TrimPrefix(s.e.base, "https:"), "http:")) || !strings.HasPrefix(u.Path, "/v2/") {
+			return nil, false, fail(CodeAnswer, "the registry names a next page of what refers to the image that is not its own")
+		}
+		path = u.RequestURI()
+	}
+
+	hex := strings.TrimPrefix(digest, "sha256:")
+	resp, err := s.get(http.MethodGet, "/v2/"+ref.Repository+"/manifests/sha256-"+hex, acceptIndex, scope(ref), maxManifestBytes)
+	if err != nil {
+		return nil, false, err
+	}
+	switch resp.status {
+	case http.StatusOK:
+		return out, false, add(resp.body)
+	case http.StatusNotFound:
+		return nil, false, nil
+	}
+	return nil, false, fail(CodeAnswer, "the registry answered HTTP %d for what refers to the image", resp.status)
+}
+
+// nextPage is the address a Link header gives for the next page, "" for none.
+func nextPage(link string) string {
+	for _, part := range strings.Split(link, ",") {
+		target, params, _ := strings.Cut(strings.TrimSpace(part), ">")
+		if !strings.HasPrefix(target, "<") {
+			continue
+		}
+		for _, p := range strings.Split(params, ";") {
+			if p = strings.TrimSpace(p); p == `rel="next"` || p == "rel=next" {
+				return target[1:]
+			}
 		}
 	}
-	if body == nil {
-		hex := strings.TrimPrefix(digest, "sha256:")
-		resp, err := s.get(http.MethodGet, "/v2/"+ref.Repository+"/manifests/sha256-"+hex, acceptIndex, scope(ref), maxManifestBytes)
-		if err != nil {
-			return nil, err
-		}
-		switch resp.status {
-		case http.StatusOK:
-			body = resp.body
-		case http.StatusNotFound:
-			return nil, nil
-		default:
-			return nil, fail(CodeAnswer, "the registry answered HTTP %d for what refers to the image", resp.status)
-		}
-	}
-	var index manifest
-	if json.Unmarshal(body, &index) != nil {
-		return nil, fail(CodeAnswer, "the registry's list of what refers to the image cannot be read")
-	}
-	var out []descriptor
-	for _, d := range index.Manifests {
-		if strings.HasPrefix(d.ArtifactType, bundleTypePrefix) && digestRE.MatchString(d.Digest) {
-			out = append(out, d)
-		}
-	}
-	return out, nil
+	return ""
 }
 
 // bundle fetches the Sigstore bundle a referrer holds. What is not one comes

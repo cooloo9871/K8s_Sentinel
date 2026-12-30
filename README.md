@@ -67,6 +67,7 @@ In-repo references:
 | [docs/install.md](docs/install.md) | Cilium and Tetragon setup with the flags explained, install options, Trivy Operator and air-gapped vulnerability databases, persistent storage, environment variables, resources, RBAC |
 | [docs/audit-webhook.md](docs/audit-webhook.md) | Wiring the kube-apiserver audit log to Sentinel for full admission-event coverage, and the audit forwarders that do it on OpenShift |
 | [docs/features.md](docs/features.md) | Every feature in detail, and what to know before switching on enforcement |
+| [docs/signed-images.md](docs/signed-images.md) | What Sentinel's check of an image signature reads and what it does not compared with `cosign verify`, how long an answer is kept, what it asks of a registry |
 | [docs/architecture.md](docs/architecture.md) | How the pieces fit together — ingestion pipelines, topology decisions, known limitations |
 
 ## License

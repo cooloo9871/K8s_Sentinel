@@ -21,7 +21,8 @@ func signedBy(k Key, msg, sig []byte) bool {
 		if ecdsa.VerifyASN1(pub, h256[:], sig) {
 			return true
 		}
-		// cosign 3 hashes with the curve's own size; cosign 2 with SHA-256.
+		// cosign hashes with the curve's own size. SHA-256, above, is taken
+		// for every curve: what older versions signed with.
 		switch pub.Curve.Params().BitSize {
 		case 384:
 			h := sha512.Sum384(msg)

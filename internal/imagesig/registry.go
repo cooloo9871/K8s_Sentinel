@@ -38,7 +38,8 @@ const (
 	checkTimeout   = 30 * time.Second
 	dialTimeout    = 5 * time.Second
 
-	// Requests to all registries at one time: what bounds the memory held.
+	// Checks under way at one time over all registries, each sending one
+	// request at a time: what bounds the memory held. Of one registry, one.
 	maxConcurrent = 4
 	// To one registry, no closer together than this: 10 a second.
 	requestSpacing = 100 * time.Millisecond
@@ -49,8 +50,9 @@ const (
 	minRateHoldOff = 60 * time.Second
 	maxRateHoldOff = time.Hour
 
-	referrersMemory = time.Hour
-	maxTokens       = 256
+	// Pages of a registry's list of what refers to an image that are read.
+	maxReferrerPages = 5
+	maxTokens        = 256
 )
 
 // Registry is a registry entered in Sentinel (Vulnerabilities, Registries):
@@ -132,6 +134,8 @@ var notPublic = []netip.Prefix{
 	netip.MustParsePrefix("240.0.0.0/4"),
 	netip.MustParsePrefix("64:ff9b::/96"), // IPv4 reached through IPv6
 	netip.MustParsePrefix("64:ff9b:1::/48"),
+	netip.MustParsePrefix("2002::/16"), // 6to4: an IPv4 address inside
+	netip.MustParsePrefix("2001::/32"), // Teredo: likewise
 }
 
 // publicName tells whether a host name could be one on the Internet. A name
@@ -170,9 +174,8 @@ type endpoint struct {
 	nextAt    time.Time
 	holdUntil time.Time
 	holdFor   *failure
-	// Whether the registry has the referrers API, and when that was learnt.
-	referrers   bool
-	referrersAt time.Time
+	// turn is held by the one check of this registry that is under way.
+	turn chan struct{}
 }
 
 type token struct {
@@ -213,7 +216,7 @@ func (c *Checker) endpoint(registry string) *endpoint {
 			delete(c.endpoints, k)
 		}
 	}
-	e := &endpoint{host: registry, entered: entered, sig: sig, tokens: map[string]token{}}
+	e := &endpoint{host: registry, entered: entered, sig: sig, tokens: map[string]token{}, turn: make(chan struct{}, 1)}
 	scheme := "https"
 	if entered != nil && entered.PlainHTTP {
 		scheme = "http"
@@ -395,12 +398,6 @@ func (s *session) do(client *http.Client, req *http.Request, limit int64) (*resp
 	s.requests++
 	if err := s.e.pace(s.ctx, s.c); err != nil {
 		return nil, err
-	}
-	select {
-	case s.c.slots <- struct{}{}:
-		defer func() { <-s.c.slots }()
-	case <-s.ctx.Done():
-		return nil, s.e.transportFailure(s.ctx.Err())
 	}
 	s.c.count(s.e.host)
 	resp, err := client.Do(req)
