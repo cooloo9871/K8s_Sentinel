@@ -175,10 +175,10 @@ export function SignedImagesPage() {
               <Table className="table-fixed">
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="w-28 xl:w-40">Result</TableHead>
+                    <TableHead className="w-28 xl:w-32">Result</TableHead>
                     <TableHead>Image</TableHead>
-                    <TableHead className="w-28">Namespace</TableHead>
-                    <TableHead className="w-[22%]">Workload</TableHead>
+                    <TableHead className="w-24 xl:w-28">Namespace</TableHead>
+                    <TableHead className="w-[20%]">Workload</TableHead>
                     <TableHead className="w-28 xl:w-44">Checked</TableHead>
                   </TableRow>
                 </TableHeader>
