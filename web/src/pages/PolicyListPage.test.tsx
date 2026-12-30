@@ -5,7 +5,7 @@ import type { PolicyRecord } from '../api/types'
 
 // The server: what the list answers with, read by read. The last answer is
 // repeated. Every read is counted.
-const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0 }))
+const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '', applied: [] as string[], held: '', stops: [] as unknown[], stopped: 0 }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -18,8 +18,21 @@ vi.mock('../api/client', async (actual) => ({
       if (answer instanceof Error) throw answer
       return structuredClone(answer)
     },
-    delete: async () => {},
-    setMode: async () => {},
+    delete: async () => server.held ? { status: 202, data: { held: server.held } } : { status: 200 },
+    applyWithoutBridge: async (name: string, namespace?: string) => {
+      if (server.refuse) throw { response: { data: { error: server.refuse } } }
+      server.applied.push(`${namespace}/${name}`)
+    },
+    setMode: async () => { if (server.refuse) throw { response: { data: { error: server.refuse } } } },
+  },
+  // Set all to Monitoring, answer by answer: what is thrown is thrown.
+  modeApi: {
+    stop: async () => {
+      const answer = server.stops[Math.min(server.stopped, server.stops.length - 1)]
+      server.stopped++
+      if (!(answer as { left?: string[] }).left) throw answer
+      return answer
+    },
   },
 }))
 vi.mock('../layout/AuthContext', () => ({ useAuth: () => ({ can: () => true, limited: false }) }))
@@ -49,7 +62,13 @@ beforeEach(() => {
   server.answers = []
   server.reads = 0
   server.hold = 0
+  server.refuse = ''
+  server.applied = []
+  server.held = ''
+  server.stops = []
+  server.stopped = 0
   toast.error.mockClear()
+  toast.success.mockClear()
 })
 afterEach(() => {
   cleanup()
@@ -212,5 +231,165 @@ describe('a change made on the list', () => {
     cleanup()
     await pass(60_000)
     expect(server.reads).toBe(1)
+  })
+})
+
+// A mode is switched behind a temporary policy, which takes seconds on every
+// node: the row says how far it is, and the policy is nobody's to change until
+// it has ended.
+describe('a policy whose mode is being switched', () => {
+  const changing = (loaded: number) => policy({ change: { mode: 'Protect', loaded, of: 3 } })
+
+  it('shows the mode it is going to and on how many nodes it is, and reads every second until it has ended', async () => {
+    server.answers = [[changing(0)], [changing(2)], [policy({ mode: 'Protect' })]]
+    await open()
+    const row = screen.getByText('block-shells').closest('tr') as HTMLElement
+    expect(row).toHaveTextContent('Protect')
+    expect(row).toHaveTextContent('0 / 3 nodes')
+    expect(row.querySelector('[role="combobox"]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled()
+
+    await pass(1000)
+    expect(server.reads).toBe(2)
+    expect(row).toHaveTextContent('2 / 3 nodes')
+
+    await pass(1000)
+    expect(server.reads).toBe(3)
+    expect(row).not.toHaveTextContent('nodes')
+    expect(row.querySelector('[role="combobox"]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled()
+
+    await pass(60_000)
+    expect(server.reads).toBe(3)
+  })
+
+  it('goes on reading through a read that fails', async () => {
+    server.answers = [[changing(0)], new Error('502') as never, [changing(1)], [policy({ mode: 'Protect' })]]
+    await open()
+    await pass(3000)
+    expect(server.reads).toBe(4)
+    expect(screen.getByText('block-shells').closest('tr')).not.toHaveTextContent('nodes')
+  })
+
+  it('says why a change was not made', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it' })]]
+    await open()
+    expect(screen.getByText('Not changed: w2 did not load it')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Apply without bridge' })).toBeNull()
+  })
+
+  it('offers to make it without a temporary policy when it can be, asks first, and reads again', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true })], [policy()]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    expect(server.applied).toEqual([])
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('Apply without bridge?')
+    fireEvent.click(screen.getAllByRole('button', { name: 'Apply without bridge' }).slice(-1)[0])
+    await pass(0)
+    expect(server.applied).toEqual(['shop/block-shells'])
+    expect(toast.success).toHaveBeenCalledWith('block-shells: applied')
+    expect(screen.queryByText(/Not changed/)).toBeNull()
+  })
+
+  it('shows whose change it applies and the change itself, and nothing more', async () => {
+    const offer = { by: 'bob', changes: [
+      { path: 'spec.kprobes[0].selectors[0].matchActions[0].action', before: 'Post', after: 'Sigkill' },
+      { path: 'metadata.labels.tier', after: 'front' },
+    ] }
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true, offer })]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog).toHaveTextContent("bob's change of block-shells")
+    const rows = [...dialog.querySelectorAll('tbody tr')].map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent))
+    expect(rows).toEqual([
+      ['spec.kprobes[0].selectors[0].matchActions[0].action', 'Post', 'Sigkill'],
+      ['metadata.labels.tier', '—', 'front'],
+    ])
+    expect([...dialog.querySelectorAll('th')].map(th => th.textContent)).toEqual(['Field', 'Before', 'After'])
+    expect(dialog.querySelectorAll('p')).toHaveLength(1)
+    expect(dialog).not.toHaveTextContent('not listed')
+  })
+
+  it('says how many changed fields it does not list', async () => {
+    const offer = { by: 'bob', changes: [{ path: 'spec.a', before: '1', after: '2' }], more: 3 }
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true, offer })]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('3 more changed fields are not listed.')
+  })
+
+  it('says what the server says when that cannot be done any more', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true })]]
+    server.refuse = 'the policy was changed since; edit it again'
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Apply without bridge' }).slice(-1)[0])
+    await pass(0)
+    expect(toast.error).toHaveBeenCalledWith('the policy was changed since; edit it again')
+  })
+})
+
+describe('a policy that something else applies from a repository', () => {
+  it('says so before it is deleted', async () => {
+    server.answers = [[policy({ owner: { tool: 'Helm', kind: 'release', name: 'shop/policies' } }), policy({ name: 'other' })]]
+    await open()
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[0])
+    expect(screen.getByText('Helm release shop/policies owns this policy and will put its own version back.')).toBeInTheDocument()
+    fireEvent.click(screen.getByRole('button', { name: 'Cancel' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Delete' })[1])
+    expect(screen.queryByText(/owns this policy/)).toBeNull()
+  })
+})
+
+describe('a policy that the cluster keeps', () => {
+  it('is not said to be deleted', async () => {
+    server.answers = [[policy()]]
+    server.held = 'held by the finalizer example.com/hold'
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    fireEvent.click(screen.getAllByRole('button', { name: /^Delete/ }).slice(-1)[0])
+    await pass(0)
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('block-shells is not deleted yet: held by the finalizer example.com/hold')
+  })
+})
+
+describe('Set all to Monitoring', () => {
+  const press = async () => {
+    server.answers = [[policy({ mode: 'Protect' })], [policy()]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Set all to Monitoring' }))
+    await act(async () => { fireEvent.click(screen.getAllByRole('button', { name: 'Set all to Monitoring' }).pop()!) })
+  }
+
+  // A proxy that cuts the request, a connection lost: the switch goes on in
+  // Sentinel, and the page asks until Sentinel says how it ended.
+  it('says how it ended when the answer did not arrive', async () => {
+    server.stops = [{ response: { status: 504, data: '<html>' } }, new Error('Network Error'), { left: [] }]
+    await press()
+    expect(server.stopped).toBe(1)
+    expect(toast.error).not.toHaveBeenCalled()
+    expect(screen.getByRole('button', { name: 'Setting all to Monitoring…' })).toHaveProperty('disabled', true)
+    await pass(3000)
+    expect(server.stopped).toBe(2)
+    expect(toast.error).not.toHaveBeenCalled()
+    await pass(3000)
+    expect(server.stopped).toBe(3)
+    expect(toast.success).toHaveBeenCalledWith('All policies set to Monitoring')
+    expect(toast.error).not.toHaveBeenCalled()
+    await pass(60_000)
+    expect(server.stopped).toBe(3)
+  })
+
+  it('says what Sentinel refused at once', async () => {
+    server.stops = [{ response: { status: 500, data: { error: 'Not every policy was set to Monitoring. Still in Protect: shop/a.' } } }]
+    await press()
+    expect(toast.error).toHaveBeenCalledWith('Not every policy was set to Monitoring. Still in Protect: shop/a.')
+    await pass(60_000)
+    expect(server.stopped).toBe(1)
   })
 })

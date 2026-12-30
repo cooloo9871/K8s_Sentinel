@@ -29,6 +29,7 @@ func TestAnImageLockIsNotEditedByHand(t *testing.T) {
 	client := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), map[schema.GroupVersionResource]string{
 		gvr: "TracingPolicyNamespacedList",
 	})
+	dryRuns(client)
 	if _, err := client.Resource(gvr).Namespace("shop").Create(context.Background(), lock, metav1.CreateOptions{}); err != nil {
 		t.Fatal(err)
 	}

@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"k8s.io/client-go/dynamic"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -46,7 +47,12 @@ type auditServer struct {
 	registry string // the URL of a registry that answers
 	hook     string // the URL of a webhook that answers
 	secret   []byte
+	cluster  *k8s.Store
+	ctx      context.Context // the caller's, when it is not there to the end
 }
+
+// clientOver is the cluster client a server is given, over the fake one.
+var clientOver = func(c dynamic.Interface) dynamic.Interface { return c }
 
 func newAuditServer(t *testing.T) *auditServer {
 	t.Helper()
@@ -80,8 +86,9 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		lists[schema.GroupVersionResource{Group: gvr[0], Version: gvr[1], Resource: gvr[2]}] = kind
 	}
 	dyn := dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), lists)
+	dryRuns(dyn)
 	typed := k8sfake.NewSimpleClientset()
-	cluster := k8s.NewStore(dyn, typed, nil, at("templates.json"))
+	cluster := k8s.NewStore(clientOver(dyn), typed, nil, at("templates.json"))
 	cluster.LoadInternalNetworks(at("internal-networks.json"))
 
 	answers := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -96,7 +103,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 	alerts, syslogs, registries := alert.NewStore(at("alerts.json")), rsyslog.NewStore(at("rsyslog.json")), registry.NewStore(at("registries.json"))
 	space := &audit.Space{Free: 10 << 30, Total: 20 << 30}
 	s := &auditServer{
-		t: t, dyn: dyn, typed: typed, dir: dir, space: space,
+		t: t, dyn: dyn, typed: typed, dir: dir, space: space, cluster: cluster,
 		users: users, registry: answers.URL, hook: answers.URL + "/services/T0/B0/",
 		secret: []byte("0123456789abcdef0123456789abcdef"),
 	}
@@ -114,7 +121,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		Store: cluster, Users: users, Roles: auth.NewRoleStore(at("roles.json")), Secret: s.secret,
 		Alerts: alerts, Dispatcher: alert.NewDispatcher(alerts, events, admissions),
 		Rsyslog: syslogs, RsyslogDispatch: rsyslog.NewDispatcher(syslogs, events, admissions),
-		Admission: admissions, Security: events, Audit: s.log,
+		Admission: admissions, Security: events, Audit: s.log, SetAllMark: at("set-all-monitoring.json"),
 		Registries: registries, RegistryScans: registry.NewScanner(registries, at("scans"), func(context.Context, registry.Config, string) ([]registry.Finding, error) {
 			return nil, nil
 		}),
@@ -144,6 +151,9 @@ func (s *auditServer) as(account, method, path string, body any) (*httptest.Resp
 	req := httptest.NewRequest(method, path, strings.NewReader(raw))
 	req.RemoteAddr = "192.0.2.10:4711"
 	req.AddCookie(&http.Cookie{Name: "sentinel_token", Value: token})
+	if s.ctx != nil {
+		req = req.WithContext(s.ctx)
+	}
 	newest := func() string {
 		if p := s.log.Page(context.Background(), audit.Query{Limit: 1}); len(p.Entries) == 1 {
 			return p.Entries[0].ID

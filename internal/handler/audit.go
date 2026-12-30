@@ -528,6 +528,9 @@ type auditRec struct {
 	verb, action string
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
+	// What applies the policy from a repository and will put its own version
+	// back over this change: see ownedBy.
+	owner string
 	// room sets room aside for the entry of an administrator's taking an
 	// account away, when that needs room: see takes.
 	room func() *logRefusal
@@ -682,6 +685,8 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 			return e
 		}
 		e.Outbound = detail.outbound
+	} else if detail.owner != "" {
+		e.Reason = detail.owner + " owns it."
 	}
 	schema, classified := auditKinds[spec.kind]
 	if !classified {

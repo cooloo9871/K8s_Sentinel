@@ -4,8 +4,15 @@ import { formatTWTime, parseTWTime } from './time'
 // A failed action is worth spotting: an attempt that was rejected still says
 // what someone tried to do. Shown as words rather than the HTTP code.
 export function statusText(status: number): string {
+  // Asked for and under way: how it ended is an entry of its own.
+  if (status === 202) return 'Started'
+  // Not ended as a change should: the entry says what is missing or left.
+  if (status === 207) return 'Incomplete'
+  // Changed past Sentinel: made, with no temporary policy.
+  if (status === 203) return 'Not bridged'
   if (status >= 200 && status < 300) return 'Success'
   switch (status) {
+    case 424: return 'Not changed'
     case 400: return 'Rejected'
     case 401: return 'Unauthorized'
     case 403: return 'Denied'
@@ -16,6 +23,11 @@ export function statusText(status: number): string {
   }
   if (status >= 500) return 'Error'
   return 'Failed'
+}
+
+/** Whether an entry ended as a change should. */
+export function wentWell(status: number): boolean {
+  return status >= 200 && status < 300 && status !== 207 && status !== 203
 }
 
 /** Which one was acted on. An entry from before v0.96 may have only `target`. */

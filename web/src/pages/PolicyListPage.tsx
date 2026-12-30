@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { IconRefresh } from '@tabler/icons-react'
+import { IconLoader2, IconRefresh } from '@tabler/icons-react'
 import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { formatTWTime } from '../utils/time'
@@ -24,12 +24,19 @@ import { policyApi, modeApi, namespaceApi } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import type { PolicyRecord } from '../api/types'
+import { ownerSays } from '../utils/policyOwner'
 
 // The list does not wait for Tetragon, which takes seconds to load a policy
 // and one policy at a time. After a change, and while a policy's state is not
 // known, the page reads again by itself: after each of these waits, less and
 // less often, for some five minutes in all.
 const READ_AGAIN = [5, 3, 4, 6, 8, 10, 15, 20, 30, 30, 30, 60, 60].map(s => s * 1000)
+// While a policy is being changed, which is seconds, every second.
+const READ_CHANGING = 1000
+// Set all to Monitoring with no answer: asked again this often, for this long.
+const STOP_AGAIN = 3000
+const STOP_FOR = 10 * 60_000
+const changing = (list: PolicyRecord[]) => list.some(p => p.change)
 
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
@@ -49,12 +56,14 @@ export function PolicyListPage() {
   const [search, setSearch] = useState('')
   const [nsFilter, setNsFilter] = useState<string[]>([])
   const [deleteTarget, setDeleteTarget] = useState<PolicyRecord | null>(null)
+  const [applyTarget, setApplyTarget] = useState<PolicyRecord | null>(null)
   const [pendingModeChange, setPendingModeChange] = useState<{
     policy: PolicyRecord
     mode: 'Monitoring' | 'Protect'
   } | null>(null)
 
   const [modeModal, setModeModal] = useState(false)
+  const [stopping, setStopping] = useState(false)
 
   // Image Lockdown
   const [lockOpen, setLockOpen] = useState(false)
@@ -105,9 +114,9 @@ export function PolicyListPage() {
   const reads = useRef(0)
 
   // A read of the page's own: no skeleton, and nothing said if it fails.
-  const readAgain = (n = 0) => {
+  const readAgain = (n = 0, soon = false) => {
     clearTimeout(again.current)
-    if (n >= READ_AGAIN.length) return
+    if (!soon && n >= READ_AGAIN.length) return
     again.current = setTimeout(async () => {
       const read = ++reads.current
       let list: PolicyRecord[] | undefined
@@ -116,8 +125,9 @@ export function PolicyListPage() {
       } catch { /* the list stays as it is */ }
       if (left.current || read !== reads.current) return
       if (list) setPolicies(list)
-      if (!list || list.some(p => p.pending)) readAgain(n + 1)
-    }, READ_AGAIN[n])
+      if (list ? changing(list) : soon) readAgain(0, true)
+      else if (!list || list.some(p => p.pending)) readAgain(n + 1)
+    }, soon ? READ_CHANGING : READ_AGAIN[n])
   }
 
   const fetchPolicies = async (showSpinner = false, changed = false) => {
@@ -128,7 +138,8 @@ export function PolicyListPage() {
       if (read !== reads.current) return
       setPolicies(list)
       hasLoaded.current = true
-      if (changed || list.some(p => p.pending)) readAgain()
+      if (changing(list)) readAgain(0, true)
+      else if (changed || list.some(p => p.pending)) readAgain()
     } catch {
       if (read !== reads.current) return
       toast.error('Failed to load policies')
@@ -148,37 +159,62 @@ export function PolicyListPage() {
 
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
 
+  // The switch is carried out on the server whether or not its answer arrives.
+  // When none does (a proxy that cut the request, a connection lost), asking
+  // again joins the one under way and is answered when that is done.
   const handleStopEnforcing = async () => {
-    try {
-      await modeApi.stop()
-      toast.success('All policies set to Monitoring')
-    } catch {
-      toast.error('Failed to set all policies to Monitoring')
+    setStopping(true)
+    for (const until = Date.now() + STOP_FOR; ;) {
+      try {
+        const { left: kept } = await modeApi.stop()
+        if (kept?.length) toast.error(`All policies set to Monitoring. Could not be removed: ${kept.join(', ')}`)
+        else toast.success('All policies set to Monitoring')
+        break
+      } catch (e) {
+        const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+        if (!msg && Date.now() < until && !left.current) {
+          await new Promise(r => setTimeout(r, STOP_AGAIN))
+          continue
+        }
+        toast.error(msg || 'Failed to set all policies to Monitoring')
+        break
+      }
     }
+    setStopping(false)
     fetchPolicies(false, true)
   }
 
   const handleDelete = async () => {
     if (!deleteTarget) return
     try {
-      await policyApi.delete(deleteTarget.name, deleteTarget.namespace)
-      toast.success('Policy deleted')
+      const res = await policyApi.delete(deleteTarget.name, deleteTarget.namespace)
+      // 202: the cluster keeps it, and the list still has it.
+      if (res?.status === 202) toast.error(`${deleteTarget.name} is not deleted yet: ${res.data?.held ?? 'the cluster keeps it'}`)
+      else toast.success('Policy deleted')
       fetchPolicies(false, true)
     } catch {
       toast.error('Failed to delete policy')
     }
   }
 
-  const handleModeChange = async (p: PolicyRecord, mode: 'Monitoring' | 'Protect') => {
-    setPolicies((prev) =>
-      prev.map((x) =>
-        x.name === p.name && x.namespace === p.namespace ? { ...x, mode } : x
-      )
-    )
+  const handleApply = async () => {
+    if (!applyTarget) return
     try {
-      await policyApi.setMode(p.name, p.namespace, mode)
-      toast.success(`${p.name}: mode set to ${mode}`)
-      readAgain()
+      await policyApi.applyWithoutBridge(applyTarget.name, applyTarget.namespace)
+      toast.success(`${applyTarget.name}: applied`)
+    } catch (e) {
+      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      toast.error(msg || `Failed to apply ${applyTarget.name}`)
+    }
+    fetchPolicies(false, true)
+  }
+
+  const handleModeChange = async (p: PolicyRecord, mode: 'Monitoring' | 'Protect') => {
+    try {
+      const res = await policyApi.setMode(p.name, p.namespace, mode)
+      // 202: started, and the row says how far it is.
+      if (res?.status !== 202) toast.success(`${p.name}: mode set to ${mode}`)
+      fetchPolicies(false, true)
     } catch (e) {
       const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
       toast.error(msg || `Failed to update mode for ${p.name}`)
@@ -219,8 +255,8 @@ export function PolicyListPage() {
             Refresh
           </Button>
           {isAdmin && !limited && enforcing > 0 && (
-            <Button variant="outline" size="sm" onClick={() => setModeModal(true)}>
-              Set all to Monitoring
+            <Button variant="outline" size="sm" onClick={() => setModeModal(true)} disabled={stopping}>
+              {stopping ? 'Setting all to Monitoring…' : 'Set all to Monitoring'}
             </Button>
           )}
           {isAdmin && (
@@ -276,6 +312,17 @@ export function PolicyListPage() {
                         {p.imageBlocked && (
                           <Badge variant="destructive" className="mt-1" title={p.imageBlocked}>New image blocked, set to Monitoring</Badge>
                         )}
+                        {p.notChanged && (
+                          <div>
+                            {/* A node's name can be long: it wraps, and stays in its column. */}
+                            <Badge variant="destructive" className="mt-1 h-auto max-w-full justify-start rounded-xl text-left whitespace-normal">Not changed: {p.notChanged}</Badge>
+                          </div>
+                        )}
+                        {p.canApply && isAdmin && (
+                          <Button variant="outline" size="xs" className="mt-1.5" onClick={() => setApplyTarget(p)}>
+                            Apply without bridge
+                          </Button>
+                        )}
                         {p.ownLog && (
                           <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
                         )}
@@ -286,7 +333,13 @@ export function PolicyListPage() {
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        {isAdmin ? (
+                        {p.change ? (
+                          <div className="flex items-center gap-2 whitespace-nowrap">
+                            <Badge variant={MODE_VARIANT[p.change.mode ?? ''] ?? 'outline'}>{p.change.mode}</Badge>
+                            <IconLoader2 size={14} className="animate-spin text-muted-foreground" />
+                            <span className="text-xs text-muted-foreground">{p.change.loaded} / {p.change.of} nodes</span>
+                          </div>
+                        ) : isAdmin ? (
                           <Select
                             value={p.mode === 'Mixed' ? 'Mixed' : p.mode}
                             onValueChange={(v) =>
@@ -326,6 +379,7 @@ export function PolicyListPage() {
                             <Button
                               variant="outline"
                               size="sm"
+                              disabled={!!p.change}
                               onClick={() =>
                                 navigate(`/policies/tracing/${p.name}/edit?namespace=${p.namespace ?? ''}`)
                               }
@@ -335,6 +389,7 @@ export function PolicyListPage() {
                             <Button
                               variant="destructive"
                               size="sm"
+                              disabled={!!p.change}
                               onClick={() => setDeleteTarget(p)}
                             >
                               Delete
@@ -412,6 +467,47 @@ export function PolicyListPage() {
         </AlertDialogContent>
       </AlertDialog>
 
+      <AlertDialog open={!!applyTarget} onOpenChange={(open) => { if (!open) setApplyTarget(null) }}>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-2xl">
+          <AlertDialogHeader>
+            <AlertDialogTitle>Apply without bridge?</AlertDialogTitle>
+            <AlertDialogDescription>
+              {applyTarget?.offer?.by ? `${applyTarget.offer.by}'s change of ` : ''}<strong>{applyTarget?.name}</strong> is
+              made at once. Each node stops nothing and records nothing under it for about a second while it loads it again.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          {!!applyTarget?.offer?.changes?.length && (
+            <div className="max-h-80 overflow-y-auto rounded-md border">
+              <Table className="table-fixed">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="h-8 w-2/5 text-xs">Field</TableHead>
+                    <TableHead className="h-8 text-xs">Before</TableHead>
+                    <TableHead className="h-8 text-xs">After</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {applyTarget.offer.changes.map((c) => (
+                    <TableRow key={c.path} className="hover:bg-transparent">
+                      {[c.path, c.before ?? '—', c.after ?? '—'].map((text, i) => (
+                        <TableCell key={i} className="py-1.5 align-top font-mono text-xs break-all whitespace-pre-wrap">{text}</TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+          {!!applyTarget?.offer?.more && (
+            <div className="text-xs text-muted-foreground">{applyTarget.offer.more} more changed fields are not listed.</div>
+          )}
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleApply}>Apply without bridge</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
       {/* Every policy back to Monitoring */}
       <AlertDialog open={modeModal} onOpenChange={setModeModal}>
         <AlertDialogContent>
@@ -440,6 +536,7 @@ export function PolicyListPage() {
               <div>
                 Switch <strong>{pendingModeChange?.policy.name}</strong> to{' '}
                 <strong>{pendingModeChange?.mode.toUpperCase()}</strong>?
+                {pendingModeChange?.policy.owner && <p className="mt-2">{ownerSays(pendingModeChange.policy.owner)}</p>}
                 {pendingModeChange?.mode === 'Protect' && (
                   <p className="mt-2 text-destructive">
                     ⚠ Protect mode will actively kill violating processes for this policy.
@@ -472,8 +569,11 @@ export function PolicyListPage() {
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Delete Policy</AlertDialogTitle>
-            <AlertDialogDescription>
-              Are you sure you want to delete <strong>{deleteTarget?.name}</strong>?
+            <AlertDialogDescription asChild>
+              <div>
+                Are you sure you want to delete <strong>{deleteTarget?.name}</strong>?
+                {deleteTarget?.owner && <p className="mt-2">{ownerSays(deleteTarget.owner)}</p>}
+              </div>
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

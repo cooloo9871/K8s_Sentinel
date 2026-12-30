@@ -13,12 +13,12 @@ import { ScopeFilter } from '../components/ScopeFilter'
 import { CELL_WRAP } from '../components/SettingsLayout'
 import { formatTWTime, parseTWTime } from '../utils/time'
 import {
-  auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, type AuditFilter,
+  auditParams, changeValue, entryIP, entryName, formatBytes, lowSpace, noFilter, statusText, wentWell, type AuditFilter,
 } from '../utils/audit'
 
 function StatusBadge({ status }: { status: number }) {
   return (
-    <Badge variant={status >= 200 && status < 300 ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
+    <Badge variant={wentWell(status) ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
       {statusText(status)}
     </Badge>
   )
@@ -67,6 +67,12 @@ function Detail({ row }: { row: AuditEntry }) {
   if (e.kind) items.push({ label: 'Kind', value: e.kind })
   if (e.method) items.push({ label: 'Request', value: `${e.method} ${e.path}` })
   if (e.resourceVersion) items.push({ label: 'Resource version', value: e.resourceVersion })
+  if (e.bridge) {
+    items.push({ label: 'Bridged', value: `${e.bridge.seconds} s` })
+    if (e.bridge.nodes?.length) items.push({ label: 'Nodes', value: e.bridge.nodes.join(', ') })
+    if (e.bridge.notReady?.length) items.push({ label: 'Not ready', value: e.bridge.notReady.join(', ') })
+    if (e.bridge.notConfirmed?.length) items.push({ label: 'Not confirmed', value: e.bridge.notConfirmed.join(', ') })
+  }
 
   const changes = e.changes ?? []
   return (

@@ -106,7 +106,7 @@ func TestQuarantineStateIsNotClaimedWithoutCilium(t *testing.T) {
 // still answers, without a state.
 func TestQuarantineStateIsNotClaimedWithoutPermission(t *testing.T) {
 	s := stateStore(t, quarantinedPod(time.Now()), endpoint("k8s:app=web"), true)
-	s.client.(interface {
+	s.client.(signing).Interface.(interface {
 		PrependReactor(verb, resource string, reaction k8stesting.ReactionFunc)
 	}).PrependReactor("get", "ciliumendpoints", func(k8stesting.Action) (bool, runtime.Object, error) {
 		return true, nil, k8serrors.NewForbidden(ciliumEndpointGVR.GroupResource(), "compromised", nil)

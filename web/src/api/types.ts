@@ -36,14 +36,31 @@ export interface PolicyRecord {
   inactive?: string
   /** Whether Tetragon loaded it is not known yet. Shown as nothing. */
   pending?: boolean
+  /** A change under way: the mode it is going to, and on how many nodes it is. */
+  change?: { mode?: string; loaded: number; of: number }
+  /** Why the last change was not made. */
+  notChanged?: string
+  // That change can be made without a temporary policy.
+  canApply?: boolean
+  /** What that writes: whose change it is, and the fields. */
+  offer?: { by?: string; changes: { path: string; before?: string; after?: string }[]; more?: number }
+  resourceVersion?: string
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */
   imageBlocked?: string
   ownLog?: boolean
+  /** What applies it from a repository: an Argo CD application, a Flux Kustomization or HelmRelease, a Helm release. */
+  owner?: PolicyOwner
   createdBy: string
   createdAt: string
   rawYaml: string
+}
+
+export interface PolicyOwner {
+  tool: string
+  kind: string
+  name: string
 }
 
 export interface TetragonEvent {
@@ -71,4 +88,6 @@ export interface CreatePolicyPayload {
   form?: PolicyFormInput
   action?: string
   rawYaml?: string
+  /** The version the editor read the policy at: an edit of an older one is refused. */
+  resourceVersion?: string
 }
