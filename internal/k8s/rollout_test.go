@@ -591,6 +591,40 @@ func TestRolloutsRecalledFromStoredEvents(t *testing.T) {
 	s.want(s.marks(), nil, "no mark")
 }
 
+// A Sentinel of before these events that ran on the data for a while (a
+// downgrade) writes them back without what they said of the rollout. The
+// event still says that the workload was reported for the policy: a version
+// whose pods were there by then is not reported a second time.
+func TestAnEventThatLostItsDetailStillCountsAsReported(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	stored := s.r.look(s.now.Add(15*time.Second), s.snapshot(), []PolicyRecord{s.policies["shop/web-allow"]})
+	if len(stored) != 1 {
+		t.Fatalf("stored = %+v", stored)
+	}
+	said := stored[0]
+	said.Rollout = nil
+	s.now = s.now.Add(15 * time.Second)
+
+	s.r = &rollouts{}
+	s.r.recall(said, 1)
+	s.r.recall(TetragonEvent{Type: "kprobe", Action: "kill", Time: s.now.Add(-10 * time.Second).Format(time.RFC3339Nano),
+		Namespace: "shop", Pod: "web-v2-a", Container: "app", Binary: "/bin/date", PolicyName: "web-allow"}, 7)
+	s.quiet(3, "a rollout reported before the downgrade")
+	s.want(s.marks(), webMark, "the mark is back")
+
+	// A version made after that event is another rollout.
+	s.start("web-v2-a", "app")
+	s.pod("Deployment/web", "v3", "web-v3-a").CreationTimestamp = metav1.NewTime(s.now)
+	s.newest["shop/Deployment/web"] = "v3"
+	s.r = &rollouts{}
+	s.r.recall(said, 1)
+	s.now = s.now.Add(5 * time.Second)
+	s.blocked("web-v3-a", "/bin/zap")
+	s.want(s.look(), []string{"shop/web-allow blocks Deployment shop/web v3: /bin/zap ×1; 1 restarting, 4 running"}, "the next version")
+}
+
 func TestKillsRememberedAreBounded(t *testing.T) {
 	defer func(n int) { maxKillsRemembered = n }(maxKillsRemembered)
 	maxKillsRemembered = 50

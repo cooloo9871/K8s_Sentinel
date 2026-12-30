@@ -225,6 +225,10 @@ type rollouts struct {
 	snap  *podSnapshot
 	kills map[killKey]*killed
 	known map[rolloutKey]*blockedRollout
+	// When a workload was last reported for a policy (by its name) in an
+	// event that no longer says of which version: a Sentinel of before these
+	// events, run on the data for a while, writes them back without it.
+	said map[[2]string]time.Time
 }
 
 // note takes a security event as it arrives.
@@ -242,6 +246,18 @@ func (r *rollouts) recall(e TetragonEvent, count int) {
 		key := rolloutKey{workloadKey(e.Namespace, Workload{Kind: d.Kind, Name: d.Name}), d.Version, covKey(d.PolicyNamespace, e.PolicyName)}
 		// Standing until a look finds its pods running.
 		r.known[key] = &blockedRollout{standing: true, detail: *d}
+		return
+	}
+	if e.Function == EventRolloutBlocked {
+		kind, name, _ := strings.Cut(e.Pod, "/")
+		if at, err := time.Parse(time.RFC3339Nano, e.Time); err == nil {
+			if r.said == nil {
+				r.said = map[[2]string]time.Time{}
+			}
+			if key := [2]string{workloadKey(e.Namespace, Workload{Kind: kind, Name: name}), e.PolicyName}; at.After(r.said[key]) {
+				r.said[key] = at
+			}
+		}
 		return
 	}
 	what := e.FilePath
@@ -489,6 +505,14 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 				r.known[key] = b
 				knownOf[workload] = append(knownOf[workload], key)
 				reported[key] = true
+				// Said already, of a version whose pods were there by then.
+				if at, said := r.said[[2]string{workload, rec.Name}]; said {
+					for _, pod := range fresh {
+						if !pod.Created.After(at) {
+							reported[key] = false
+						}
+					}
+				}
 			}
 			b.standing = true
 		}

@@ -615,12 +615,12 @@ func (s *Store) Run(ctx context.Context, k8sStore *k8s.Store) {
 // are what it tells a blocked rollout by.
 func (s *Store) Recall(k8sStore *k8s.Store) {
 	for _, e := range s.List() {
-		if e.Action != "kill" && e.Rollout == nil {
+		if e.Action != "kill" && e.Function != k8s.EventRolloutBlocked {
 			continue
 		}
 		k8sStore.RecallSecurityEvent(k8s.TetragonEvent{
 			Time: e.Time, Namespace: e.Namespace, Pod: e.Pod, Container: e.Container, Binary: e.Binary,
-			FilePath: e.FilePath, Action: e.Action, PolicyName: e.PolicyName, Rollout: e.Rollout,
+			FilePath: e.FilePath, Function: e.Function, Action: e.Action, PolicyName: e.PolicyName, Rollout: e.Rollout,
 		}, e.Count)
 	}
 }
