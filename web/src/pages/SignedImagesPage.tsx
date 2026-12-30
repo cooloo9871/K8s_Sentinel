@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { Fragment, useCallback, useEffect, useRef, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import axios from 'axios'
 import { signedImagesApi, type SignedImageResult, type SignedImageRow, type SignedImagesPageData } from '../api/client'
@@ -172,7 +172,9 @@ export function SignedImagesPage() {
                       className={row.result === 'not-signed' ? 'bg-destructive/5 hover:bg-destructive/10' : undefined}>
                       <TableCell className="align-top"><Result row={row} /></TableCell>
                       <TableCell className="align-top whitespace-normal">
-                        <span className="break-all font-mono text-xs">{row.image}</span>
+                        <span className="font-mono text-xs [overflow-wrap:anywhere]">
+                          {row.image.split('/').map((part, i) => <Fragment key={i}>{i > 0 && <>/<wbr /></>}{part}</Fragment>)}
+                        </span>
                         {reasonOf(row) && (
                           <p className="mt-1 text-xs text-muted-foreground">
                             {reasonOf(row)}
