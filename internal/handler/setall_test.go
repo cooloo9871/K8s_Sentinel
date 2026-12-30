@@ -255,3 +255,81 @@ func TestAnOldUnfinishedSetAllIsSaidAndNotCarriedOut(t *testing.T) {
 		t.Errorf("the mark is still there: %v", err)
 	}
 }
+
+// The Sentinel that finishes a Set all to Monitoring after a kill is itself
+// stopped in the ordinary way, as a rollout or a drain stops it: the switch
+// is not cut short by that. It runs to its end, and the mark is there until
+// it has ended, so that a Sentinel killed before then leaves it to the next.
+func TestSetAllBeingFinishedIsNotDroppedWhenSentinelIsStopped(t *testing.T) {
+	s := enforcing(t, 6)
+	mark := filepath.Join(s.dir, "set-all-monitoring.json")
+	by, _ := json.Marshal(setAllMark{By: "root", At: time.Now().Add(-time.Minute)})
+	if err := os.WriteFile(mark, by, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, stop := context.WithCancel(context.Background())
+	defer stop()
+	marked := map[int]bool{}
+	var mu sync.Mutex
+	s.onWrite(func(n int) {
+		if n == 2 {
+			stop()
+		}
+		_, err := os.Stat(mark)
+		mu.Lock()
+		marked[n] = err == nil
+		mu.Unlock()
+	})
+	FinishSetAll(ctx, s.cluster, s.log, mark)
+	if left := s.inProtect(); len(left) > 0 {
+		t.Errorf("still in Protect after the stop: %v", left)
+	}
+	for n, there := range marked {
+		if !there {
+			t.Errorf("the mark was gone at write %d, before the run had ended", n)
+		}
+	}
+	if len(marked) < 6 {
+		t.Errorf("writes: %d, want one for each policy", len(marked))
+	}
+	p := s.log.Page(context.Background(), audit.Query{Limit: 1})
+	if len(p.Entries) != 1 {
+		t.Fatal("no entry")
+	}
+	if e, _ := s.log.Get(p.Entries[0].ID); e.User != "root" || e.Status != http.StatusOK || len(e.Changes) != 6 {
+		t.Errorf("entry: %+v", e)
+	}
+	if _, err := os.Stat(mark); !os.IsNotExist(err) {
+		t.Errorf("the mark is still there when it has ended: %v", err)
+	}
+}
+
+// A mark dated ahead of the clock was written by a clock that was wrong, or
+// not by Sentinel. How long ago it was asked cannot be told from it, so it is
+// not carried out, however long it lies there; a clock that differs by
+// seconds from one Sentinel to the next is not that.
+func TestASetAllMarkedAheadOfTheClockIsNotCarriedOut(t *testing.T) {
+	for ahead, carried := range map[time.Duration]bool{20 * time.Second: true, 3 * time.Minute: false, 3 * time.Hour: false} {
+		s := enforcing(t, 2)
+		mark := filepath.Join(s.dir, "set-all-monitoring.json")
+		by, _ := json.Marshal(setAllMark{By: "root", At: time.Now().Add(ahead)})
+		if err := os.WriteFile(mark, by, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		FinishSetAll(context.Background(), s.cluster, s.log, mark)
+		if left := s.inProtect(); (len(left) == 0) != carried {
+			t.Errorf("a mark %s ahead: in Protect %v, carried out should be %v", ahead, left, carried)
+		}
+		p := s.log.Page(context.Background(), audit.Query{Limit: 1})
+		if len(p.Entries) != 1 {
+			t.Fatalf("a mark %s ahead: no entry", ahead)
+		}
+		e, _ := s.log.Get(p.Entries[0].ID)
+		if want := map[bool]int{true: http.StatusOK, false: statusNotChanged}[carried]; e.User != "root" || e.Status != want {
+			t.Errorf("a mark %s ahead: entry %+v", ahead, e)
+		}
+		if _, err := os.Stat(mark); !os.IsNotExist(err) {
+			t.Errorf("a mark %s ahead is still there: %v", ahead, err)
+		}
+	}
+}

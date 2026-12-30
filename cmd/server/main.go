@@ -124,7 +124,11 @@ func main() {
 	// installers make. Without it, one of this pod's own.
 	store.SetBridgeKeys(bridgeKeyFiles(data)...)
 	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
-	go handler.FinishSetAll(ctx, store, auditStore, data("set-all-monitoring.json"))
+	setAllFinished := make(chan struct{})
+	go func() {
+		defer close(setAllFinished)
+		handler.FinishSetAll(ctx, store, auditStore, data("set-all-monitoring.json"))
+	}()
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
@@ -301,6 +305,13 @@ func main() {
 	defer cancel()
 	if err := srv.Shutdown(shutdownCtx); err != nil {
 		log.Printf("server shutdown error: %v", err)
+	}
+	// A Set all to Monitoring that is being finished after a kill is waited
+	// for, as one that a request started is by the shutdown above. One that
+	// takes longer keeps its mark, and the next Sentinel carries on.
+	select {
+	case <-setAllFinished:
+	case <-shutdownCtx.Done():
 	}
 	// The events received and not yet stored or written: the lists are
 	// written a second behind what arrives.

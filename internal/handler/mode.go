@@ -38,6 +38,11 @@ type setAllRun struct {
 // Sentinel left unfinished may be for the next Sentinel to carry it out.
 const setAllLimit = 10 * time.Minute
 
+// How far ahead of this Sentinel's clock the time in what a killed Sentinel
+// left may be: the clocks of two nodes differ by seconds. Further ahead, it
+// was written by a clock that was wrong, and how long ago cannot be told.
+const setAllClocks = time.Minute
+
 const setAllAction = "PUT /api/mode"
 
 // setMode sets every tracing policy to Monitoring. Protect is not accepted
@@ -174,8 +179,13 @@ type setAllMark struct {
 
 // FinishSetAll carries out the Set all to Monitoring that a Sentinel before
 // this one was killed in the middle of, and writes how it ended, in the name
-// of the account that asked. One that is too old is not carried out: the
-// entry says that it was not finished.
+// of the account that asked. One that is too old, or dated ahead of the
+// clock, is not carried out: the entry says that it was not finished.
+//
+// Like the one a request starts, it is not cut short when Sentinel is told to
+// stop: ctx ending does not end it, and what stops Sentinel waits for it (see
+// main). The mark goes when it has ended. A Sentinel that is gone before then
+// leaves the mark, and the next one carries on.
 func FinishSetAll(ctx context.Context, store *k8s.Store, entries *audit.Store, mark string) {
 	data, err := os.ReadFile(mark)
 	if err != nil {
@@ -186,12 +196,12 @@ func FinishSetAll(ctx context.Context, store *k8s.Store, entries *audit.Store, m
 	_ = json.Unmarshal(data, &m)
 	spec := auditRoutes[setAllAction]
 	e := audit.Entry{User: m.By, Action: spec.action, Kind: spec.kind, Verb: spec.verb, Status: http.StatusOK}
-	if time.Since(m.At) > setAllLimit {
+	if age := time.Since(m.At); age > setAllLimit || age < -setAllClocks {
 		e.Status, e.Reason = statusNotChanged, "Sentinel was stopped while it set the policies to Monitoring. Not finished: policies can be in Protect still."
 		entries.Record(e)
 		return
 	}
-	ctx, cancel := context.WithTimeout(ctx, setAllLimit)
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), setAllLimit)
 	defer cancel()
 	was, now, _, err := stopAll(ctx, store)
 	names := make([]string, 0, len(was))
