@@ -49,6 +49,8 @@ type PolicyRecord struct {
 	// an earlier one is not said of this one.
 	UID        string `json:"-"`
 	Generation int64  `json:"-"`
+	// The version an editor read: an edit that names another is refused.
+	ResourceVersion string `json:"resourceVersion,omitempty"`
 	// The workload ("Kind/name") an image lock was made for. Sentinel writes
 	// such a policy's list itself, so it is not edited by hand.
 	ImageLock string `json:"imageLock,omitempty"`
@@ -62,10 +64,11 @@ type PolicyRecord struct {
 	Change     *PolicyChange `json:"change,omitempty"`
 	NotChanged string        `json:"notChanged,omitempty"`
 	// That change can be made without a bridge: see ApplyWithoutBridge.
-	CanApply  bool   `json:"canApply,omitempty"`
-	CreatedBy string `json:"createdBy"` // sentinel username or "k8s-apply"
-	CreatedAt string `json:"createdAt"`
-	RawYAML   string `json:"rawYaml"`
+	CanApply  bool         `json:"canApply,omitempty"`
+	Offer     *PolicyOffer `json:"offer,omitempty"`
+	CreatedBy string       `json:"createdBy"` // sentinel username or "k8s-apply"
+	CreatedAt string       `json:"createdAt"`
+	RawYAML   string       `json:"rawYaml"`
 }
 
 // Store manages TracingPolicy and TracingPolicyNamespaced CRDs.
@@ -926,7 +929,7 @@ func (s *Store) Get(ctx context.Context, name, namespace string) (PolicyRecord, 
 // Apply creates a policy from a TracingPolicy struct, or changes the one
 // there is. It reports whether a change was started that goes on by itself:
 // see apply.
-func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy string) (changing bool, err error) {
+func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy, read string) (changing bool, err error) {
 	data, err := json.Marshal(tp)
 	if err != nil {
 		return false, fmt.Errorf("marshal policy: %w", err)
@@ -935,11 +938,15 @@ func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy st
 	if err := json.Unmarshal(data, &obj.Object); err != nil {
 		return false, fmt.Errorf("unmarshal to unstructured: %w", err)
 	}
-	return s.apply(ctx, obj, createdBy)
+	return s.apply(ctx, obj, createdBy, read)
 }
 
+// ErrStale is for a manifest that was read before the policy was last
+// changed: applying it would put what was read then over that change.
+var ErrStale = errors.New("the policy was changed since it was opened; open it again")
+
 // ApplyRaw applies a raw YAML string to the cluster, detecting scope from the namespace field.
-func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) (changing bool, err error) {
+func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy, read string) (changing bool, err error) {
 	jsonBytes, err := yaml.YAMLToJSON([]byte(rawYAML))
 	if err != nil {
 		return false, fmt.Errorf("invalid YAML: %w", err)
@@ -954,10 +961,17 @@ func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) 
 	// outright — before the AlreadyExists that routes to Update — so without
 	// this an edit could never save, while the same YAML passed kubectl edit.
 	// The update paths below re-read the current resourceVersion themselves.
+	//
+	// The version it carries is the one it was read at: an edit made from
+	// what was read before someone else's change is refused (see apply). An
+	// editor whose text no longer carries it says it in read.
+	if v := obj.GetResourceVersion(); v != "" {
+		read = v
+	}
 	obj.SetResourceVersion("")
 	obj.SetUID("")
 	obj.SetManagedFields(nil)
-	return s.apply(ctx, obj, createdBy)
+	return s.apply(ctx, obj, createdBy, read)
 }
 
 // Delete removes a policy by name and optional namespace. held says what
@@ -1450,6 +1464,11 @@ func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
 	if err != nil {
 		return nil, err
 	}
+	return s.stopEnforcing(ctx, records)
+}
+
+// stopEnforcing sets the listed policies to Monitoring.
+func (s *Store) stopEnforcing(ctx context.Context, records []PolicyRecord) (left []string, err error) {
 	// Every one of them, also after one that could not be switched: this is
 	// the switch for when enforcement is what is hurting.
 	var failed []error
@@ -1462,15 +1481,18 @@ func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
 			left = append(left, strings.TrimPrefix(bridge, "/"))
 		}
 	}
-	if len(failed) == 0 {
-		return left, nil
-	}
 	// What the cluster said is for the log. The answer is what is still in
-	// force, by name.
-	log.Printf("set all to Monitoring: %v", errors.Join(failed...))
+	// force, by name: read again every time and with no look at the bridges
+	// under way, since a change that ended meanwhile can have left its
+	// bridge in Protect with no write of this having failed.
+	if len(failed) > 0 {
+		log.Printf("set all to Monitoring: %v", errors.Join(failed...))
+	}
+	s.bridges.pass.Lock()
 	records, err = s.List(ctx)
+	s.bridges.pass.Unlock()
 	if err != nil {
-		return left, errors.Join(failed...)
+		return left, errors.Join(append(failed, err)...)
 	}
 	var still []string
 	for _, r := range records {
@@ -1654,7 +1676,9 @@ func preserveCreatedBy(obj, existing *unstructured.Unstructured) {
 // once: Tetragon would unload it and load it again, and stop nothing
 // meanwhile. The change is started (see beginChange) and goes on by itself;
 // changing says so. Nothing is started for content that is there already.
-func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, createdBy string) (changing bool, err error) {
+// read is the version the policy was read at by whoever edited it, when they
+// say: one that is no longer the policy's is refused with ErrStale.
+func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, createdBy, read string) (changing bool, err error) {
 	if reserved(obj) {
 		return false, ErrReserved
 	}
@@ -1667,6 +1691,9 @@ func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, creat
 	existing, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
 	if err != nil {
 		return false, err
+	}
+	if read != "" && read != existing.GetResourceVersion() {
+		return false, ErrStale
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)
@@ -1711,17 +1738,18 @@ func toRecord(item unstructured.Unstructured, scope string) (PolicyRecord, error
 		createdBy = v
 	}
 	return PolicyRecord{
-		Name:          item.GetName(),
-		Namespace:     item.GetNamespace(),
-		Scope:         scope,
-		UID:           string(item.GetUID()),
-		Generation:    item.GetGeneration(),
-		Mode:          detectMode(item.Object),
-		Unconditional: hasUnconditional(item.Object),
-		ImageLock:     item.GetAnnotations()[annotationImageLock],
-		CreatedBy:     createdBy,
-		CreatedAt:     createdAt,
-		RawYAML:       string(rawYAML),
+		Name:            item.GetName(),
+		Namespace:       item.GetNamespace(),
+		Scope:           scope,
+		UID:             string(item.GetUID()),
+		Generation:      item.GetGeneration(),
+		ResourceVersion: item.GetResourceVersion(),
+		Mode:            detectMode(item.Object),
+		Unconditional:   hasUnconditional(item.Object),
+		ImageLock:       item.GetAnnotations()[annotationImageLock],
+		CreatedBy:       createdBy,
+		CreatedAt:       createdAt,
+		RawYAML:         string(rawYAML),
 	}, nil
 }
 

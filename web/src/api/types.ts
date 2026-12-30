@@ -42,6 +42,9 @@ export interface PolicyRecord {
   notChanged?: string
   // That change can be made without a temporary policy.
   canApply?: boolean
+  /** What that writes: whose change it is, and the fields. */
+  offer?: { by?: string; changes: { path: string; before?: string; after?: string }[]; more?: number }
+  resourceVersion?: string
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */
@@ -77,4 +80,6 @@ export interface CreatePolicyPayload {
   form?: PolicyFormInput
   action?: string
   rawYaml?: string
+  /** The version the editor read the policy at: an edit of an older one is refused. */
+  resourceVersion?: string
 }

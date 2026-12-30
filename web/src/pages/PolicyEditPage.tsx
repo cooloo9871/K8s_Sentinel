@@ -52,6 +52,7 @@ export function PolicyEditPage() {
     const empty = user?.namespaces?.length ? { ...EMPTY_FORM, namespace: user.namespaces[0] } : EMPTY_FORM
     return isNew && prefill ? { ...empty, ...prefill } : empty
   })
+  const [readAt, setReadAt] = useState<string | undefined>()
   const [yamlContent, setYamlContent] = useState('')
   const [yamlValid, setYamlValid] = useState(true)
   // Which editor this page opened in. "+ New YAML" on the list asks for the raw
@@ -93,6 +94,7 @@ export function PolicyEditPage() {
       work.push(
         policyApi.get(name, namespace).then((r) => {
           setYamlContent(r.rawYaml)
+          setReadAt(r.resourceVersion)
           setPolicyMode(r.mode === 'Protect' ? 'Protect' : 'Monitoring')
           setManaged(!!r.imageLock)
           // A manifest applied with kubectl opens as the YAML its author wrote,
@@ -134,7 +136,7 @@ export function PolicyEditPage() {
       }
       setLoading(true)
       try {
-        const payload = { source: 'form' as const, form: formValues, action }
+        const payload = { source: 'form' as const, form: formValues, action, resourceVersion: readAt }
         // 202: started, and the list says how far it is.
         const res = isNew ? await policyApi.create(payload) : await policyApi.update(name!, payload, namespace)
         if (res?.status !== 202) toast.success('Policy applied')
@@ -160,7 +162,7 @@ export function PolicyEditPage() {
       }
       setLoading(true)
       try {
-        const payload = { source: 'yaml' as const, rawYaml: yamlContent }
+        const payload = { source: 'yaml' as const, rawYaml: yamlContent, resourceVersion: readAt }
         const res = isNew ? await policyApi.create(payload) : await policyApi.update(name!, payload, namespace)
         if (res?.status !== 202) toast.success('Policy applied')
         navigate('/policies/tracing', { state: { saved: true } })

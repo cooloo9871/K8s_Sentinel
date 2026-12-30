@@ -237,7 +237,7 @@ func TestWhatMarksABridgeIsRefused(t *testing.T) {
 		p := allowlist("new-policy", "Sigkill")
 		mark(p)
 		data, _ := p.MarshalJSON()
-		if _, err := s.ApplyRaw(ctx, string(data), "mallory"); !errors.Is(err, ErrReserved) {
+		if _, err := s.ApplyRaw(ctx, string(data), "mallory", ""); !errors.Is(err, ErrReserved) {
 			t.Errorf("%s, as YAML: %v", name, err)
 		}
 	}

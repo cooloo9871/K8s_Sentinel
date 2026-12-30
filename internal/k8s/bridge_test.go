@@ -463,7 +463,7 @@ func TestABridgeIsNotAPolicy(t *testing.T) {
 		t.Errorf("the bridge can be deleted as a policy: %v", err)
 	}
 	over := allowlist(bridge, "Post")
-	if _, err := s.apply(context.Background(), over, "bob"); !errors.Is(err, ErrReserved) {
+	if _, err := s.apply(context.Background(), over, "bob", ""); !errors.Is(err, ErrReserved) {
 		t.Errorf("a policy written under the bridge's name: %v", err)
 	}
 	s.MarkChanging(list)

@@ -15,6 +15,7 @@ import (
 	"time"
 
 	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 	corev1 "k8s.io/api/core/v1"
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
@@ -24,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	utilrand "k8s.io/apimachinery/pkg/util/rand"
 	"k8s.io/client-go/dynamic"
+	"sigs.k8s.io/yaml"
 )
 
 // Tetragon takes a change of a policy by unloading it and loading it again,
@@ -60,8 +62,8 @@ const (
 	annotationBridgeWhat = "sentinel.io/bridge-what"
 	annotationBridgeWas  = "sentinel.io/bridge-was"
 	annotationBridgeTo   = "sentinel.io/bridge-to"
-	// The labels and annotations the policy gets with the bridge's content,
-	// when the change is of those too: an edit. Without it they stay.
+	// What the change does to the policy's labels and annotations, when it
+	// is of those too: an edit. See metaChange.
 	annotationBridgeMeta = "sentinel.io/bridge-meta"
 
 	// On the policy, written with the bridge's content and never alone but
@@ -106,6 +108,14 @@ type PolicyChange struct {
 	Mode   string `json:"mode,omitempty"`
 	Loaded int    `json:"loaded"`
 	Of     int    `json:"of"`
+}
+
+// PolicyOffer is what Apply without bridge writes: whose change it is, and
+// the fields it changes.
+type PolicyOffer struct {
+	By      string         `json:"by,omitempty"`
+	Changes []audit.Change `json:"changes"`
+	More    int            `json:"more,omitempty"`
 }
 
 // BridgeOutcome is how a change ended, for the Audit Log.
@@ -357,7 +367,7 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 		annotationBridgeTo:      to,
 	}
 	if meta {
-		annotations[annotationBridgeMeta] = metaOf(target)
+		annotations[annotationBridgeMeta] = metaChangesOf(orig, target)
 	}
 	bridge := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": orig.GetAPIVersion(),
@@ -445,34 +455,97 @@ func metaOf(obj *unstructured.Unstructured) string {
 	return string(data)
 }
 
+// metaChange is what a change does to the labels or the annotations of its
+// policy: the ones it sets and the ones it takes away. The others are not the
+// change's: what someone else puts on the policy meanwhile stays.
+type metaChange struct {
+	Set    map[string]string `json:"set,omitempty"`
+	Remove []string          `json:"remove,omitempty"`
+}
+
+type metaChanges struct{ Labels, Annotations metaChange }
+
+func changeOf(was, to map[string]string) metaChange {
+	var c metaChange
+	for k, v := range to {
+		if old, ok := was[k]; (!ok || old != v) && k != annotationLastChange {
+			if c.Set == nil {
+				c.Set = map[string]string{}
+			}
+			c.Set[k] = v
+		}
+	}
+	for k := range was {
+		if _, ok := to[k]; !ok && k != annotationLastChange {
+			c.Remove = append(c.Remove, k)
+		}
+	}
+	sort.Strings(c.Remove)
+	return c
+}
+
+func (c metaChange) made(on map[string]string) bool {
+	for k, v := range c.Set {
+		if got, ok := on[k]; !ok || got != v {
+			return false
+		}
+	}
+	for _, k := range c.Remove {
+		if _, ok := on[k]; ok {
+			return false
+		}
+	}
+	return true
+}
+
+func (c metaChange) make(on map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range on {
+		out[k] = v
+	}
+	for k, v := range c.Set {
+		out[k] = v
+	}
+	for _, k := range c.Remove {
+		delete(out, k)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// metaChangesOf is what a bridge records of the labels and annotations its
+// change is of.
+func metaChangesOf(orig, target *unstructured.Unstructured) string {
+	data, _ := json.Marshal(metaChanges{
+		Labels:      changeOf(orig.GetLabels(), target.GetLabels()),
+		Annotations: changeOf(orig.GetAnnotations(), target.GetAnnotations()),
+	})
+	return string(data)
+}
+
+func recordedMeta(bridge *unstructured.Unstructured) (m metaChanges) {
+	_ = json.Unmarshal([]byte(bridge.GetAnnotations()[annotationBridgeMeta]), &m)
+	return m
+}
+
 // isTarget reports whether a policy is what its bridge is to make of it.
 func isTarget(orig, bridge *unstructured.Unstructured) bool {
 	if specHash(orig) != specHash(bridge) {
 		return false
 	}
-	meta, recorded := bridge.GetAnnotations()[annotationBridgeMeta]
-	return !recorded || metaOf(orig) == meta
+	m := recordedMeta(bridge)
+	return m.Labels.made(orig.GetLabels()) && m.Annotations.made(orig.GetAnnotations())
 }
 
 // bridged is the policy as its bridge makes it: the one write of a change.
 func bridged(orig, bridge *unstructured.Unstructured) *unstructured.Unstructured {
 	next := orig.DeepCopy()
 	next.Object["spec"] = runtime.DeepCopyJSONValue(specOf(bridge))
-	var meta struct{ Labels, Annotations map[string]string }
-	if recorded, ok := bridge.GetAnnotations()[annotationBridgeMeta]; ok && json.Unmarshal([]byte(recorded), &meta) == nil {
-		if len(meta.Labels) == 0 {
-			meta.Labels = nil
-		}
-		// The mark is not the bridge's to take away.
-		if mark, ok := orig.GetAnnotations()[annotationLastChange]; ok {
-			if meta.Annotations == nil {
-				meta.Annotations = map[string]string{}
-			}
-			meta.Annotations[annotationLastChange] = mark
-		}
-		next.SetLabels(meta.Labels)
-		next.SetAnnotations(meta.Annotations)
-	}
+	m := recordedMeta(bridge)
+	next.SetLabels(m.Labels.make(orig.GetLabels()))
+	next.SetAnnotations(m.Annotations.make(orig.GetAnnotations()))
 	return next
 }
 
@@ -547,9 +620,33 @@ func (s *Store) MarkChanging(records []PolicyRecord) {
 				continue
 			}
 			records[i].NotChanged = f.why
-			records[i].CanApply = f.bridge != nil
+			records[i].Offer = offerOf(records[i], f.bridge)
+			records[i].CanApply = records[i].Offer != nil
 		}
 	}
+}
+
+// offerOf is what the bridge of a change that was not made would make of the
+// policy, or nil when the policy is no longer what the change was made from.
+func offerOf(rec PolicyRecord, bridge *unstructured.Unstructured) *PolicyOffer {
+	if bridge == nil {
+		return nil
+	}
+	orig := &unstructured.Unstructured{}
+	if err := yaml.Unmarshal([]byte(rec.RawYAML), &orig.Object); err != nil {
+		return nil
+	}
+	ann := bridge.GetAnnotations()
+	if string(orig.GetUID()) != ann[annotationBridgeForUID] || specHash(orig) != ann[annotationBridgeFrom] {
+		return nil
+	}
+	asked, err := toRecord(*bridged(orig, bridge), rec.Scope)
+	if err != nil {
+		return nil
+	}
+	offer := &PolicyOffer{By: ann[annotationBridgeBy]}
+	offer.Changes, offer.More = audit.Diff(audit.Manifest(rec.RawYAML), audit.Manifest(asked.RawYAML), nil)
+	return offer
 }
 
 // StartBridges carries every change that was started to its end, and clears
@@ -768,9 +865,11 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 		}
 		return end(out, "")
 	case hasMark(orig, "written", out.ID):
-		// Written by this bridge, and no longer what it wrote.
-		out.Reason = "the policy was changed by someone else meanwhile"
-		return end(out, "changed by someone else")
+		// Written by this bridge, and no longer what it wrote: the change
+		// was made, and is not followed to the nodes.
+		out.Changed, out.Lost = true, true
+		out.Reason = "The policy was changed, and then changed by someone else before every node had it."
+		return end(out, "")
 	case specHash(orig) == ann[annotationBridgeFrom]:
 		loads := s.loadsOf(ctx, bridgeKey, bridge, true)
 		state.change.Of = loads.waitedFor()

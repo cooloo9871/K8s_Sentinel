@@ -56,7 +56,7 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 		case !o.Changed:
 			e.Status = statusNotChanged
 		default:
-			if len(o.Nodes) == 0 && !o.Unbridged || o.Left != "" {
+			if len(o.Nodes) == 0 && !o.Unbridged || o.Left != "" || o.Lost {
 				e.Status = statusIncomplete
 			}
 			if was, to := o.Was, o.To; was != to {

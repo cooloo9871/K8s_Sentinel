@@ -32,7 +32,7 @@ func allows(name, action string, programs ...string) *unstructured.Unstructured 
 
 func (s *sentinel) edit(p *unstructured.Unstructured, by string) {
 	s.c.t.Helper()
-	changing, err := s.apply(context.Background(), p, by)
+	changing, err := s.apply(context.Background(), p, by, "")
 	if err != nil || !changing {
 		s.c.t.Fatalf("edit: changing %v, err %v", changing, err)
 	}
@@ -106,7 +106,7 @@ func TestAnEditIsMadeBehindABridge(t *testing.T) {
 func TestAnEditThatChangesNothingStartsNothing(t *testing.T) {
 	c := newCluster(t, allowlist("web-allow", "Sigkill"))
 	s := c.sentinel()
-	changing, err := s.apply(context.Background(), allowlist("web-allow", "Sigkill"), "bob")
+	changing, err := s.apply(context.Background(), allowlist("web-allow", "Sigkill"), "bob", "")
 	if err != nil || changing || len(c.bridges()) != 0 || strings.Contains(strings.Join(c.writes, ";"), "update") {
 		t.Fatalf("changing %v, err %v, writes %v", changing, err, c.writes)
 	}
@@ -127,11 +127,11 @@ func TestAChangeWhileAnotherIsUnderWayIsRefused(t *testing.T) {
 		c := newCluster(t, allowlist("web-allow", "Post"))
 		s := c.sentinel()
 		s.begin("web-allow", "Protect", "alice")
-		if _, err := s.apply(context.Background(), allows("web-allow", "Post", "/bin/date"), "bob"); !errors.As(err, &changing) || changing.By != "alice" {
+		if _, err := s.apply(context.Background(), allows("web-allow", "Post", "/bin/date"), "bob", ""); !errors.As(err, &changing) || changing.By != "alice" {
 			t.Errorf("edit: %v", err)
 		}
 		// What is there now, and will not be.
-		if _, err := s.apply(context.Background(), allowlist("web-allow", "Post"), "bob"); !errors.As(err, &changing) {
+		if _, err := s.apply(context.Background(), allowlist("web-allow", "Post"), "bob", ""); !errors.As(err, &changing) {
 			t.Errorf("an edit to what it is now: %v", err)
 		}
 		if started, err := s.BeginModeSwitch(context.Background(), "web-allow", "shop", "Monitoring", "bob"); started || !errors.As(err, &changing) {
@@ -148,7 +148,7 @@ func TestAChangeWhileAnotherIsUnderWayIsRefused(t *testing.T) {
 		if _, err := s.BeginModeSwitch(context.Background(), "web-allow", "shop", "Protect", "bob"); !errors.As(err, &changing) || changing.By != "alice" {
 			t.Errorf("mode switch: %v", err)
 		}
-		if _, err := s.apply(context.Background(), allows("web-allow", "Post", "/bin/true"), "bob"); !errors.As(err, &changing) {
+		if _, err := s.apply(context.Background(), allows("web-allow", "Post", "/bin/true"), "bob", ""); !errors.As(err, &changing) {
 			t.Errorf("second edit: %v", err)
 		}
 		s.ended()
@@ -174,7 +174,7 @@ func TestAnEditOfAManifestKeepsWhatTheFormDoesNotKnow(t *testing.T) {
 	next.SetResourceVersion(stored.GetResourceVersion())
 	next.SetUID(stored.GetUID())
 	raw, _ := yaml.Marshal(next.Object)
-	changing, err := s.ApplyRaw(context.Background(), string(raw), "bob")
+	changing, err := s.ApplyRaw(context.Background(), string(raw), "bob", "")
 	if err != nil || !changing {
 		t.Fatalf("changing %v, %v", changing, err)
 	}
@@ -487,7 +487,7 @@ func TestTheEndOfAChangeIsNotWrittenOnThePolicyAlone(t *testing.T) {
 	}
 	// And an edit neither shows it as a change nor takes it away.
 	next := allowlist("web-allow", "Sigkill")
-	if changing, err := s.apply(context.Background(), next, "bob"); err != nil || changing {
+	if changing, err := s.apply(context.Background(), next, "bob", ""); err != nil || changing {
 		t.Errorf("an edit of nothing, of a policy with the mark: changing %v, %v", changing, err)
 	}
 }

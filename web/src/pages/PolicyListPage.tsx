@@ -450,14 +450,39 @@ export function PolicyListPage() {
       </AlertDialog>
 
       <AlertDialog open={!!applyTarget} onOpenChange={(open) => { if (!open) setApplyTarget(null) }}>
-        <AlertDialogContent>
+        <AlertDialogContent className="data-[size=default]:sm:max-w-2xl">
           <AlertDialogHeader>
             <AlertDialogTitle>Apply without bridge?</AlertDialogTitle>
             <AlertDialogDescription>
-              <strong>{applyTarget?.name}</strong> is changed at once. Each node stops nothing and records nothing
-              under it for about a second while it loads it again.
+              {applyTarget?.offer?.by ? `${applyTarget.offer.by}'s change of ` : ''}<strong>{applyTarget?.name}</strong> is
+              made at once. Each node stops nothing and records nothing under it for about a second while it loads it again.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {!!applyTarget?.offer?.changes?.length && (
+            <div className="max-h-80 overflow-y-auto rounded-md border">
+              <Table className="table-fixed">
+                <TableHeader>
+                  <TableRow>
+                    <TableHead className="h-8 w-2/5 text-xs">Field</TableHead>
+                    <TableHead className="h-8 text-xs">Before</TableHead>
+                    <TableHead className="h-8 text-xs">After</TableHead>
+                  </TableRow>
+                </TableHeader>
+                <TableBody>
+                  {applyTarget.offer.changes.map((c) => (
+                    <TableRow key={c.path} className="hover:bg-transparent">
+                      {[c.path, c.before ?? '—', c.after ?? '—'].map((text, i) => (
+                        <TableCell key={i} className="py-1.5 align-top font-mono text-xs break-all whitespace-pre-wrap">{text}</TableCell>
+                      ))}
+                    </TableRow>
+                  ))}
+                </TableBody>
+              </Table>
+            </div>
+          )}
+          {!!applyTarget?.offer?.more && (
+            <div className="text-xs text-muted-foreground">{applyTarget.offer.more} more changed fields are not listed.</div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>Cancel</AlertDialogCancel>
             <AlertDialogAction onClick={handleApply}>Apply without bridge</AlertDialogAction>

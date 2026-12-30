@@ -283,6 +283,34 @@ describe('a policy whose mode is being switched', () => {
     expect(screen.queryByText(/Not changed/)).toBeNull()
   })
 
+  it('shows whose change it applies and the change itself, and nothing more', async () => {
+    const offer = { by: 'bob', changes: [
+      { path: 'spec.kprobes[0].selectors[0].matchActions[0].action', before: 'Post', after: 'Sigkill' },
+      { path: 'metadata.labels.tier', after: 'front' },
+    ] }
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true, offer })]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    const dialog = screen.getByRole('alertdialog')
+    expect(dialog).toHaveTextContent("bob's change of block-shells")
+    const rows = [...dialog.querySelectorAll('tbody tr')].map(tr => [...tr.querySelectorAll('td')].map(td => td.textContent))
+    expect(rows).toEqual([
+      ['spec.kprobes[0].selectors[0].matchActions[0].action', 'Post', 'Sigkill'],
+      ['metadata.labels.tier', '—', 'front'],
+    ])
+    expect([...dialog.querySelectorAll('th')].map(th => th.textContent)).toEqual(['Field', 'Before', 'After'])
+    expect(dialog.querySelectorAll('p')).toHaveLength(1)
+    expect(dialog).not.toHaveTextContent('not listed')
+  })
+
+  it('says how many changed fields it does not list', async () => {
+    const offer = { by: 'bob', changes: [{ path: 'spec.a', before: '1', after: '2' }], more: 3 }
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true, offer })]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('3 more changed fields are not listed.')
+  })
+
   it('says what the server says when that cannot be done any more', async () => {
     server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true })]]
     server.refuse = 'the policy was changed since; edit it again'

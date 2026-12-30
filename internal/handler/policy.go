@@ -8,9 +8,11 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	"sigs.k8s.io/yaml"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
+	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 )
@@ -20,6 +22,9 @@ type createPolicyRequest struct {
 	Form    *policy.PolicyFormInput `json:"form,omitempty"`
 	Action  string                  `json:"action,omitempty"` // "Post" or "Sigkill"
 	RawYAML string                  `json:"rawYaml,omitempty"`
+	// The version the editor read the policy at. Without it, and with none in
+	// the manifest, an edit is taken whatever was changed meanwhile.
+	ResourceVersion string `json:"resourceVersion,omitempty"`
 }
 
 func listPolicies(store *k8s.Store) http.HandlerFunc {
@@ -38,6 +43,9 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
 		store.MarkImageBlocked(records)
 		store.MarkChanging(records)
+		if !can(r, auth.AreaTracing, auth.LevelManage) {
+			withoutOffers(records)
+		}
 		store.MarkOwnLog(records)
 		writeJSON(w, http.StatusOK, records)
 	}
@@ -95,7 +103,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			}
 		}
 		if req.Source == "yaml" {
-			if _, err := store.ApplyRaw(r.Context(), req.RawYAML, createdBy); err != nil {
+			if _, err := store.ApplyRaw(r.Context(), req.RawYAML, createdBy, ""); err != nil {
 				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -120,7 +128,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if _, err := store.Apply(r.Context(), tp, createdBy); err != nil {
+		if _, err := store.Apply(r.Context(), tp, createdBy, ""); err != nil {
 			if errors.Is(err, k8s.ErrReserved) {
 				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -200,7 +208,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 				return
 			}
 			auditPolicy(r, store, ns, urlName, true)
-			changing, err := store.ApplyRaw(r.Context(), req.RawYAML, editor)
+			changing, err := store.ApplyRaw(r.Context(), req.RawYAML, editor, req.ResourceVersion)
 			if err != nil {
 				auditOf(r).cause(err)
 				if !refusedAsChanging(w, err) {
@@ -239,7 +247,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditPolicy(r, store, ns, urlName, true)
-		changing, err := store.Apply(r.Context(), tp, editor)
+		changing, err := store.Apply(r.Context(), tp, editor, req.ResourceVersion)
 		if err != nil {
 			auditOf(r).cause(err)
 			switch {
@@ -255,8 +263,13 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
-// refusedAsChanging answers for a change of a policy that is being changed.
+// refusedAsChanging answers for a change of a policy that is being changed,
+// or that was changed since whoever asks read it.
 func refusedAsChanging(w http.ResponseWriter, err error) bool {
+	if errors.Is(err, k8s.ErrStale) {
+		writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		return true
+	}
 	var changing *k8s.ErrChanging
 	if !errors.As(err, &changing) {
 		return false
@@ -297,6 +310,8 @@ func applyWithoutBridge(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
 		case errors.Is(err, k8s.ErrNotChanging), errors.Is(err, k8s.ErrChangedSince):
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		case k8serrors.IsNotFound(err):
+			writeJSON(w, http.StatusNotFound, map[string]string{"error": "policy not found"})
 		default:
 			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
@@ -473,4 +488,12 @@ func newPolicyIdentity(req createPolicyRequest) (name, namespace string, ok bool
 		return manifest.Metadata.Name, "", true
 	}
 	return manifest.Metadata.Name, manifest.Metadata.Namespace, true
+}
+
+// withoutOffers takes from the rows what only an account that may change a
+// policy is offered.
+func withoutOffers(records []k8s.PolicyRecord) {
+	for i := range records {
+		records[i].CanApply, records[i].Offer = false, nil
+	}
 }
