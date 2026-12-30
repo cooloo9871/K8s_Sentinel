@@ -79,6 +79,9 @@ type Entry struct {
 	// How a change that was made behind a temporary policy went. Not in an
 	// entry written before v0.100.
 	Bridge *Bridge `json:"bridge,omitempty"`
+	// ChangeID is on the entry that says how such a change ended, and is the
+	// change's own: there is one such entry for a change.
+	ChangeID string `json:"changeId,omitempty"`
 
 	// Outbound says a test got as far as reaching out: a bind to the directory,
 	// a connection to a registry or a webhook. It is not written: see Record.

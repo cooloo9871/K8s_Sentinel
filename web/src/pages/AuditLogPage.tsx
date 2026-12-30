@@ -18,7 +18,7 @@ import {
 
 function StatusBadge({ status }: { status: number }) {
   return (
-    <Badge variant={status >= 200 && status < 300 ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
+    <Badge variant={status >= 200 && status < 300 && status !== 207 ? 'secondary' : 'destructive'} className="text-[10px]" title={String(status)}>
       {statusText(status)}
     </Badge>
   )

@@ -120,6 +120,11 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		if err := store.Apply(r.Context(), tp, createdBy); err != nil {
+			if errors.Is(err, k8s.ErrReserved) {
+				auditOf(r).cause(err)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
@@ -232,6 +237,11 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 		}
 		auditPolicy(r, store, ns, urlName, true)
 		if err := store.Apply(r.Context(), tp, editor); err != nil {
+			if errors.Is(err, k8s.ErrReserved) {
+				auditOf(r).cause(err)
+				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				return
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}

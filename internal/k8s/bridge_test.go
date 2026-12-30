@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"reflect"
 	"strings"
 	"sync"
@@ -33,6 +35,9 @@ type cluster struct {
 	client *dynfake.FakeDynamicClient
 	typed  *k8sfake.Clientset
 
+	// The key material every Sentinel of the install is given.
+	key string
+
 	mu     sync.Mutex
 	uids   int
 	agents map[string]*standIn // by node
@@ -52,6 +57,11 @@ type standIn struct {
 	silent  bool
 	deaf    func(name string) bool
 	refuses func(name string) string
+	// again loads a bridge a second time after it first listed it, as an agent
+	// that loads a policy again at any write of it does after the write of
+	// the proof. listed is every id it answered for a policy.
+	again  bool
+	listed map[string][]uint64
 }
 
 type standInPolicy struct {
@@ -65,6 +75,10 @@ var policyKinds = map[schema.GroupVersionResource]string{
 	tracingPolicyGVR:           "TracingPolicyList",
 	tracingPolicyNamespacedGVR: "TracingPolicyNamespacedList",
 }
+
+// labelled reports whether an object carries the label of a bridge: what the
+// cluster shows of one, whoever made it.
+func labelled(p *unstructured.Unstructured) bool { return p.GetLabels()[BridgeLabel] == "true" }
 
 func readyNode(name string, ready bool) *corev1.Node {
 	status := corev1.ConditionFalse
@@ -83,7 +97,11 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 	bridgeTick, bridgeLoadLimit, bridgeEndLimit = 5*time.Millisecond, 400*time.Millisecond, 1200*time.Millisecond
 	t.Cleanup(func() { bridgeTick, bridgeLoadLimit, bridgeEndLimit = tick, load, end })
 
-	c := &cluster{t: t, agents: map[string]*standIn{"m1": {loaded: map[string]standInPolicy{}}, "w1": {loaded: map[string]standInPolicy{}}}}
+	key := filepath.Join(t.TempDir(), "token")
+	if err := os.WriteFile(key, []byte("0123456789abcdef0123456789abcdef"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c := &cluster{t: t, key: key, agents: map[string]*standIn{"m1": {loaded: map[string]standInPolicy{}}, "w1": {loaded: map[string]standInPolicy{}}}}
 	c.client = dynfake.NewSimpleDynamicClientWithCustomListKinds(runtime.NewScheme(), policyKinds)
 	c.typed = k8sfake.NewSimpleClientset(
 		agentPod("tetragon-a", "m1", "10.0.0.1"), agentPod("tetragon-b", "w1", "10.0.0.2"),
@@ -180,7 +198,7 @@ func (c *cluster) get(namespace, name string) *unstructured.Unstructured {
 func (c *cluster) bridges() []unstructured.Unstructured {
 	var out []unstructured.Unstructured
 	for _, p := range c.stored() {
-		if isBridge(&p) {
+		if labelled(&p) {
 			out = append(out, p)
 		}
 	}
@@ -213,6 +231,15 @@ func (c *cluster) ask(node string) ([]*tetragon.TracingPolicyStatus, error) {
 			}
 			a.loaded[key] = was
 		}
+		if a.again && strings.HasPrefix(p.GetName(), bridgePrefix) && len(a.listed[key]) == 1 {
+			a.next++
+			was.id = a.next
+			a.loaded[key] = was
+		}
+		if a.listed == nil {
+			a.listed = map[string][]uint64{}
+		}
+		a.listed[key] = append(a.listed[key], was.id)
 		state := tpEnabled
 		if was.err != "" {
 			state = tpFailed
@@ -245,6 +272,7 @@ type sentinel struct {
 
 func (c *cluster) sentinel() *sentinel {
 	s := &sentinel{c: c, Store: endRounds(c.t, NewStore(c.client, c.typed, nil, ""))}
+	s.SetBridgeKeys(c.key)
 	s.bridges.init()
 	s.bridges.record = func(o BridgeOutcome) {
 		s.mu.Lock()
@@ -388,7 +416,7 @@ func (c *cluster) bridgesLocked() []unstructured.Unstructured {
 			continue
 		}
 		for _, p := range list.Items {
-			if isBridge(&p) {
+			if labelled(&p) {
 				out = append(out, p)
 			}
 		}
@@ -418,7 +446,7 @@ func TestABridgeIsNotAPolicy(t *testing.T) {
 		t.Errorf("the bridge can be deleted as a policy: %v", err)
 	}
 	over := allowlist(bridge, "Post")
-	if err := s.applyNamespaced(context.Background(), "shop", bridge, over, "bob"); !errors.Is(err, errBridgeName) {
+	if err := s.applyNamespaced(context.Background(), "shop", bridge, over, "bob"); !errors.Is(err, ErrReserved) {
 		t.Errorf("a policy written under the bridge's name: %v", err)
 	}
 	s.MarkChanging(list)
@@ -736,6 +764,13 @@ func TestDeletingOrStoppingRemovesTheBridgeAtOnce(t *testing.T) {
 		if c.writes[len(c.writes)-1] != "delete shop/web-allow" {
 			t.Errorf("the policy was deleted before its bridge: %v", c.writes)
 		}
+		// And the change that was started has its end in the Audit Log.
+		for range 3 {
+			s.passBridges(context.Background())
+		}
+		if len(s.outcomes) != 1 || s.outcomes[0].Leftover || s.outcomes[0].By != "alice" || s.outcomes[0].Changed || s.outcomes[0].Reason != "the policy was deleted" {
+			t.Errorf("outcomes: %+v", s.outcomes)
+		}
 	})
 	t.Run("stop enforcing", func(t *testing.T) {
 		c := newCluster(t, allowlist("web-allow", "Post"), allowlist("api-allow", "Sigkill"))
@@ -753,7 +788,7 @@ func TestDeletingOrStoppingRemovesTheBridgeAtOnce(t *testing.T) {
 				t.Errorf("%s is %s", p.GetName(), modeOf(&p))
 			}
 		}
-		if len(s.outcomes) != 0 {
+		if len(s.outcomes) != 1 || s.outcomes[0].Changed || s.outcomes[0].Leftover || s.outcomes[0].By != "alice" || s.outcomes[0].Reason != "ended by Set all to Monitoring" {
 			t.Errorf("outcomes: %+v", s.outcomes)
 		}
 	})

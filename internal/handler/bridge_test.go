@@ -3,6 +3,7 @@ package handler
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"strings"
 	"testing"
@@ -10,7 +11,12 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
+	k8stesting "k8s.io/client-go/testing"
+	"sigs.k8s.io/yaml"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
@@ -30,6 +36,20 @@ func (s *auditServer) withAgent() {
 	if _, err := s.typed.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{}); err != nil {
 		s.t.Fatal(err)
 	}
+	s.uids()
+}
+
+// uids has the cluster give each object a uid, as an API server does: a
+// temporary policy is proven by its own.
+func (s *auditServer) uids() {
+	n := 0
+	s.dyn.PrependReactor("create", "*", func(action k8stesting.Action) (bool, runtime.Object, error) {
+		if obj, ok := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured); ok && obj.GetUID() == "" {
+			n++
+			obj.SetUID(types.UID(fmt.Sprintf("0000%04d-aaaa-bbbb-cccc-dddddddddddd", n)))
+		}
+		return false, nil, nil
+	})
 }
 
 func (s *auditServer) bridges() []string {
@@ -142,7 +162,7 @@ func TestAModeSwitchWithNoAgentIsMadeAtOnce(t *testing.T) {
 func TestHowAChangeEndedIsWritten(t *testing.T) {
 	s := newAuditServer(t)
 	write := BridgeAudit(s.log)
-	base := k8s.BridgeOutcome{Namespace: "shop", Name: "web-allow", By: "alice", What: "mode", Was: "Monitoring", To: "Protect"}
+	base := k8s.BridgeOutcome{ID: "c1", Namespace: "shop", Name: "web-allow", By: "alice", What: "mode", Was: "Monitoring", To: "Protect"}
 
 	made := base
 	made.Changed, made.Took = true, 6240*time.Millisecond
@@ -169,6 +189,9 @@ func TestHowAChangeEndedIsWritten(t *testing.T) {
 	if b := e.Bridge; b == nil || b.Seconds != 6.2 || strings.Join(b.Nodes, ",") != "m1,w1" || strings.Join(b.NotReady, ",") != "w2" || strings.Join(b.NotConfirmed, ",") != "w3" {
 		t.Errorf("bridge: %+v", e.Bridge)
 	}
+	if e.ChangeID != "c1" {
+		t.Errorf("change id: %q", e.ChangeID)
+	}
 	e = entries[1]
 	if e.User != "alice" || e.Status < 400 || e.Status >= 500 || e.Reason != not.Reason || len(e.Changes) != 0 || e.Bridge != nil {
 		t.Errorf("a change that was not made: %+v", e)
@@ -176,5 +199,102 @@ func TestHowAChangeEndedIsWritten(t *testing.T) {
 	e = entries[2]
 	if e.User != "sentinel" || e.Action != "Remove temporary policy" || e.Verb != verbDelete || e.Name != "web-allow" || e.Status != http.StatusOK || e.Reason != "the policy was deleted" {
 		t.Errorf("a bridge that was cleared away: %+v", e)
+	}
+}
+
+// A change that was made and that no node has said it has is not written as
+// a success.
+func TestAChangeNoNodeConfirmedIsNotASuccess(t *testing.T) {
+	s := newAuditServer(t)
+	BridgeAudit(s.log)(k8s.BridgeOutcome{ID: "c2", Namespace: "shop", Name: "web-allow", By: "alice", Was: "Protect", To: "Monitoring",
+		Changed: true, Reason: "Applied without waiting for the nodes, by bob.", NotConfirmed: []string{"w1"}})
+	e := s.oldestFirst()[0]
+	if e.Status == http.StatusOK || e.Status >= 400 || e.Reason == "" || e.Bridge == nil || len(e.Changes) != 1 {
+		t.Errorf("entry: %+v", e)
+	}
+}
+
+// The log says whether a change's end is written: a Sentinel that starts
+// with the temporary policy still there asks, and writes it once.
+func TestTheLogKnowsWhichChangesEnded(t *testing.T) {
+	s := newAuditServer(t)
+	written := BridgeAudited(s.log)
+	started := time.Now()
+	if written("c1", started) {
+		t.Error("an empty log says a change ended")
+	}
+	BridgeAudit(s.log)(k8s.BridgeOutcome{ID: "c1", Namespace: "shop", Name: "web-allow", By: "alice", Started: started, Reason: "w2 did not load it"})
+	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": tracingYAML})
+	if !written("c1", started) || written("c2", started) || written("", started) {
+		t.Errorf("c1 %v, c2 %v, none %v", written("c1", started), written("c2", started), written("", started))
+	}
+}
+
+// Sentinel makes nothing that carries what marks a temporary policy: not from
+// YAML, not from the form, not over a policy that is there. One made past
+// Sentinel is a policy like any other.
+func TestWhatMarksATemporaryPolicyIsRefusedAndHidesNothing(t *testing.T) {
+	s := newAuditServer(t)
+	s.withAgent()
+	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": tracingYAML})
+	labelled := strings.Replace(tracingYAML, "  name: watch-shells\n", "  name: watch-shells\n  labels:\n    sentinel.io/bridge: \"true\"\n", 1)
+	if labelled == tracingYAML {
+		t.Fatal("the YAML was not changed")
+	}
+	for name, send := range map[string]func() (int, string){
+		"a new policy with the label": func() (int, string) {
+			w, _ := s.as("root", http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": strings.Replace(labelled, "watch-shells", "looks-innocent", 1)})
+			return w.Code, w.Body.String()
+		},
+		"the label on a policy that is there": func() (int, string) {
+			w, _ := s.as("root", http.MethodPut, "/api/policies/watch-shells?namespace=shop", map[string]string{"source": "yaml", "rawYaml": labelled})
+			return w.Code, w.Body.String()
+		},
+		"a new policy with the name, from the form": func() (int, string) {
+			w, _ := s.as("root", http.MethodPost, "/api/policies", `{"source":"form","form":{"name":"sentinel-bridge-mine","namespace":"shop","processMode":"blacklist","process":[{"binaries":["/bin/sh"]}]}}`)
+			return w.Code, w.Body.String()
+		},
+		"a new policy with the name": func() (int, string) {
+			w, _ := s.as("root", http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": strings.Replace(tracingYAML, "watch-shells", "sentinel-bridge-mine", 1)})
+			return w.Code, w.Body.String()
+		},
+	} {
+		if code, body := send(); code != http.StatusBadRequest || !strings.Contains(body, "reserved for Sentinel") {
+			t.Errorf("%s: %d %s", name, code, body)
+		}
+	}
+	if list := s.policies("root"); len(list) != 1 {
+		t.Fatalf("list: %+v", list)
+	}
+
+	// Made with kubectl, in Protect, with the label.
+	pose := &unstructured.Unstructured{}
+	if err := yaml.Unmarshal([]byte(strings.Replace(strings.Replace(labelled, "watch-shells", "looks-innocent", 1), "action: Post", "action: Sigkill", 1)), &pose.Object); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.dyn.Resource(namespacedTracing).Namespace("shop").Create(context.Background(), pose, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	var found *k8s.PolicyRecord
+	for _, p := range s.policies("root") {
+		if p.Name == "looks-innocent" {
+			found = &p
+		}
+	}
+	if found == nil {
+		t.Fatal("a policy with the label, made past Sentinel, is in no list")
+	}
+	if w, _ := s.as("root", http.MethodGet, "/api/mode", nil); !strings.Contains(w.Body.String(), `"total":2`) {
+		t.Errorf("not counted: %s", w.Body)
+	}
+	s.do(http.MethodPut, "/api/mode", map[string]string{"mode": "Monitoring"})
+	for _, p := range s.policies("root") {
+		if p.Mode != "Monitoring" {
+			t.Errorf("after Set all to Monitoring %s is %s", p.Name, p.Mode)
+		}
+	}
+	s.do(http.MethodDelete, "/api/policies/looks-innocent?namespace=shop", nil)
+	if list := s.policies("root"); len(list) != 1 {
+		t.Errorf("after the delete: %+v", list)
 	}
 }

@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"io/fs"
 	"log"
 	"net"
@@ -108,7 +110,11 @@ func main() {
 
 	alerts := alert.NewStore(data("alerts.json"))
 	auditStore := audit.NewStoreWith(data("audit.json"), audit.Options{Old: handler.DescribeOldAuditEntry})
-	store.StartBridges(ctx, handler.BridgeAudit(auditStore))
+	// The proof of a temporary policy is made with a key that outlives this
+	// pod and is the same for every Sentinel of the install: the Secret the
+	// installers make. Without it, one of this pod's own.
+	store.SetBridgeKeys(auditWebhookTokenFile, bridgeKeyFile(data("bridge.key")))
+	store.StartBridges(ctx, handler.BridgeAudit(auditStore), handler.BridgeAudited(auditStore))
 	go auditStore.Keep(ctx)
 	dispatcher := alert.NewDispatcher(alerts, securityStore, admissionStore)
 	go dispatcher.Run(ctx)
@@ -329,4 +335,18 @@ func spaHandler(fsys http.FileSystem) http.Handler {
 		w.Header().Set("Cache-Control", cache)
 		fileServer.ServeHTTP(w, r)
 	}))
+}
+
+// bridgeKeyFile makes the file with this install's own key material for the
+// proofs of temporary policies, when it is not there, and returns its path.
+func bridgeKeyFile(path string) string {
+	if _, err := os.Stat(path); os.IsNotExist(err) {
+		key := make([]byte, 32)
+		if _, err := rand.Read(key); err == nil {
+			if err := os.WriteFile(path, []byte(hex.EncodeToString(key)), 0o600); err != nil {
+				log.Printf("bridge key: %v", err)
+			}
+		}
+	}
+	return path
 }

@@ -90,6 +90,7 @@ type Store struct {
 
 	policyLoads policyLoads
 	bridges     bridges
+	bridgeKeys  bridgeKeys
 
 	// The security events of every agent's stream, and the denials made
 	// from flows, on their way to the Security Events store.
@@ -861,7 +862,7 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 	for _, item := range clusterList.Items {
 		// Sentinel's own, for telling the pods on the host network apart. It
 		// is not a rule anyone wrote, and is kept as it is.
-		if item.GetName() == hostConnPolicyName || isBridge(&item) {
+		if item.GetName() == hostConnPolicyName || s.isBridge(&item) {
 			continue
 		}
 		r, err := toRecord(item, "cluster")
@@ -877,7 +878,8 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 	}
 	for _, item := range nsList.Items {
 		// A bridge is part of a change of another policy, and nobody's policy.
-		if isBridge(&item) {
+		// Only one Sentinel made: see isBridge.
+		if s.isBridge(&item) {
 			continue
 		}
 		r, err := toRecord(item, "namespaced")
@@ -905,7 +907,7 @@ func (s *Store) Get(ctx context.Context, name, namespace string) (PolicyRecord, 
 	if err != nil {
 		return PolicyRecord{}, fmt.Errorf("get policy %q: %w", name, err)
 	}
-	if isBridge(item) {
+	if s.isBridge(item) {
 		return PolicyRecord{}, fmt.Errorf("get policy %q: not found", name)
 	}
 	return toRecord(*item, scope)
@@ -965,11 +967,11 @@ func (s *Store) Delete(ctx context.Context, name, namespace string) error {
 	// Its bridge first: left for a moment after the policy, it would go on
 	// stopping what the policy was deleted to let through.
 	orig, err := s.policies(namespace).Get(ctx, name, metav1.GetOptions{})
-	if err == nil && isBridge(orig) {
+	if err == nil && s.isBridge(orig) {
 		return fmt.Errorf("delete policy %q: not found", name)
 	}
 	if err == nil {
-		if err := s.dropBridgeOf(ctx, namespace, orig); err != nil {
+		if err := s.dropBridgeOf(ctx, namespace, orig, "the policy was deleted"); err != nil {
 			return fmt.Errorf("delete policy %q: %w", name, err)
 		}
 	}
@@ -1488,7 +1490,7 @@ func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action str
 	// Written at once, whatever change is under way: this is the switch for
 	// when enforcement is what is hurting. A bridge to Protect would go on
 	// killing until the next look at it.
-	if err := s.dropBridgeOf(ctx, namespace, obj); err != nil {
+	if err := s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring"); err != nil {
 		return err
 	}
 	changed, held := rewriteActions(obj.Object, action)
@@ -1606,10 +1608,10 @@ func preserveCreatedBy(obj, existing *unstructured.Unstructured) {
 	}
 }
 
-// errBridgeName is for a policy written under the name of a bridge.
-var errBridgeName = errors.New("this name is in use by Sentinel for a change that is under way; choose another name")
-
 func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured.Unstructured, createdBy string) error {
+	if reserved(obj) {
+		return ErrReserved
+	}
 	setCreatedByAnnotation(obj, createdBy)
 	_, err := s.client.Resource(tracingPolicyGVR).Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
@@ -1622,9 +1624,6 @@ func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured
 	if err != nil {
 		return err
 	}
-	if isBridge(existing) {
-		return errBridgeName
-	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)
 	_, err = s.client.Resource(tracingPolicyGVR).Update(ctx, obj, metav1.UpdateOptions{})
@@ -1632,6 +1631,9 @@ func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured
 }
 
 func (s *Store) applyNamespaced(ctx context.Context, ns, name string, obj *unstructured.Unstructured, createdBy string) error {
+	if reserved(obj) {
+		return ErrReserved
+	}
 	setCreatedByAnnotation(obj, createdBy)
 	_, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
@@ -1643,9 +1645,6 @@ func (s *Store) applyNamespaced(ctx context.Context, ns, name string, obj *unstr
 	existing, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
 		return err
-	}
-	if isBridge(existing) {
-		return errBridgeName
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)

@@ -6,6 +6,8 @@ import { formatTWTime, parseTWTime } from './time'
 export function statusText(status: number): string {
   // Asked for and under way: how it ended is an entry of its own.
   if (status === 202) return 'Started'
+  // Changed, and no node said it has the change.
+  if (status === 207) return 'Unconfirmed'
   if (status >= 200 && status < 300) return 'Success'
   switch (status) {
     case 424: return 'Not changed'

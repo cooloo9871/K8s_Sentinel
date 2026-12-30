@@ -1,16 +1,23 @@
 package handler
 
 import (
+	"context"
 	"math"
 	"net/http"
+	"time"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
-// What a change that could not be made ended with: nothing Sentinel was asked
-// was wrong, and nothing was changed.
-const statusNotChanged = http.StatusFailedDependency
+const (
+	// What a change that could not be made ended with: nothing Sentinel was
+	// asked was wrong, and nothing was changed.
+	statusNotChanged = http.StatusFailedDependency
+	// A change that was made, and that no node has said it has: nobody waited
+	// for them, or none answered.
+	statusUnconfirmed = http.StatusMultiStatus
+)
 
 // BridgeAudit writes how a change of a tracing policy ended. The request that
 // asked for it has its own entry, written before it was answered; this one is
@@ -28,6 +35,7 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 			Name:      o.Name,
 			Status:    http.StatusOK,
 			Reason:    o.Reason,
+			ChangeID:  o.ID,
 		}
 		switch {
 		case o.Leftover:
@@ -35,6 +43,9 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 		case !o.Changed:
 			e.Status = statusNotChanged
 		default:
+			if len(o.Nodes) == 0 {
+				e.Status = statusUnconfirmed
+			}
 			was, to := o.Was, o.To
 			e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
 			e.Bridge = &audit.Bridge{
@@ -45,5 +56,24 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 			}
 		}
 		store.Record(e)
+	}
+}
+
+// BridgeAudited reports whether the log says how a change ended: one entry
+// says so for each change, also when the Sentinel that wrote it was killed
+// before it had removed the temporary policy.
+func BridgeAudited(store *audit.Store) func(id string, started time.Time) bool {
+	return func(id string, started time.Time) bool {
+		if id == "" {
+			return false
+		}
+		found := false
+		// The clocks of two Sentinels need not agree to the second.
+		q := audit.Query{Kinds: []string{kindTracing}, From: started.Add(-time.Minute)}
+		store.Each(context.Background(), q, func(e audit.Entry) bool {
+			found = e.ChangeID == id
+			return !found
+		})
+		return found
 	}
 }
