@@ -50,6 +50,9 @@ type cluster struct {
 	agents   map[string]*standIn // by node
 	// Called under mu before a policy is updated, with what is stored.
 	onUpdate func(stored, next *unstructured.Unstructured)
+	// What the server answers to a write that is only asked for (a dry run),
+	// when set.
+	refuseDry error
 	// What the server answers to a delete of a bridge, when set.
 	refuseDelete error
 	// What the server answers to an update of a bridge, when set.
@@ -128,6 +131,9 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 			c.fillIn(obj)
 			// Asked for and not made: answered with what would be stored.
 			if len(action.(k8stesting.CreateActionImpl).CreateOptions.DryRun) > 0 {
+				if c.refuseDry != nil {
+					return true, nil, c.refuseDry
+				}
 				if _, err := c.client.Tracker().Get(gvr, obj.GetNamespace(), obj.GetName()); err == nil {
 					return true, nil, k8serrors.NewAlreadyExists(gvr.GroupResource(), obj.GetName())
 				}
@@ -158,6 +164,9 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 			obj.SetUID(was.GetUID())
 			obj.SetCreationTimestamp(was.GetCreationTimestamp())
 			if len(action.(k8stesting.UpdateActionImpl).UpdateOptions.DryRun) > 0 {
+				if c.refuseDry != nil {
+					return true, nil, c.refuseDry
+				}
 				return true, obj, nil
 			}
 			if c.onUpdate != nil {

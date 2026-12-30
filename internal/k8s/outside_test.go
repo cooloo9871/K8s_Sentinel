@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -10,8 +11,13 @@ import (
 	"testing"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/watch"
+	"k8s.io/client-go/dynamic"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // auditLog stands in for the Audit Log: what was said of changes from
@@ -20,6 +26,8 @@ type auditLog struct {
 	mu      sync.Mutex
 	entries []OutsideChange
 	full    bool
+	// How often it was searched for a change.
+	asked int
 	// blind: a Sentinel does not find in it what another one wrote, as two
 	// that run side by side do not.
 	blind bool
@@ -86,6 +94,7 @@ func (s *sentinel) watching(file string, log *auditLog) *watcher {
 	}, func(id string) bool {
 		log.mu.Lock()
 		defer log.mu.Unlock()
+		log.asked++
 		for _, e := range log.entries {
 			if e.ID == id && !log.blind {
 				return true
@@ -593,6 +602,8 @@ func TestAChangeTheLogDoesNotTakeIsSaidLater(t *testing.T) {
 	log.fill(true)
 	s := c.sentinel().watching(file, log)
 	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/curl") })
+	// The stand-in cluster does not keep the order of what it tells a watch.
+	s.caughtUp()
 	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/wget") })
 	s.nothing("a change while the log is full")
 	time.Sleep(5 * outsideTick)
@@ -600,6 +611,16 @@ func TestAChangeTheLogDoesNotTakeIsSaidLater(t *testing.T) {
 
 	next := c.restarted().watching(file, log)
 	next.nothing("a restart while the log is full")
+	// The log is searched for the change once, not at every try.
+	log.mu.Lock()
+	asked := log.asked
+	log.mu.Unlock()
+	time.Sleep(5 * outsideTick)
+	log.mu.Lock()
+	if asked == 0 || log.asked != asked {
+		t.Errorf("the log was searched %d times, then %d", asked, log.asked)
+	}
+	log.mu.Unlock()
 	log.fill(false)
 	time.Sleep(5 * outsideTick)
 	said := next.says("update shop/web-allow x2")
@@ -628,4 +649,502 @@ func TestWhoWroteAPolicyIsReadFromTheObject(t *testing.T) {
 	if got := writerOf(p); got != "kubectl-edit" {
 		t.Errorf("writer = %q, want kubectl-edit", got)
 	}
+	// Asked of a policy that was changed from outside: Sentinel's own name
+	// is no answer. The times are whole seconds.
+	for _, tc := range []struct {
+		name, want string
+		wrote      []string // client and time, in the order the object has them
+	}{
+		{name: "sentinel after the other", wrote: []string{"kubectl-replace", "10:00:00", ownClient, "10:00:01"}},
+		{name: "sentinel in the same second, listed last", want: "kubectl-replace", wrote: []string{"kubectl-replace", "10:00:00", ownClient, "10:00:00"}},
+		{name: "sentinel in the same second, listed first", want: "kubectl-replace", wrote: []string{ownClient, "10:00:00", "kubectl-replace", "10:00:00"}},
+		{name: "sentinel alone", wrote: []string{ownClient, "10:00:00"}},
+		{name: "two others in the same second", wrote: []string{"kubectl-replace", "10:00:00", "argocd-controller", "10:00:00"}},
+		{name: "the other after sentinel", want: "kubectl-replace", wrote: []string{ownClient, "10:00:00", "kubectl-replace", "10:00:01"}},
+	} {
+		var entries []metav1.ManagedFieldsEntry
+		for i := 0; i < len(tc.wrote); i += 2 {
+			entries = append(entries, metav1.ManagedFieldsEntry{Manager: tc.wrote[i], Time: at("2026-01-01T" + tc.wrote[i+1] + "Z"), FieldsV1: fields(`{"f:spec":{}}`)})
+		}
+		p.SetManagedFields(entries)
+		if got := writerOf(p); got != tc.want {
+			t.Errorf("%s: writer = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+// The memory is one file with every policy in it. It is not written whole
+// for every event of the watch: not at all for what changes nothing in it
+// (a label, a status), and at the next tick for what need not be kept at
+// once (a change of Sentinel's own, which its mark proves; a change that
+// waits to be said). What was said is kept at once.
+func TestTheMemoryIsNotWrittenAtEveryEvent(t *testing.T) {
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"), allows("api-allow", "Sigkill", "/bin/sh"))
+	file, log := memory(t), &auditLog{}
+	// The tick is not shortened: none falls into this test.
+	s := c.sentinel().watching(file, log)
+	// Each step here changes what would be written, were it written.
+	written := func() string {
+		t.Helper()
+		data, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+	at := written()
+	unwritten := func(after string) {
+		t.Helper()
+		s.caughtUp()
+		if written() != at {
+			t.Errorf("the memory was written after %s", after)
+		}
+		at = written()
+	}
+	rewritten := func(after string) {
+		t.Helper()
+		s.caughtUp()
+		if written() == at {
+			t.Errorf("the memory was not written after %s", after)
+		}
+		at = written()
+	}
+
+	for i := range 20 {
+		c.rewrite("shop", "api-allow", func(p *unstructured.Unstructured) { p.SetLabels(map[string]string{"seen": fmt.Sprint(i)}) })
+		s.caughtUp()
+	}
+	unwritten("a label was changed 20 times")
+	s.settleOutside()
+	unwritten("a label was changed, and a tick")
+
+	s.begin("web-allow", "Monitoring", "andy")
+	s.until("the switch is over", func() bool { return len(c.bridges()) == 0 })
+	unwritten("a change of Sentinel's")
+	s.settleOutside()
+	rewritten("a change of Sentinel's, and a tick")
+
+	for i := range outsideEntries {
+		c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", fmt.Sprint("/usr/bin/", i)) })
+		rewritten("a change from outside was said")
+	}
+	for i := range 20 {
+		c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", fmt.Sprint("/usr/bin/more", i)) })
+		s.caughtUp()
+	}
+	unwritten("20 changes that wait to be said")
+	s.settleOutside()
+	rewritten("changes that wait to be said, and a tick")
+
+	// The version a label gave a policy is not in the file. The next Sentinel
+	// is none the worse for it: nothing to say, and Sentinel's own changes
+	// are still its own. (It says at once what the one before kept back.)
+	said := log.lines()
+	c.rewrite("shop", "api-allow", func(p *unstructured.Unstructured) { p.SetLabels(map[string]string{"seen": "last"}) })
+	unwritten("a label")
+	s.stop()
+	next := c.restarted().watching(file, log)
+	next.begin("api-allow", "Monitoring", "andy")
+	next.until("the switch is over", func() bool { return len(c.bridges()) == 0 })
+	next.says(said + "; update shop/web-allow x20")
+}
+
+// The cluster is asked what it would store before each write. When it does
+// not say (a webhook that is down for the one request more), the write is
+// made all the same: a policy must come out of Protect whatever else fails.
+func TestADryRunThatFailsDoesNotStopAWrite(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	c.refuseDry = k8serrors.NewInternalError(errors.New("failed calling webhook"))
+	log := &auditLog{}
+	s := c.sentinel().watching(memory(t), log)
+	ctx := context.Background()
+
+	s.begin("web-allow", "Monitoring", "andy")
+	s.until("the switch is over", func() bool { return len(c.bridges()) == 0 })
+	if got := modeOf(c.get("shop", "web-allow")); got != "Monitoring" {
+		t.Fatalf("the policy is in %s", got)
+	}
+	if _, err := s.apply(ctx, allows("api-allow", "Sigkill", "/bin/sh"), "andy", ""); err != nil {
+		t.Fatalf("a policy is not made: %v", err)
+	}
+	s.edit(allows("api-allow", "Sigkill", "/bin/sh", "/usr/bin/date"), "andy")
+	s.until("the edit is over", func() bool { return len(c.bridges()) == 0 })
+	if !strings.Contains(manifestOf(c.get("shop", "api-allow")), "/usr/bin/date") {
+		t.Fatal("the edit was not made")
+	}
+	if _, err := s.Delete(ctx, "api-allow", "shop"); err != nil || c.get("shop", "api-allow") != nil {
+		t.Fatalf("not deleted: %v", err)
+	}
+	// The cluster stored what it was sent: the mark fits, as with a dry run.
+	s.nothing("changes of Sentinel's without a dry run")
+
+	// What is lost: where the cluster fills in what the manifest leaves out,
+	// the mark is of another content than the one stored, and Sentinel's own
+	// change is said as one from outside. Without a name: Sentinel's own is
+	// not given as what wrote a change from outside.
+	c.defaults = true
+	if _, err := s.apply(ctx, allows("db-allow", "Sigkill", "/bin/sh"), "andy", ""); err != nil {
+		t.Fatal(err)
+	}
+	if said := s.says("create shop/db-allow"); said[0].By != "" {
+		t.Errorf("written by %q", said[0].By)
+	}
+}
+
+// slowToSay is a cluster that never answers a dry run.
+type slowToSay struct{ dynamic.ResourceInterface }
+
+func (r slowToSay) Update(ctx context.Context, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub ...string) (*unstructured.Unstructured, error) {
+	if len(opts.DryRun) > 0 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.ResourceInterface.Update(ctx, obj, opts, sub...)
+}
+
+func (r slowToSay) Create(ctx context.Context, obj *unstructured.Unstructured, opts metav1.CreateOptions, sub ...string) (*unstructured.Unstructured, error) {
+	if len(opts.DryRun) > 0 {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return r.ResourceInterface.Create(ctx, obj, opts, sub...)
+}
+
+func TestADryRunThatTakesLongDoesNotStopAWrite(t *testing.T) {
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	s := c.sentinel()
+	wait := dryRunFor
+	dryRunFor = 30 * time.Millisecond
+	t.Cleanup(func() { dryRunFor = wait })
+	resource := tracingPolicyNamespacedGVR.Resource
+	ri := slowToSay{c.client.Resource(tracingPolicyNamespacedGVR).Namespace("shop")}
+	done := make(chan error, 2)
+	go func() {
+		p := c.get("shop", "web-allow")
+		programs(p, "/bin/sh", "/usr/bin/date")
+		_, err := updated(context.Background(), s.Store, resource, ri, p, metav1.UpdateOptions{}, nil)
+		done <- err
+		_, err = created(context.Background(), s.Store, resource, ri, allows("api-allow", "Sigkill", "/bin/sh"), metav1.CreateOptions{}, nil)
+		done <- err
+	}()
+	for range 2 {
+		select {
+		case err := <-done:
+			if err != nil {
+				t.Fatalf("not written: %v", err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("the write waits for the dry run")
+		}
+	}
+	for _, name := range []string{"web-allow", "api-allow"} {
+		p := c.get("shop", name)
+		if p == nil {
+			t.Fatalf("%s is not there", name)
+		}
+		if _, mark := s.markOf(resource, p); mark != markOwn || name == "web-allow" && !strings.Contains(manifestOf(p), "/usr/bin/date") {
+			t.Errorf("%s: mark %d\n%s", name, mark, manifestOf(p))
+		}
+	}
+}
+
+// wroteSpec says on a policy that a client wrote its content at a time.
+func wroteSpec(p *unstructured.Unstructured, client string, at time.Time) {
+	fields := p.GetManagedFields()
+	for i := range fields {
+		if fields[i].Manager == client {
+			fields = append(fields[:i], fields[i+1:]...)
+			break
+		}
+	}
+	p.SetManagedFields(append(fields, metav1.ManagedFieldsEntry{Manager: client, Time: &metav1.Time{Time: at},
+		FieldsV1: &metav1.FieldsV1{Raw: []byte(`{"f:spec":{"f:kprobes":{}}}`)}}))
+}
+
+// A change from outside that waits to be said is said as it was made. What
+// Sentinel changed after it is not part of it, and Sentinel is not named as
+// what made it.
+func TestAChangeOfSentinelsIsNotPartOfTheOneFromOutsideSaidLater(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	file, log := memory(t), &auditLog{}
+	s := c.sentinel().watching(file, log)
+	second := time.Now().Truncate(time.Second)
+	for i := range outsideEntries {
+		c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", fmt.Sprint("/usr/bin/", i)) })
+		s.caughtUp()
+	}
+	five := strings.TrimSuffix(strings.Repeat("update shop/web-allow; ", outsideEntries), "; ")
+	s.says(five)
+	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) {
+		programs(p, "/bin/sh", "/usr/bin/held")
+		wroteSpec(p, "kubectl-replace", second)
+	})
+	s.caughtUp()
+	held := c.get("shop", "web-allow").GetResourceVersion()
+	// Sentinel changes the policy, a second later.
+	ri := s.policies("shop")
+	p, err := ri.Get(context.Background(), "web-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	programs(p, "/bin/sh", "/usr/bin/held", "/usr/bin/sentinels")
+	wroteSpec(p, ownClient, second.Add(time.Second))
+	if _, err := ri.Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.says(five)
+
+	// A while later the one that waited is said.
+	s.outside.mu.Lock()
+	for _, p := range s.outside.seen {
+		for i := range p.said {
+			p.said[i] = p.said[i].Add(-2 * outsideWindow)
+		}
+	}
+	s.outside.mu.Unlock()
+	time.Sleep(5 * outsideTick)
+	e := s.says(five + "; update shop/web-allow")[outsideEntries]
+	if e.By != "kubectl-replace" || e.ResourceVersion != held || !strings.Contains(e.After, "/usr/bin/held") || strings.Contains(e.After, "sentinels") {
+		t.Errorf("written by %q at %s (held at %s), after:\n%s", e.By, e.ResourceVersion, held, e.After)
+	}
+	if e.Until.IsZero() || e.Until.Before(e.Since) {
+		t.Errorf("from %s until %s", e.Since, e.Until)
+	}
+	// Sentinel's change is accounted for with it: nothing more, now or after
+	// a restart.
+	time.Sleep(5 * outsideTick)
+	s.says(five + "; update shop/web-allow")
+	s.stop()
+	c.restarted().watching(file, log).says(five + "; update shop/web-allow")
+}
+
+// A watch ends every half hour or so. The next takes up at the version the
+// last one told, so that nothing between them is missed or seen as one; the
+// policies are listed again only when the cluster says that version is gone.
+func TestAWatchThatEndedIsTakenUpWhereItEnded(t *testing.T) {
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	again := outsideAgain
+	outsideAgain = time.Millisecond
+	t.Cleanup(func() { outsideAgain = again })
+	resource := tracingPolicyNamespacedGVR.Resource
+	var mu sync.Mutex
+	var from []string
+	var watches []*watch.RaceFreeFakeWatcher
+	lists := 0
+	c.client.PrependWatchReactor(resource, func(a k8stesting.Action) (bool, watch.Interface, error) {
+		mu.Lock()
+		defer mu.Unlock()
+		w := watch.NewRaceFreeFake()
+		from = append(from, a.(k8stesting.WatchAction).GetWatchRestrictions().ResourceVersion)
+		watches = append(watches, w)
+		return true, w, nil
+	})
+	c.client.PrependReactor("list", resource, func(k8stesting.Action) (bool, runtime.Object, error) {
+		mu.Lock()
+		lists++
+		mu.Unlock()
+		return false, nil, nil
+	})
+	s := c.sentinel()
+	log := &auditLog{}
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() { cancel(); s.outside.running.Wait() })
+	s.StartOutside(ctx, memory(t), func(c OutsideChange) bool {
+		log.mu.Lock()
+		defer log.mu.Unlock()
+		log.entries = append(log.entries, c)
+		return true
+	}, func(string) bool { return false })
+	// Listed by the time it is started: what Sentinel writes next is not
+	// taken for how the policies were.
+	s.outside.mu.Lock()
+	if len(s.outside.listed) != 2 || len(s.outside.seen) != 1 {
+		t.Errorf("started with %d kinds listed and %d policies seen", len(s.outside.listed), len(s.outside.seen))
+	}
+	s.outside.mu.Unlock()
+	watch := func(n int) *watch.RaceFreeFakeWatcher {
+		t.Helper()
+		for end := time.Now().Add(5 * time.Second); time.Now().Before(end); time.Sleep(time.Millisecond) {
+			mu.Lock()
+			if len(watches) >= n {
+				defer mu.Unlock()
+				return watches[n-1]
+			}
+			mu.Unlock()
+		}
+		t.Fatalf("no watch number %d", n)
+		return nil
+	}
+	state := func() (string, int) {
+		mu.Lock()
+		defer mu.Unlock()
+		return from[len(from)-1], lists
+	}
+
+	// Three changes, read here for what the watches tell of them. (The test
+	// lists the policies to read one: counted from after that.)
+	var told []*unstructured.Unstructured
+	for _, program := range []string{"/usr/bin/curl", "/usr/bin/wget", "/usr/bin/nc"} {
+		c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", program) })
+		told = append(told, c.get("shop", "web-allow"))
+	}
+	first := watch(1)
+	_, listings := state()
+	first.Modify(told[0])
+	first.Stop()
+	second := watch(2)
+	if at, n := state(); at != told[0].GetResourceVersion() || n != listings {
+		t.Errorf("the second watch is from %q after %d more listings, want from %s after none", at, n-listings, told[0].GetResourceVersion())
+	}
+	// The two changes between the watches are told by the second, one by one.
+	second.Modify(told[1])
+	second.Modify(told[2])
+	for end := time.Now().Add(5 * time.Second); time.Now().Before(end) && len(log.said()) < 3; time.Sleep(time.Millisecond) {
+	}
+	if got := log.lines(); got != "update shop/web-allow; update shop/web-allow; update shop/web-allow" {
+		t.Errorf("said: %s", got)
+	}
+	for _, e := range log.said() {
+		if e.Gap || e.Away {
+			t.Errorf("a change the watch told is said as found by reading: %+v", e)
+		}
+	}
+
+	// The version is gone: listed again.
+	second.Error(&metav1.Status{Status: metav1.StatusFailure, Code: 410, Reason: metav1.StatusReasonExpired})
+	watch(3)
+	if _, n := state(); n != listings+1 {
+		t.Errorf("%d listings after the cluster said the version is gone, want 1", n-listings)
+	}
+}
+
+// relisted gives a Sentinel the policies as a listing has them after a watch
+// that could not be taken up: only as they are now.
+func (s *sentinel) relisted() {
+	var items []unstructured.Unstructured
+	for _, p := range s.c.stored() {
+		if p.GetNamespace() != "" {
+			items = append(items, p)
+		}
+	}
+	s.listedOutside(tracingPolicyNamespacedGVR.Resource, items)
+	s.listedOutside(tracingPolicyGVR.Resource, nil)
+}
+
+// writes changes a policy as Sentinel does for a change of its own: read
+// from the cluster, and written back.
+func (s *sentinel) writes(name string, list ...string) {
+	s.c.t.Helper()
+	p, err := s.policies("shop").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		s.c.t.Fatal(err)
+	}
+	programs(p, list...)
+	if _, err := s.policies("shop").Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+		s.c.t.Fatal(err)
+	}
+}
+
+// Between a watch that could not be taken up and the listing after it, the
+// watch tells nothing. What Sentinel itself reads and writes in that time
+// still shows how a policy was: a change from outside is told from a change
+// of Sentinel's before it or after it.
+func TestChangesBetweenTwoListingsAreToldApart(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		steps func(c *cluster, s *sentinel)
+		// What the one entry has as before and as after, and has not.
+		before, after, not string
+	}{
+		{name: "from outside, then Sentinel's over it", steps: func(c *cluster, s *sentinel) {
+			c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/curl") })
+			s.writes("web-allow", "/bin/sh", "/usr/bin/curl", "/usr/bin/wget")
+		}, before: "/bin/sh", after: "/usr/bin/curl", not: "/usr/bin/wget"},
+		{name: "from outside, then Set all to Monitoring over it", steps: func(c *cluster, s *sentinel) {
+			c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/curl") })
+			if left, err := s.StopEnforcing(context.Background()); err != nil || len(left) != 0 {
+				t.Fatalf("set all to Monitoring: left %v, err %v", left, err)
+			}
+		}, before: "/bin/sh", after: "/usr/bin/curl", not: "action: Post"},
+		{name: "Sentinel's, then from outside over it", steps: func(c *cluster, s *sentinel) {
+			s.writes("web-allow", "/bin/sh", "/usr/bin/wget")
+			c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/wget", "/usr/bin/curl") })
+		}, before: "/usr/bin/wget", after: "/usr/bin/curl", not: "nothing"},
+		{name: "from outside alone", steps: func(c *cluster, s *sentinel) {
+			c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/curl") })
+		}, before: "/bin/sh", after: "/usr/bin/curl", not: "nothing"},
+		{name: "Sentinel's alone", steps: func(c *cluster, s *sentinel) {
+			s.writes("web-allow", "/bin/sh", "/usr/bin/wget")
+			s.writes("web-allow", "/bin/sh", "/usr/bin/wget", "/usr/bin/date")
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+			s := c.sentinel()
+			var said []OutsideChange
+			s.outside.record = func(c OutsideChange) bool { said = append(said, c); return true }
+			s.relisted()
+			tc.steps(c, s)
+			s.relisted()
+			if tc.after == "" {
+				if len(said) != 0 {
+					t.Fatalf("said: %+v", said)
+				}
+				return
+			}
+			if len(said) != 1 {
+				t.Fatalf("%d entries, want 1: %+v", len(said), said)
+			}
+			e := said[0]
+			if !strings.Contains(e.Before, tc.before) || strings.Contains(e.Before, tc.after) || !strings.Contains(e.After, tc.after) || strings.Contains(e.After, tc.not) {
+				t.Errorf("before:\n%s\nafter:\n%s", e.Before, e.After)
+			}
+			// It was not seen happening: one change, or several.
+			if !e.Gap || e.Times != 1 {
+				t.Errorf("gap %v, times %d", e.Gap, e.Times)
+			}
+		})
+	}
+}
+
+// What Sentinel read of a policy can be ahead of the watch. What the watch
+// then tells of the time before is not news, and not a change back.
+func TestWhatTheWatchTellsLateIsNotNews(t *testing.T) {
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	s := c.sentinel()
+	var said []OutsideChange
+	s.outside.record = func(c OutsideChange) bool { said = append(said, c); return true }
+	s.relisted()
+	var told []*unstructured.Unstructured
+	for _, program := range []string{"/usr/bin/curl", "/usr/bin/wget"} {
+		c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", program) })
+		told = append(told, c.get("shop", "web-allow"))
+	}
+	resource := tracingPolicyNamespacedGVR.Resource
+	if _, err := s.policies("shop").Get(context.Background(), "web-allow", metav1.GetOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range told {
+		s.sawPolicy(resource, p, watched)
+	}
+	if len(said) != 1 || !said[0].Gap || !strings.Contains(said[0].After, "wget") || strings.Contains(said[0].Before, "curl") {
+		t.Errorf("said: %+v", said)
+	}
+}
+
+// A Sentinel that is stopped in the ordinary way keeps what it has not yet
+// said as it saw it: the next one does not find it as if none had run.
+func TestAnOrdinaryStopKeepsWhatWaitsToBeSaid(t *testing.T) {
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	file, log := memory(t), &auditLog{}
+	log.fill(true)
+	// The tick is not shortened: none falls into this test.
+	s := c.sentinel().watching(file, log)
+	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) { programs(p, "/bin/sh", "/usr/bin/curl") })
+	s.nothing("a change while the log is full")
+	s.stop()
+	log.fill(false)
+	c.restarted().watching(file, log).says("update shop/web-allow")
 }

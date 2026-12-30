@@ -22,20 +22,27 @@ type PolicyOwner struct {
 //
 //   - Argo CD: the annotation argocd.argoproj.io/tracking-id, which names the
 //     application and this very object, so that one copied from another
-//     object says nothing; or the label argocd.argoproj.io/instance; or the
+//     object says nothing. For an object that has no namespace it names the
+//     one the application applies to: what writes the annotation does not
+//     know which kinds have none. Or the label argocd.argoproj.io/instance; or the
 //     label app.kubernetes.io/instance, which Helm charts set as well and
 //     which therefore counts only on an object Argo CD wrote.
 //   - Flux: the labels kustomize.toolkit.fluxcd.io/name and /namespace, or
 //     helm.toolkit.fluxcd.io/name and /namespace.
 //   - Helm: the label app.kubernetes.io/managed-by=Helm with the annotations
-//     meta.helm.sh/release-name and /release-namespace.
+//     meta.helm.sh/release-name and /release-namespace. Helm writes under the
+//     name of the program it is part of (helm, a Terraform provider, a
+//     controller), so no name is asked for: the label and the annotation
+//     were written by one client, as Helm writes them, and not with kubectl.
 func ownerOf(obj *unstructured.Unstructured) *PolicyOwner {
 	labels, ann := obj.GetLabels(), obj.GetAnnotations()
 	if id := ann["argocd.argoproj.io/tracking-id"]; id != "" {
 		// <application>:<group>/<kind>:<namespace>/<name>
 		app, rest, _ := strings.Cut(id, ":")
-		want := obj.GroupVersionKind().Group + "/" + obj.GetKind() + ":" + obj.GetNamespace() + "/" + obj.GetName()
-		if app != "" && rest == want && wroteIt(obj, "argocd", true) {
+		kind, at, _ := strings.Cut(rest, ":")
+		ns, name, _ := strings.Cut(at, "/")
+		this := kind == obj.GroupVersionKind().Group+"/"+obj.GetKind() && name == obj.GetName() && (ns == obj.GetNamespace() || obj.GetNamespace() == "")
+		if app != "" && this && wroteIt(obj, "argocd", true) {
 			return &PolicyOwner{"Argo CD", "application", app}
 		}
 	}
@@ -54,10 +61,25 @@ func ownerOf(obj *unstructured.Unstructured) *PolicyOwner {
 		}
 	}
 	if name, ns := ann["meta.helm.sh/release-name"], ann["meta.helm.sh/release-namespace"]; name != "" && ns != "" &&
-		labels["app.kubernetes.io/managed-by"] == "Helm" && wroteIt(obj, "helm", true) {
+		labels["app.kubernetes.io/managed-by"] == "Helm" && helmWroteIt(obj) {
 		return &PolicyOwner{"Helm", "release", ns + "/" + name}
 	}
 	return nil
+}
+
+// helmWroteIt reports whether one client other than kubectl wrote both of
+// Helm's marks, on an object that says who wrote what.
+func helmWroteIt(obj *unstructured.Unstructured) bool {
+	fields := obj.GetManagedFields()
+	for _, f := range fields {
+		if f.FieldsV1 == nil || strings.HasPrefix(f.Manager, "kubectl") {
+			continue
+		}
+		if raw := string(f.FieldsV1.Raw); strings.Contains(raw, `"f:meta.helm.sh/release-name"`) && strings.Contains(raw, `"f:app.kubernetes.io/managed-by"`) {
+			return true
+		}
+	}
+	return len(fields) == 0
 }
 
 // wroteIt reports whether a client whose name starts so is among those the

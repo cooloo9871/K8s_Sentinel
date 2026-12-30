@@ -71,11 +71,12 @@ func getPolicy(store *k8s.Store) http.HandlerFunc {
 // auditPolicy says which tracing policy a request is about, and gives the
 // policy as the cluster has it to one side of the entry: was, before the
 // change, or now, after.
-func auditPolicy(r *http.Request, store *k8s.Store, namespace, name string, before bool) {
+func auditPolicy(r *http.Request, store *k8s.Store, namespace, name string, before bool) *k8s.PolicyOwner {
 	a := auditOf(r)
 	a.target(namespace, name)
 	rec, err := store.Get(r.Context(), name, namespace)
 	a.read(before, rec.RawYAML, err)
+	return rec.Owner
 }
 
 func createPolicy(store *k8s.Store) http.HandlerFunc {
@@ -207,7 +208,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			if refuseImageLock(w, r, store, urlName, wantNs) || refuseChanging(w, store, ns, urlName) {
 				return
 			}
-			auditPolicy(r, store, ns, urlName, true)
+			owner := auditPolicy(r, store, ns, urlName, true)
 			changing, err := store.ApplyRaw(r.Context(), req.RawYAML, editor, req.ResourceVersion)
 			if err != nil {
 				auditOf(r).cause(err)
@@ -216,7 +217,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 				}
 				return
 			}
-			answerChange(w, r, store, ns, urlName, changing)
+			answerChange(w, r, store, ns, urlName, changing, owner)
 			return
 		}
 
@@ -246,7 +247,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 		if refuseImageLock(w, r, store, urlName, wantNs) || refuseChanging(w, store, ns, urlName) {
 			return
 		}
-		auditPolicy(r, store, ns, urlName, true)
+		owner := auditPolicy(r, store, ns, urlName, true)
 		changing, err := store.Apply(r.Context(), tp, editor, req.ResourceVersion)
 		if err != nil {
 			auditOf(r).cause(err)
@@ -259,7 +260,7 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			}
 			return
 		}
-		answerChange(w, r, store, ns, urlName, changing)
+		answerChange(w, r, store, ns, urlName, changing, owner)
 	}
 }
 
@@ -281,16 +282,16 @@ func refusedAsChanging(w http.ResponseWriter, err error) bool {
 // answerChange answers for an edit that was taken. One that goes on by itself
 // is not yet so: the entry gets the policy as it was asked for, how it ends is
 // an entry of its own (see BridgeAudit), and the list says how far it is.
-func answerChange(w http.ResponseWriter, r *http.Request, store *k8s.Store, namespace, name string, changing bool) {
+func answerChange(w http.ResponseWriter, r *http.Request, store *k8s.Store, namespace, name string, changing bool, owner *k8s.PolicyOwner) {
 	if !changing {
 		auditPolicy(r, store, namespace, name, false)
-		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		writeJSON(w, http.StatusOK, ownedBy(r, map[string]string{"status": "updated"}, owner))
 		return
 	}
 	if raw, ok := store.Asked(r.Context(), name, namespace); ok {
 		auditOf(r).now(audit.Manifest(raw))
 	}
-	writeJSON(w, http.StatusAccepted, map[string]string{"status": "changing"})
+	writeJSON(w, http.StatusAccepted, ownedBy(r, map[string]string{"status": "changing"}, owner))
 }
 
 // applyWithoutBridge makes at once the change of a policy that waits for the
@@ -302,12 +303,12 @@ func applyWithoutBridge(store *k8s.Store) http.HandlerFunc {
 		if refuseOutside(w, r, namespace) {
 			return
 		}
-		auditPolicy(r, store, namespace, name, true)
+		owner := auditPolicy(r, store, namespace, name, true)
 		err := store.ApplyWithoutBridge(r.Context(), name, namespace, usernameFromCtx(r))
 		switch {
 		case err == nil:
 			auditPolicy(r, store, namespace, name, false)
-			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+			writeJSON(w, http.StatusOK, ownedBy(r, map[string]string{"status": "updated"}, owner))
 		case errors.Is(err, k8s.ErrNotChanging), errors.Is(err, k8s.ErrChangedSince):
 			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
 		case k8serrors.IsNotFound(err):
@@ -347,7 +348,7 @@ func deletePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 
-		auditPolicy(r, store, namespace, name, true)
+		owner := auditPolicy(r, store, namespace, name, true)
 		held, err := store.Delete(r.Context(), name, namespace)
 		if err != nil {
 			auditOf(r).cause(err)
@@ -356,10 +357,10 @@ func deletePolicy(store *k8s.Store) http.HandlerFunc {
 		}
 		if held != "" {
 			// Asked of the cluster, and not gone: not "deleted".
-			writeJSON(w, http.StatusAccepted, map[string]string{"status": "deleting", "held": held})
+			writeJSON(w, http.StatusAccepted, ownedBy(r, map[string]string{"status": "deleting", "held": held}, owner))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})
+		writeJSON(w, http.StatusOK, ownedBy(r, map[string]string{"status": "deleted"}, owner))
 	}
 }
 
@@ -384,8 +385,10 @@ func setPolicyMode(store *k8s.Store) http.HandlerFunc {
 		}
 		a := auditOf(r)
 		a.target(namespace, name)
+		var owner *k8s.PolicyOwner
 		if rec, err := store.Get(r.Context(), name, namespace); err == nil {
 			a.was(map[string]string{"mode": rec.Mode})
+			owner = rec.Owner
 		}
 		started, err := store.BeginModeSwitch(r.Context(), name, namespace, req.Mode, usernameFromCtx(r))
 		if err != nil {
@@ -405,10 +408,10 @@ func setPolicyMode(store *k8s.Store) http.HandlerFunc {
 		if started {
 			// Asked for, and not yet so: how it ends is an entry of its own
 			// (see BridgeAudit), and the list says how far it is.
-			writeJSON(w, http.StatusAccepted, map[string]string{"status": "changing"})
+			writeJSON(w, http.StatusAccepted, ownedBy(r, map[string]string{"status": "changing"}, owner))
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		writeJSON(w, http.StatusOK, ownedBy(r, map[string]string{"status": "updated"}, owner))
 	}
 }
 

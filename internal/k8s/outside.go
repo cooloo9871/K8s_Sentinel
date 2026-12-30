@@ -17,11 +17,13 @@ import (
 	"syscall"
 	"time"
 
+	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/dynamic"
+	"k8s.io/client-go/rest"
 	"sigs.k8s.io/yaml"
 )
 
@@ -57,6 +59,23 @@ var (
 	// and how far the time in the mark of a policy Sentinel made may be from
 	// the time the cluster says it was made at.
 	ownDeleteFor = 2 * time.Minute
+	// How long the cluster is given to say what it would store: see created.
+	dryRunFor = 3 * time.Second
+	// How long after a watch ended the next is asked for.
+	outsideAgain = time.Second
+	// How long the first listing may take before Sentinel goes on without it.
+	firstListFor = 5 * time.Second
+	// The name the cluster keeps for what this Sentinel writes: the start of
+	// what its client calls itself, as for every client.
+	ownClient = strings.Split(rest.DefaultKubernetesUserAgent(), "/")[0]
+)
+
+// How a policy came to be looked at.
+const (
+	watched  = iota // an event of the watch, or the answer to a write of Sentinel's
+	atStart         // the first listing: what differs was changed while none ran
+	relisted        // a later listing, after a watch that could not be taken up
+	readNow         // read by Sentinel, as for a change of its own
 )
 
 // OutsideChange is a tracing policy made, changed or deleted by something
@@ -76,11 +95,14 @@ type OutsideChange struct {
 	By string
 	// Owner is what applies the policy from a repository, when something does.
 	Owner *PolicyOwner
-	// Times is how many changes this stands for, and Since when the first was.
-	Times int
-	Since time.Time
-	// Away says it was found when Sentinel started: made while none ran.
-	Away bool
+	// Times is how many changes this stands for, Since when the first was
+	// seen and Until when the last.
+	Times        int
+	Since, Until time.Time
+	// Away says it was found when Sentinel started: made while none ran. Gap
+	// that it was found by reading the policy, not by watching it change. Of
+	// either only the end is known, not how many changes led to it.
+	Away, Gap bool
 }
 
 // knownPolicy is what is remembered of one policy.
@@ -100,13 +122,20 @@ type knownPolicy struct {
 	// Changes from outside that are not yet in the log.
 	Unsaid int       `json:"unsaid,omitempty"`
 	Since  time.Time `json:"since,omitempty"`
+	Until  time.Time `json:"until,omitempty"`
 	Away   bool      `json:"away,omitempty"`
+	Gap    bool      `json:"gap,omitempty"`
 
 	// As it is now, once it was looked at; gone when it is no longer there.
 	now  *unstructured.Unstructured
 	gone bool
+	// As the last change from outside that is not yet said left it: a change
+	// of Sentinel's made since is not part of what is said of that one.
+	out *unstructured.Unstructured
 	// When its entries of the last while were written.
 	said []time.Time
+	// The change the log was last searched for, and did not have: see sayOnce.
+	asked string
 }
 
 type outside struct {
@@ -116,7 +145,10 @@ type outside struct {
 	// be told of what a policy was.
 	seen  map[string]*knownPolicy
 	known bool
-	dirty bool
+	// dirty: the memory is not as its file has it. urgent: and what differs
+	// would have something said twice, or wrongly, by a Sentinel that started
+	// from the file: it is written now and not at the next tick.
+	dirty, urgent bool
 	// The highest version seen of anything. A policy that is not remembered
 	// was made after the memory was written, and so was every version of it.
 	high uint64
@@ -301,6 +333,14 @@ func (r signingOf) Namespace(ns string) dynamic.ResourceInterface {
 	return signingIn{r.NamespaceableResourceInterface.Namespace(ns), r.s, r.resource}
 }
 
+func (r signingOf) Get(ctx context.Context, name string, opts metav1.GetOptions, sub ...string) (*unstructured.Unstructured, error) {
+	return got(r.s, r.resource, sub)(r.NamespaceableResourceInterface.Get(ctx, name, opts, sub...))
+}
+
+func (r signingOf) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	return listed(r.s, r.resource)(r.NamespaceableResourceInterface.List(ctx, opts))
+}
+
 func (r signingOf) Create(ctx context.Context, obj *unstructured.Unstructured, opts metav1.CreateOptions, sub ...string) (*unstructured.Unstructured, error) {
 	return created(ctx, r.s, r.resource, r.NamespaceableResourceInterface, obj, opts, sub)
 }
@@ -313,6 +353,14 @@ type signingIn struct {
 	dynamic.ResourceInterface
 	s        *Store
 	resource string
+}
+
+func (r signingIn) Get(ctx context.Context, name string, opts metav1.GetOptions, sub ...string) (*unstructured.Unstructured, error) {
+	return got(r.s, r.resource, sub)(r.ResourceInterface.Get(ctx, name, opts, sub...))
+}
+
+func (r signingIn) List(ctx context.Context, opts metav1.ListOptions) (*unstructured.UnstructuredList, error) {
+	return listed(r.s, r.resource)(r.ResourceInterface.List(ctx, opts))
 }
 
 func (r signingIn) Create(ctx context.Context, obj *unstructured.Unstructured, opts metav1.CreateOptions, sub ...string) (*unstructured.Unstructured, error) {
@@ -330,6 +378,11 @@ func (r signingIn) Update(ctx context.Context, obj *unstructured.Unstructured, o
 // run), which answers with the policy as it would be stored; that content is
 // then signed and sent. One request more for each write.
 //
+// A dry run that fails, or takes longer than dryRunFor, does not stop the
+// write: the policy is signed as it is sent. Where the cluster then stores
+// another content, the mark does not fit and the Audit Log has Sentinel's own
+// change as one made outside it, which is the lesser harm.
+//
 // asRead is for a write that sends a policy as it was read from the cluster
 // with only its actions changed, where nothing is left to fill in: Set all to
 // Monitoring, which has many to write and no time.
@@ -337,38 +390,120 @@ type readKey struct{}
 
 func asRead(ctx context.Context) context.Context { return context.WithValue(ctx, readKey{}, true) }
 
+// asStored gives a policy that is about to be written the content the
+// cluster says it would store, when it says. It answers with an error only
+// when that is the answer the write itself would get: the policy is there
+// already, is gone, or was changed since it was read.
+func asStored(ctx context.Context, obj *unstructured.Unstructured, ask func(context.Context) (*unstructured.Unstructured, error)) error {
+	ctx, cancel := context.WithTimeout(ctx, dryRunFor)
+	defer cancel()
+	would, err := ask(ctx)
+	switch {
+	case err == nil:
+		obj.Object["spec"] = would.Object["spec"]
+	case k8serrors.IsConflict(err), k8serrors.IsAlreadyExists(err), k8serrors.IsNotFound(err):
+		return err
+	default:
+		log.Printf("policy %s: the cluster did not say what it would store (%v); written as it is sent", policyKey(obj.GetNamespace(), obj.GetName()), err)
+	}
+	return nil
+}
+
 func created(ctx context.Context, s *Store, resource string, ri dynamic.ResourceInterface, obj *unstructured.Unstructured, opts metav1.CreateOptions, sub []string) (*unstructured.Unstructured, error) {
 	obj = obj.DeepCopy()
-	if len(sub) == 0 && len(opts.DryRun) == 0 {
-		dry := opts
-		dry.DryRun = []string{metav1.DryRunAll}
-		would, err := ri.Create(ctx, obj, dry)
-		if err != nil {
-			return nil, err
-		}
-		obj.Object["spec"] = would.Object["spec"]
+	if len(sub) > 0 || len(opts.DryRun) > 0 {
+		return ri.Create(ctx, obj, opts, sub...)
+	}
+	dry := opts
+	dry.DryRun = []string{metav1.DryRunAll}
+	if err := asStored(ctx, obj, func(ctx context.Context) (*unstructured.Unstructured, error) { return ri.Create(ctx, obj, dry) }); err != nil {
+		return nil, err
 	}
 	s.sign(resource, obj)
-	return ri.Create(ctx, obj, opts, sub...)
+	made, err := ri.Create(ctx, obj, opts)
+	if err == nil {
+		s.wrote(resource, "", made)
+	}
+	return made, err
 }
 
 func updated(ctx context.Context, s *Store, resource string, ri dynamic.ResourceInterface, obj *unstructured.Unstructured, opts metav1.UpdateOptions, sub []string) (*unstructured.Unstructured, error) {
 	obj = obj.DeepCopy()
-	if ctx.Value(readKey{}) == nil && len(sub) == 0 && len(opts.DryRun) == 0 {
+	if len(sub) > 0 || len(opts.DryRun) > 0 {
+		return ri.Update(ctx, obj, opts, sub...)
+	}
+	if ctx.Value(readKey{}) == nil {
 		dry := opts
 		dry.DryRun = []string{metav1.DryRunAll}
-		would, err := ri.Update(ctx, obj, dry)
-		if err != nil {
+		if err := asStored(ctx, obj, func(ctx context.Context) (*unstructured.Unstructured, error) { return ri.Update(ctx, obj, dry) }); err != nil {
 			return nil, err
 		}
-		obj.Object["spec"] = would.Object["spec"]
 	}
 	s.sign(resource, obj)
-	made, err := ri.Update(ctx, obj, opts, sub...)
+	over := obj.GetResourceVersion()
+	made, err := ri.Update(ctx, obj, opts)
 	if err == nil && specHash(made) != specHash(obj) {
 		log.Printf("policy %s: the cluster stored another content than it was sent, so Sentinel's mark does not fit it and the Audit Log will have this change as made outside Sentinel", policyKey(obj.GetNamespace(), obj.GetName()))
 	}
+	if err == nil {
+		s.wrote(resource, over, made)
+	}
 	return made, err
+}
+
+// What Sentinel reads and writes for a change of its own is looked at as it
+// passes, like what the watch tells. The watch can have ended, and the
+// listing that follows shows only how a policy is by then: a change from
+// outside that Sentinel then wrote over, or one made over a write of
+// Sentinel's, could not be told from it. What Sentinel read in between, and
+// what it was answered, is how the policy was at that moment.
+func got(s *Store, resource string, sub []string) func(*unstructured.Unstructured, error) (*unstructured.Unstructured, error) {
+	return func(obj *unstructured.Unstructured, err error) (*unstructured.Unstructured, error) {
+		if err == nil && len(sub) == 0 {
+			s.fetched(resource, obj)
+		}
+		return obj, err
+	}
+}
+
+func listed(s *Store, resource string) func(*unstructured.UnstructuredList, error) (*unstructured.UnstructuredList, error) {
+	return func(list *unstructured.UnstructuredList, err error) (*unstructured.UnstructuredList, error) {
+		if err == nil {
+			for i := range list.Items {
+				s.fetched(resource, &list.Items[i])
+			}
+		}
+		return list, err
+	}
+}
+
+// fetched takes a policy as Sentinel read it, when that is news: its kind
+// was listed (before that nothing can be told from it), and it is not at the
+// version it was looked at last.
+func (s *Store) fetched(resource string, obj *unstructured.Unstructured) {
+	o := &s.outside
+	o.mu.Lock()
+	p := o.seen[string(obj.GetUID())]
+	news := o.listed[resource] && (p == nil || p.Version != obj.GetResourceVersion())
+	o.mu.Unlock()
+	if news {
+		// A copy: whoever asked changes what it was given.
+		s.sawPolicy(resource, obj.DeepCopy(), readNow)
+	}
+}
+
+// wrote takes the answer to a write of Sentinel's, when the policy it was
+// written over is the one that was looked at last. Otherwise the watch has
+// what lies between still to tell, and tells this after it.
+func (s *Store) wrote(resource, over string, made *unstructured.Unstructured) {
+	o := &s.outside
+	o.mu.Lock()
+	p := o.seen[string(made.GetUID())]
+	next := o.listed[resource] && (p == nil && over == "" || p != nil && p.Version == over)
+	o.mu.Unlock()
+	if next {
+		s.sawPolicy(resource, made.DeepCopy(), watched)
+	}
 }
 
 // StartOutside watches the tracing policies and tells record of every one
@@ -387,7 +522,14 @@ func (s *Store) StartOutside(ctx context.Context, file string, record func(Outsi
 	o.load()
 	o.mu.Unlock()
 	for _, gvr := range []schema.GroupVersionResource{tracingPolicyGVR, tracingPolicyNamespacedGVR} {
-		o.running.Go(func() { s.watchOutside(ctx, gvr) })
+		// Listed before this returns: what the caller starts next can write
+		// policies (a change, or a Set all, left unfinished by the Sentinel
+		// before), and what was changed while none ran is told from that only
+		// when it was looked at first.
+		first, cancel := context.WithTimeout(ctx, firstListFor)
+		from, ok := s.listOutside(first, gvr)
+		cancel()
+		o.running.Go(func() { s.watchOutside(ctx, gvr, from, ok) })
 	}
 	o.running.Go(func() {
 		t := time.NewTicker(outsideTick)
@@ -395,6 +537,10 @@ func (s *Store) StartOutside(ctx context.Context, file string, record func(Outsi
 		for {
 			select {
 			case <-ctx.Done():
+				// Stopped in the ordinary way: what the tick would have kept.
+				o.mu.Lock()
+				o.save()
+				o.mu.Unlock()
 				return
 			case <-t.C:
 				s.settleOutside()
@@ -403,44 +549,77 @@ func (s *Store) StartOutside(ctx context.Context, file string, record func(Outsi
 	})
 }
 
-// watchOutside follows one kind of tracing policy: listed, then watched from
-// there, and listed again whenever the watch ends.
-func (s *Store) watchOutside(ctx context.Context, gvr schema.GroupVersionResource) {
+// listOutside lists one kind of tracing policy and says from which version
+// on it can be watched, when it could be listed.
+func (s *Store) listOutside(ctx context.Context, gvr schema.GroupVersionResource) (from string, ok bool) {
+	// Not as something Sentinel reads in passing: this is the listing.
+	client := s.client
+	if own, ok := client.(signing); ok {
+		client = own.Interface
+	}
+	list, err := client.Resource(gvr).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return "", false
+	}
+	s.listedOutside(gvr.Resource, list.Items)
+	return list.GetResourceVersion(), true
+}
+
+// watchOutside follows one kind of tracing policy from a version on. A watch
+// ends every so often; the next one takes up where it ended, so that every
+// change is seen as one. Only when the cluster no longer has that far back
+// are the policies listed again, which shows them as they are by then.
+func (s *Store) watchOutside(ctx context.Context, gvr schema.GroupVersionResource, from string, listed bool) {
 	ri := s.client.Resource(gvr)
 	for ctx.Err() == nil {
-		list, err := ri.List(ctx, metav1.ListOptions{})
+		if !listed {
+			if from, listed = s.listOutside(ctx, gvr); !listed {
+				// No such kind while Tetragon is not installed.
+				sleepCtx(ctx, 2*outsideTick)
+				continue
+			}
+		}
+		w, err := ri.Watch(ctx, metav1.ListOptions{ResourceVersion: from, AllowWatchBookmarks: true})
 		if err != nil {
-			// No such kind while Tetragon is not installed.
-			sleepCtx(ctx, 2*outsideTick)
+			listed = false
+			sleepCtx(ctx, outsideAgain)
 			continue
 		}
-		s.listedOutside(gvr.Resource, list.Items)
-		w, err := ri.Watch(ctx, metav1.ListOptions{ResourceVersion: list.GetResourceVersion()})
-		if err != nil {
-			sleepCtx(ctx, time.Second)
-			continue
-		}
-		for open := true; open; {
-			var ev watch.Event
-			select {
-			case <-ctx.Done():
-				w.Stop()
-				return
-			case ev, open = <-w.ResultChan():
-			}
-			obj, ok := ev.Object.(*unstructured.Unstructured)
-			if !ok || ev.Type == watch.Error {
-				break
-			}
-			switch ev.Type {
-			case watch.Added, watch.Modified:
-				s.sawPolicy(gvr.Resource, obj, false)
-			case watch.Deleted:
-				s.policyGone(gvr.Resource, string(obj.GetUID()), obj, false)
-			}
-		}
+		from, listed = s.followOutside(ctx, gvr.Resource, w, from)
 		w.Stop()
-		sleepCtx(ctx, time.Second)
+		sleepCtx(ctx, outsideAgain)
+	}
+}
+
+// followOutside takes what a watch tells until it ends, and says from which
+// version the next one goes on, or that the policies have to be listed.
+func (s *Store) followOutside(ctx context.Context, resource string, w watch.Interface, from string) (string, bool) {
+	for {
+		var ev watch.Event
+		var open bool
+		select {
+		case <-ctx.Done():
+			return from, true
+		case ev, open = <-w.ResultChan():
+		}
+		if !open {
+			return from, true
+		}
+		obj, ok := ev.Object.(*unstructured.Unstructured)
+		if !ok || ev.Type == watch.Error {
+			// The version asked for is gone, or something else the next watch
+			// would be told again: listed.
+			return "", false
+		}
+		switch ev.Type {
+		case watch.Added, watch.Modified:
+			s.sawPolicy(resource, obj, watched)
+		case watch.Deleted:
+			s.policyGone(resource, string(obj.GetUID()), obj, watched)
+		}
+		if v := obj.GetResourceVersion(); v != "" {
+			from = v
+		}
 	}
 }
 
@@ -495,7 +674,7 @@ func (o *outside) save() {
 		// A full volume: tried again at the next tick.
 		return
 	}
-	o.dirty = false
+	o.dirty, o.urgent = false, false
 }
 
 // sayOnce writes a change to the log, unless it is there. Two Sentinels run
@@ -503,9 +682,16 @@ func (o *outside) save() {
 // every change, and a Sentinel does not read from the log what the other
 // wrote there meanwhile. So what was said is kept in a file beside the
 // memory as well, which is read and added to under a lock.
-func (o *outside) sayOnce(c OutsideChange) bool {
-	if o.written != nil && o.written(c.ID) {
-		return true
+//
+// The log itself is searched once for a change: it can have it from a
+// Sentinel that was killed before it kept that it had said it. A change the
+// log does not take for a while is not searched for at every try.
+func (o *outside) sayOnce(c OutsideChange, p *knownPolicy) bool {
+	if o.written != nil && p.asked != c.ID {
+		if o.written(c.ID) {
+			return true
+		}
+		p.asked = c.ID
 	}
 	if o.file == "" {
 		return o.record(c)
@@ -556,12 +742,15 @@ func manifestOf(obj *unstructured.Unstructured) string {
 func (s *Store) listedOutside(resource string, items []unstructured.Unstructured) {
 	o := &s.outside
 	o.mu.Lock()
-	first := !o.listed[resource]
+	how := relisted
+	if !o.listed[resource] {
+		how = atStart
+	}
 	there := map[string]bool{}
 	o.mu.Unlock()
 	for i := range items {
 		there[string(items[i].GetUID())] = true
-		s.sawPolicy(resource, &items[i], first)
+		s.sawPolicy(resource, &items[i], how)
 	}
 	o.mu.Lock()
 	o.listed[resource] = true
@@ -578,16 +767,15 @@ func (s *Store) listedOutside(resource string, items []unstructured.Unstructured
 	o.mu.Unlock()
 	sort.Strings(gone)
 	for _, uid := range gone {
-		s.policyGone(resource, uid, nil, first)
+		s.policyGone(resource, uid, nil, how)
 	}
 	o.mu.Lock()
 	o.save()
 	o.mu.Unlock()
 }
 
-// sawPolicy takes a policy as it is now. away says it was read when this
-// Sentinel started: what differs from the memory was changed while none ran.
-func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, away bool) {
+// sawPolicy takes a policy as it is now; how says where from.
+func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, how int) {
 	o := &s.outside
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -605,10 +793,19 @@ func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, away 
 	}
 	uid, hash := string(obj.GetUID()), specHash(obj)
 	base, mark := s.markOf(resource, obj)
+	away, gap := how == atStart, how == relisted || how == readNow
 	p := o.seen[uid]
+	// A listing is how things are. Anything else can come after a later look
+	// at the same policy (the watch, after what Sentinel read): it tells
+	// nothing new then.
+	if p != nil && how != atStart && how != relisted && p.Version != obj.GetResourceVersion() && notBefore(p.Version, obj.GetResourceVersion()) {
+		return
+	}
+	var was keptOf
 	if p == nil {
 		p = &knownPolicy{Resource: resource}
 		o.seen[uid] = p
+		o.dirty = true
 		// With no memory, what a first listing finds is taken as it is.
 		taken := !o.known && !o.listed[resource]
 		switch {
@@ -621,13 +818,13 @@ func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, away 
 			p.Hash, p.Manifest = hash, manifestOf(obj)
 			if mark == markNone && base != "" {
 				p.Hash, p.Manifest = "?", ""
-				p.Unsaid, p.Since, p.Away = 1, time.Now(), true
+				p.Unsaid, p.Since, p.Until, p.Away, p.out = 1, time.Now(), time.Now(), true, obj
 			}
 		default:
 			// Made by something else. The hash stays empty: it was not there.
-			p.Unsaid, p.Since, p.Away = 1, time.Now(), away
+			p.Unsaid, p.Since, p.Until, p.Away, p.out = 1, time.Now(), time.Now(), away, obj
 		}
-	} else if was := p.contentNow(); hash != was {
+	} else if was = p.kept(); hash != p.contentNow() {
 		// Sentinel's own when the mark is for this content and was made over
 		// the version seen last, or a later one: a mark put back with the
 		// content it was once made for names a version long past.
@@ -639,10 +836,10 @@ func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, away 
 			// Over changes that are not yet said: they stay to be said.
 		default:
 			if p.Unsaid == 0 {
-				p.Since, p.Away = time.Now(), away
+				p.Since, p.Away, p.Gap = time.Now(), away, gap
 			}
 			p.Unsaid++
-			p.Changed = obj.GetResourceVersion()
+			p.Changed, p.Until, p.out = obj.GetResourceVersion(), time.Now(), obj
 		}
 	}
 	// Otherwise its labels, annotations or status: nothing Tetragon loads.
@@ -654,14 +851,25 @@ func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, away 
 	if v, err := strconv.ParseUint(p.Version, 10, 64); err == nil && v > o.high {
 		o.high = v
 	}
-	o.dirty = true
+	// The version alone is not worth writing the memory for: a policy whose
+	// labels or status something writes every second would have the whole
+	// file written every second. The memory is as good with an older one.
+	if p.kept() != was {
+		o.dirty = true
+	}
 	s.settle(uid, p)
-	// What a policy is like is kept at once when it is watched: a Sentinel
-	// killed right after a change of its own finds it remembered.
-	if !away {
+	if o.urgent && !away {
 		o.save()
 	}
 }
+
+// keptOf is what of a policy the memory is written for when it changes.
+type keptOf struct {
+	hash, last, changed string
+	unsaid              int
+}
+
+func (p *knownPolicy) kept() keptOf { return keptOf{p.Hash, p.Last, p.Changed, p.Unsaid} }
 
 // contentNow is the content a policy had when it was looked at last.
 func (p *knownPolicy) contentNow() string {
@@ -675,8 +883,8 @@ func (p *knownPolicy) contentNow() string {
 }
 
 // policyGone takes a policy as deleted. last is the object as it was, when
-// the watch gave it; away as for sawPolicy.
-func (s *Store) policyGone(resource, uid string, last *unstructured.Unstructured, away bool) {
+// the watch gave it; how as for sawPolicy.
+func (s *Store) policyGone(resource, uid string, last *unstructured.Unstructured, how int) {
 	o := &s.outside
 	o.mu.Lock()
 	defer o.mu.Unlock()
@@ -690,17 +898,24 @@ func (s *Store) policyGone(resource, uid string, last *unstructured.Unstructured
 		// said now or not at all.
 		s.settle(uid, p)
 		delete(o.seen, uid)
+		// Kept at once: the next Sentinel would find it gone and nothing that
+		// says Sentinel deleted it.
+		o.save()
 		return
 	}
 	if p.Unsaid == 0 {
-		p.Since, p.Away = time.Now(), away
+		p.Since, p.Away, p.Gap = time.Now(), how == atStart, how == relisted
 	}
 	p.Unsaid++
+	p.Until = time.Now()
 	if last != nil {
 		p.Version = last.GetResourceVersion()
 	}
-	p.now, p.gone = nil, true
+	p.now, p.out, p.gone = nil, nil, true
 	s.settle(uid, p)
+	if o.urgent && how != atStart {
+		o.save()
+	}
 }
 
 // settleOutside tries again to say what is not yet said, and saves.
@@ -744,26 +959,32 @@ func (s *Store) settle(uid string, p *knownPolicy) {
 		ID:        "outside:" + uid + ":" + p.Changed,
 		Verb:      "update",
 		Namespace: p.Namespace, Name: p.Name, ResourceVersion: p.Version,
-		Before: p.Manifest, Times: p.Unsaid, Since: p.Since, Away: p.Away,
+		Before: p.Manifest, Times: p.Unsaid, Since: p.Since, Until: p.Until, Away: p.Away, Gap: p.Gap,
 	}
-	hash := ""
+	hash, manifest := "", ""
 	switch {
 	case p.gone:
 		c.Verb, c.ID = "delete", "outside:"+uid+":deleted"
 	default:
-		c.After, c.By, c.Owner = manifestOf(p.now), writerOf(p.now), ownerOf(p.now)
-		hash = specHash(p.now)
+		// As the last change from outside left it, where that is known: what
+		// Sentinel changed since is Sentinel's, and is accounted for with it.
+		at := p.out
+		if at == nil {
+			at = p.now
+		}
+		c.After, c.By, c.Owner, c.ResourceVersion = manifestOf(at), writerOf(at), ownerOf(at), at.GetResourceVersion()
+		hash, manifest = specHash(p.now), manifestOf(p.now)
 		if p.Hash == "" {
 			c.Verb, c.ID = "create", "outside:"+uid+":made"
 		}
 	}
-	if !o.sayOnce(c) {
+	if !o.sayOnce(c, p) {
 		return
 	}
 	p.said = append(p.said, now)
-	p.Unsaid, p.Since, p.Away = 0, time.Time{}, false
-	p.Hash, p.Manifest, p.Last = hash, c.After, ""
-	o.dirty = true
+	p.Unsaid, p.Since, p.Until, p.Away, p.Gap, p.out = 0, time.Time{}, time.Time{}, false, false, nil
+	p.Hash, p.Manifest, p.Last = hash, manifest, ""
+	o.dirty, o.urgent = true, true
 	if p.gone {
 		delete(o.seen, uid)
 	}
@@ -772,19 +993,27 @@ func (s *Store) settle(uid string, p *knownPolicy) {
 // writerOf is the name of the client that wrote a policy's content last, as
 // the API server keeps it on the object. A client names itself: kubectl says
 // kubectl-edit or kubectl-client-side-apply, and anything can say anything.
+//
+// Asked of a policy that was changed from outside, so Sentinel's own name is
+// no answer: it is there from a change of Sentinel's before, at a time the
+// object keeps to the second only. Nor is there an answer when two others
+// wrote in the same second.
 func writerOf(obj *unstructured.Unstructured) string {
-	var by string
+	var last []string
 	var at time.Time
 	for _, f := range obj.GetManagedFields() {
-		if f.FieldsV1 == nil || !strings.Contains(string(f.FieldsV1.Raw), `"f:spec"`) {
+		if f.FieldsV1 == nil || f.Time == nil || !strings.Contains(string(f.FieldsV1.Raw), `"f:spec"`) {
 			continue
 		}
-		if f.Time == nil || !f.Time.Time.Before(at) {
-			by = f.Manager
-			if f.Time != nil {
-				at = f.Time.Time
-			}
+		if f.Time.Time.After(at) {
+			last, at = nil, f.Time.Time
+		}
+		if f.Time.Time.Equal(at) && f.Manager != ownClient {
+			last = append(last, f.Manager)
 		}
 	}
-	return by
+	if len(last) != 1 {
+		return ""
+	}
+	return last[0]
 }

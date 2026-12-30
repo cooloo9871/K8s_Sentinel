@@ -82,20 +82,54 @@ func outsideReason(c k8s.OutsideChange) string {
 		said += ". The policy does not say what wrote it."
 	}
 	if c.Owner != nil {
-		said += fmt.Sprintf(" %s %s %s owns it.", c.Owner.Tool, c.Owner.Kind, c.Owner.Name)
+		said += " " + ownerSaid(c.Owner) + " owns it."
 	}
-	if c.Times > 1 {
-		said += fmt.Sprintf(" %d changes in %s, written as one.", c.Times, howLong(time.Since(c.Since)))
+	// The entry has the time it is written at. A change that was kept back
+	// (see k8s.outsideEntries) was made before that.
+	later := ""
+	if held := time.Since(c.Until); !c.Until.IsZero() && held >= time.Minute {
+		later = " " + howLong(held) + " later"
 	}
-	if c.Away {
-		said += " Found when Sentinel started."
+	switch {
+	case c.Times > 1:
+		said += fmt.Sprintf(" %d changes in %s, written as one%s.", c.Times, howLong(c.Until.Sub(c.Since)), later)
+	case later != "":
+		said += " Written" + later + "."
+	}
+	// Found by reading the policy, not by watching it change: how it is now
+	// is known, and not in how many changes it came to be so.
+	several := ""
+	if c.Verb == "update" && c.Times == 1 {
+		several = ": one change or several"
+	}
+	switch {
+	case c.Away:
+		said += " Found when Sentinel started" + several + "."
+	case c.Gap:
+		said += " Found when Sentinel read the policy again" + several + "."
 	}
 	return said
 }
 
+// ownerSaid names what owns a policy: "Argo CD application shop-policies".
+func ownerSaid(o *k8s.PolicyOwner) string { return o.Tool + " " + o.Kind + " " + o.Name }
+
+// ownedBy says in the answer and in the entry of a change made through
+// Sentinel what owns the policy. The console asks before such a change; a
+// change over the API is not asked about, and is not refused either: who
+// made it and what was overruled is in the log, beside the entry that
+// follows when the owner puts its version back.
+func ownedBy(r *http.Request, answer map[string]string, o *k8s.PolicyOwner) map[string]string {
+	if o != nil {
+		auditOf(r).owner = ownerSaid(o)
+		answer["owner"] = ownerSaid(o)
+	}
+	return answer
+}
+
 func howLong(d time.Duration) string {
 	if d < time.Minute {
-		return fmt.Sprintf("%d s", int(math.Ceil(d.Seconds())))
+		return fmt.Sprintf("%d s", max(1, int(math.Round(d.Seconds()))))
 	}
 	return fmt.Sprintf("%d min", int(math.Round(d.Minutes())))
 }
