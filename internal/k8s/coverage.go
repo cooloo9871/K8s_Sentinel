@@ -468,6 +468,14 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 				delete(p.Meant, w)
 				isMeant, c.dirty = false, true
 			}
+			if t.running == 0 {
+				// Pods of it, and none running: a Job that is over, pods
+				// that are starting. As with no pod.
+				if loss := p.Lost[w]; loss != nil {
+					loss.NotSelected, loss.Of = 0, 0
+				}
+				continue
+			}
 			if t.uncovered == 0 {
 				delete(p.seen, w)
 				if _, ok := p.Lost[w]; ok {

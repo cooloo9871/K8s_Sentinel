@@ -278,8 +278,9 @@ func TestCronJobBetweenRuns(t *testing.T) {
 		s.pod("shop", "CronJob/report", fmt.Sprintf("report-z%d", run), "job=report2")
 		s.quiet(3, "a later run")
 		want(t, "a later run", s.standing(), "shop/report-allow: CronJob shop/report 1 of 1")
-		delete(s.pods, fmt.Sprintf("shop/report-z%d", run))
-		s.quiet(1, "between later runs")
+		// The pod of a run that is over stays with its Job for a while.
+		s.pod("shop", "CronJob/report", fmt.Sprintf("report-z%d", run), "job=report2", "app:done")
+		s.quiet(2, "between later runs")
 		want(t, "between later runs", s.standing())
 	}
 	// A run the policy selects again ends it, and the next loss is a new one.
