@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
+import type { LostWorkload, ProtectionLost } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
 import type { Unrecorded } from '../utils/unrecorded'
 
@@ -67,7 +68,7 @@ export const policyApi = {
   // How many pods each policy selects now, and nothing else: what an open list
   // asks for by itself. age is how long ago, in milliseconds, the server read
   // the policies it counted for.
-  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods'>[] }> =>
+  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods' | 'lost'>[] }> =>
     api.get('/policies', { params: { only: 'pods' } }).then((r) => r.data),
 
   get: (name: string, namespace?: string): Promise<PolicyRecord> =>
@@ -940,4 +941,21 @@ export const registryApi = {
     api.get(`/registries/${id}/images`).then((r) => r.data),
   findings: (id: string, image: string): Promise<RegistryFinding[]> =>
     api.get(`/registries/${id}/findings`, { params: { image } }).then((r) => r.data.findings ?? []),
+}
+
+// Workloads a Tracing Policy selected and no longer selects.
+export const protectionApi = {
+  // What stands now.
+  list: (): Promise<ProtectionLost[]> =>
+    api.get('/protection-lost').then((r) => r.data),
+
+  // Forgets that the policy selected the workload.
+  dismiss: (l: Pick<ProtectionLost, 'policy' | 'policyNamespace' | 'kind' | 'name' | 'namespace'>): Promise<void> =>
+    api.post('/protection-lost/dismiss', {
+      policy: l.policy, policyNamespace: l.policyNamespace ?? '', kind: l.kind, name: l.name, namespace: l.namespace,
+    }),
+
+  // The workloads a save of the policy would make it stop selecting.
+  check: (name: string, namespace: string | undefined, payload: CreatePolicyPayload): Promise<LostWorkload[]> =>
+    api.post('/protection-lost/check', { ...payload, name, namespace: namespace ?? '' }).then((r) => r.data.stopsSelecting ?? []),
 }

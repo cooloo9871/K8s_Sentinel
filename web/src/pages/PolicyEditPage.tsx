@@ -12,6 +12,12 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { policyApi, namespaceApi } from '../api/client'
+import { protectionApi } from '../api/client'
+import {
+  AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
+  AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
+} from '@/components/ui/alert-dialog'
+import type { LostWorkload } from '../api/types'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { PolicyForm } from '../components/PolicyForm/PolicyForm'
@@ -26,6 +32,10 @@ const EMPTY_FORM: PolicyFormInput = {
   process: [],
   file: [],
 }
+
+// "3 pods", or "1 of 3 pods" when the policy would still select the others.
+const podsOf = (w: LostWorkload) =>
+  w.notSelected === w.of ? `${w.of} pod${w.of === 1 ? '' : 's'}` : `${w.notSelected} of ${w.of} pods`
 
 export function PolicyEditPage() {
   const { user, can } = useAuth()
@@ -70,6 +80,8 @@ export function PolicyEditPage() {
   const [formCapable, setFormCapable] = useState(false)
   // An image lock's list is written by Sentinel, so it opens to be read.
   const [managed, setManaged] = useState(false)
+  // The workloads the save being asked about would stop selecting.
+  const [stops, setStops] = useState<LostWorkload[] | null>(null)
   const action = policyMode === 'Protect' ? 'Sigkill' : 'Post'
 
   // Clear the prefill from browser history after consuming it once.
@@ -173,6 +185,28 @@ export function PolicyEditPage() {
     }
   }
 
+  // A save that would make the policy stop selecting a workload it selects
+  // now is asked about first. What the server cannot tell is not asked about,
+  // and what the save itself refuses, it says.
+  const apply = async () => {
+    const ready = mode === 'form' ? !!formValues.name.trim() : !!yamlContent.trim() && yamlValid
+    if (!isNew && ready) {
+      setLoading(true)
+      try {
+        const found = await protectionApi.check(name!, namespace, mode === 'form'
+          ? { source: 'form', form: formValues, action }
+          : { source: 'yaml', rawYaml: yamlContent })
+        if (found.length > 0) {
+          setStops(found)
+          return
+        }
+      } catch { /* the save goes on */ } finally {
+        setLoading(false)
+      }
+    }
+    handleSave()
+  }
+
   if (pageLoading) {
     return (
       <div className="flex flex-col gap-4">
@@ -252,11 +286,29 @@ export function PolicyEditPage() {
           <Button variant="outline" onClick={() => navigate('/policies/tracing')}>
             Cancel
           </Button>
-          <Button onClick={handleSave} disabled={loading || (mode === 'form' && (!formValues.name.trim() || !!formError))}>
+          <Button onClick={apply} disabled={loading || (mode === 'form' && (!formValues.name.trim() || !!formError))}>
             {loading ? 'Applying...' : 'Apply'}
           </Button>
         </div>
       </div>
+
+      <AlertDialog open={!!stops} onOpenChange={(open) => { if (!open) setStops(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Stop selecting {stops?.length === 1 ? stops[0].name : `${stops?.length} workloads`}?
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              <span className="font-mono text-xs">{namespace ? `${namespace}/` : ''}{name}</span> will no longer select{' '}
+              {(stops ?? []).map(w => `${w.kind} ${namespace ? '' : `${w.namespace}/`}${w.name} (${podsOf(w)})`).join(', ')}.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction variant="destructive" onClick={handleSave}>Apply</AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {mode === 'form' ? (
         <PolicyForm

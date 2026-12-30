@@ -43,9 +43,42 @@ export interface PolicyRecord {
   ownLog?: boolean
   /** How many pods it selects now. Absent when that could not be read. */
   pods?: number
+  /** Workloads it selected and no longer selects all the running pods of. */
+  lost?: LostWorkload[]
   createdBy: string
   createdAt: string
   rawYaml: string
+}
+
+/** A workload a policy no longer selects all the running pods of. */
+export interface LostWorkload {
+  kind: string
+  name: string
+  namespace: string
+  notSelected: number
+  of: number
+  since?: string
+}
+
+/** One such with its policy: what stands now. */
+export interface ProtectionLost extends LostWorkload {
+  policy: string
+  policyNamespace?: string
+}
+
+/** What a Protection lost event says beyond what every security event has. */
+export interface LostDetail {
+  kind: string
+  name: string
+  policyNamespace?: string
+  mode: string
+  notSelected: number
+  of: number
+  selector?: string
+  podLabels?: string
+  containers?: string[]
+  since: string
+  policyGone?: boolean
 }
 
 export interface TetragonEvent {

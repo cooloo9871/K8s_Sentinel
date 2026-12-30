@@ -35,6 +35,10 @@ const COUNT_AGAIN = 15_000
 
 const rowKey = (p: Pick<PolicyRecord, 'scope' | 'namespace' | 'name'>) => `${p.scope}-${p.namespace ?? ''}-${p.name}`
 
+// The workloads a policy no longer selects, as its row names them.
+const lostNames = (p: PolicyRecord) => (p.lost ?? []).map(l => (p.scope === 'cluster' ? `${l.namespace}/${l.name}` : l.name))
+const sameLost = (a: PolicyRecord['lost'], b: PolicyRecord['lost']) => JSON.stringify(a ?? []) === JSON.stringify(b ?? [])
+
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
   Monitoring: 'secondary',
@@ -167,11 +171,22 @@ export function PolicyListPage() {
         // Counted for the policies as they were before what is on the page
         // was read: one changed since would get the number of its old selector.
         if (left.current || asked - age < shown.current) return
-        const now = new Map(counts.map(c => [rowKey(c), c.pods]))
-        setPolicies(prev => prev.some(p => now.has(rowKey(p)) && now.get(rowKey(p)) !== p.pods)
-          ? prev.map(p => now.has(rowKey(p)) ? { ...p, pods: now.get(rowKey(p)) } : p)
+        const now = new Map(counts.map(c => [rowKey(c), c]))
+        const changed = (p: PolicyRecord) => {
+          const c = now.get(rowKey(p))
+          return !!c && (c.pods !== p.pods || !sameLost(c.lost, p.lost))
+        }
+        setPolicies(prev => prev.some(changed)
+          ? prev.map(p => changed(p) ? { ...p, pods: now.get(rowKey(p))!.pods, lost: now.get(rowKey(p))!.lost } : p)
           : prev)
-      } catch { /* the numbers stay as they are */ } finally {
+      } catch (e) {
+        // The server says it cannot read the pods: no number is known, as on
+        // a list opened now. Any other failure leaves the numbers as they are.
+        const refused = e as { response?: { status?: number }; message?: string }
+        if (!left.current && refused?.response?.status === 503 && refused.message === 'failed to count pods') {
+          setPolicies(prev => prev.some(p => p.pods !== undefined) ? prev.map(p => ({ ...p, pods: undefined })) : prev)
+        }
+      } finally {
         counting = false
       }
     }
@@ -319,6 +334,17 @@ export function PolicyListPage() {
                         {p.ownLog && (
                           <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
                         )}
+                        {!!p.lost?.length && (
+                          <Badge
+                            variant={p.mode === 'Monitoring' ? 'default' : 'destructive'}
+                            className={`mt-1 max-w-full ${p.mode === 'Monitoring' ? 'bg-amber-500/15 text-amber-700' : ''}`}
+                            title={lostNames(p).join(', ')}
+                          >
+                            <span className="truncate">
+                              No longer selects {p.lost.length === 1 ? lostNames(p)[0] : `${p.lost.length} workloads`}
+                            </span>
+                          </Badge>
+                        )}
                       </TableCell>
                       <TableCell>
                         <Badge variant="secondary">
@@ -358,7 +384,7 @@ export function PolicyListPage() {
                       <TableCell className="text-muted-foreground">
                         {p.namespace ?? '-'}
                       </TableCell>
-                      <TableCell className={`text-right tabular-nums ${p.pods === 0 ? 'text-muted-foreground' : ''}`}>
+                      <TableCell className={`text-right tabular-nums ${p.lost?.length ? 'text-destructive' : p.pods === 0 ? 'text-muted-foreground' : ''}`}>
                         {p.pods}
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
