@@ -70,6 +70,13 @@ func main() {
 	data := func(name string) string { return dataDir + "/" + name }
 
 	store := k8sclient.NewStore(dynClient, typedClient, restCfg, data("templates.json"))
+	securityStore := security.NewStore(data("security-events.json"))
+	// When each node's agent was not being read: kept with the events, and for
+	// as long.
+	store.LoadUnrecorded(data("unrecorded.json"), securityStore.Newest())
+	store.KeepUnrecordedFor(func() time.Duration {
+		return time.Duration(securityStore.GetRetention().TTLDays) * 24 * time.Hour
+	})
 	store.KeepPolicyLoads(ctx)
 	store.StartDiscoveryLoop(ctx)
 	store.StartImageLockLoop(ctx)
@@ -99,7 +106,6 @@ func main() {
 	store.SetAuditHandler(handler.AgentAuditHandler(admissionStore, store.Ingestion()))
 	store.StartAgentListener(ctx)
 
-	securityStore := security.NewStore(data("security-events.json"))
 	securityStopped := make(chan struct{})
 	go func() {
 		defer close(securityStopped)

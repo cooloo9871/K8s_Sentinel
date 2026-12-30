@@ -29,6 +29,19 @@ func lostSecurityEvents(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
+// listUnrecorded answers the times no stream was open to a node's agent, the
+// latest first. They name a node and nothing in it, so an account limited to
+// some namespaces is told them all: its list has the same holes.
+func listUnrecorded(store *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		periods := store.UnrecordedPeriods()
+		if periods == nil {
+			periods = []k8s.Unrecorded{}
+		}
+		writeJSON(w, http.StatusOK, periods)
+	}
+}
+
 func streamSecurityEvents(store *security.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "text/event-stream")

@@ -10,13 +10,14 @@ import { Input } from '@/components/ui/input'
 import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { useSecurityEvents, type DisplayEvent, type Severity } from '../layout/SecurityEventsProvider'
-import { quarantineApi } from '../api/client'
+import { quarantineApi, unrecordedApi } from '../api/client'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { formatTWTime } from '../utils/time'
 import { exportCSV } from '../utils/exportEvents'
 import { RelativeTime } from '../components/RelativeTime'
 import { LostEvents } from '../components/LostEvents'
 import { ruleType } from '../utils/ruleType'
+import { unrecordedLabel, withUnrecorded, type Unrecorded } from '../utils/unrecorded'
 
 function RuleTypeBadge({ fn }: { fn: string }) {
   const type = ruleType(fn)
@@ -180,6 +181,15 @@ export function SecurityEventsPage() {
   }, [])
   useEffect(() => { loadQuarantined() }, [loadQuarantined])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+  // When a node's agent was not being read: rows among the events, not events.
+  const [unrecorded, setUnrecorded] = useState<Unrecorded[]>([])
+  useEffect(() => {
+    let gone = false
+    const read = () => unrecordedApi.list().then(p => { if (!gone) setUnrecorded(p) }).catch(() => {})
+    read()
+    const timer = setInterval(read, 10_000)
+    return () => { gone = true; clearInterval(timer) }
+  }, [])
 
   const namespaces = [...new Set(events.map(e => e.namespace).filter(Boolean))].sort()
 
@@ -196,6 +206,8 @@ export function SecurityEventsPage() {
     if (podSearch.trim() && !e.pod.toLowerCase().includes(podSearch.trim().toLowerCase())) return false
     return true
   })
+
+  const rows = withUnrecorded(filtered, unrecorded)
 
   const warningCount = filtered.filter(e => e.severity === 'warning').length
   const criticalCount = filtered.filter(e => e.severity === 'critical').length
@@ -314,7 +326,7 @@ export function SecurityEventsPage() {
         </div>
 
         <CardContent className="p-0">
-          {filtered.length === 0 ? (
+          {rows.length === 0 ? (
             <div className="flex flex-col items-center justify-center gap-3 py-16 text-muted-foreground">
               <IconActivity size={40} strokeWidth={1.5} />
               <p className="text-base">
@@ -338,7 +350,22 @@ export function SecurityEventsPage() {
                 </TableRow>
               </TableHeader>
               <TableBody>
-                {filtered.map((e) => {
+                {rows.map((row) => {
+                  if ('gap' in row) {
+                    const label = unrecordedLabel(row.gap)
+                    return (
+                      <TableRow key={label} className="hover:bg-transparent">
+                        <TableCell
+                          colSpan={7}
+                          className="h-10 text-center text-[13px] text-muted-foreground"
+                          style={{ background: 'repeating-linear-gradient(135deg, #fafafa 0 8px, #f3f3f3 8px 16px)' }}
+                        >
+                          {label}
+                        </TableCell>
+                      </TableRow>
+                    )
+                  }
+                  const e = row.event
                   const key = eventKey(e)
                   return (
                   <React.Fragment key={key}>

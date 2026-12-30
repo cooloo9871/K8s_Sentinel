@@ -1,0 +1,77 @@
+import { formatTWTime } from './time'
+
+// A time in which no stream was open to a node's agent, as
+// /api/security-events/unrecorded gives it. Without `to` it still lasts.
+export interface Unrecorded {
+  node: string
+  from: string
+  to?: string
+}
+
+// A row of the events list that stands for such a time: of one node, or of
+// several that were not recorded at the same time.
+export interface UnrecordedRow {
+  nodes: string[]
+  from: string
+  to?: string
+}
+
+export type EventOrGap<E> = { event: E } | { gap: UnrecordedRow }
+
+const ms = (iso: string | undefined) => (iso ? Date.parse(iso) : Infinity)
+
+/**
+ * The events with the unrecorded periods among them, each above the first
+ * event older than its start, and one that still lasts at the top. A period of under a second is not a row. Periods
+ * that overlap with no event between them are one row: when Sentinel itself
+ * restarts, every node has one.
+ */
+export function withUnrecorded<E extends { time: string }>(events: E[], periods: Unrecorded[]): EventOrGap<E>[] {
+  const shown = periods
+    .filter(p => ms(p.to) - ms(p.from) >= 1000)
+    .sort((a, b) => ms(b.from) - ms(a.from))
+  // before[i] are the rows above event i; before[events.length], below them all.
+  const before: UnrecordedRow[][] = events.map(() => [])
+  before.push([])
+  for (const p of shown) {
+    // One that still lasts is above everything: no event of its node is newer.
+    let i = p.to ? events.findIndex(e => Date.parse(e.time) < ms(p.from)) : 0
+    if (i < 0) i = events.length
+    const row = before[i].find(r => !r.nodes.includes(p.node) && ms(r.from) <= ms(p.to) && ms(p.from) <= ms(r.to))
+    if (!row) {
+      before[i].push({ nodes: [p.node], from: p.from, to: p.to })
+      continue
+    }
+    row.nodes = [...row.nodes, p.node].sort()
+    if (ms(p.from) < ms(row.from)) row.from = p.from
+    if (ms(p.to) > ms(row.to)) row.to = p.to
+  }
+  return before.flatMap((gaps, i) => [
+    ...gaps.map(gap => ({ gap })),
+    ...(i < events.length ? [{ event: events[i] }] : []),
+  ])
+}
+
+/** "2026/12/29 08:36:02 – 08:36:07", and "2026/12/29 14:02:11 –" while it lasts. */
+export function periodText(from: string, to?: string): string {
+  const a = formatTWTime(from)
+  if (!to) return `${a} –`
+  const b = formatTWTime(to)
+  return `${a} – ${b.slice(0, 10) === a.slice(0, 10) ? b.slice(11) : b}`
+}
+
+// "4 s", "1 min 5 s", "2 h 5 min", "3 d 4 h".
+function span(from: string, to: string): string {
+  const s = Math.round((ms(to) - ms(from)) / 1000)
+  if (s < 60) return `${s} s`
+  if (s < 3600) return `${Math.floor(s / 60)} min ${s % 60} s`
+  if (s < 86400) return `${Math.floor(s / 3600)} h ${Math.floor((s % 3600) / 60)} min`
+  return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`
+}
+
+/** "w2 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s" */
+export function unrecordedLabel(row: UnrecordedRow): string {
+  const who = row.nodes.length > 3 ? `${row.nodes.length} nodes` : row.nodes.join(', ')
+  const text = `${who} · not recorded · ${periodText(row.from, row.to)}`
+  return row.to ? `${text} · ${span(row.from, row.to)}` : text
+}
