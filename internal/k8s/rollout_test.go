@@ -239,6 +239,10 @@ func TestWhatIsNoBlockedRollout(t *testing.T) {
 				Namespace: "shop", Pod: "web-v2-a", Container: "app", Binary: "/bin/date", PolicyName: "web-allow"})
 			s.stop("web-v2-a", "app", 2*time.Second)
 		},
+		"a policy set to Monitoring just after its last kill": func(s *rolloutScene) {
+			s.blocked("web-v2-a", "/bin/date")
+			s.policy("shop", "web-allow", "Monitoring")
+		},
 		"a kill in another container of the pod": func(s *rolloutScene) {
 			s.kill("web-v2-a", "proxy", "web-allow", "/bin/date")
 			s.stop("web-v2-a", "app", 2*time.Second)
@@ -266,6 +270,23 @@ func TestWhatIsNoBlockedRollout(t *testing.T) {
 			s.want(s.marks(), nil, "the marks")
 		})
 	}
+}
+
+// A policy set to Monitoring just after its last kill blocks nothing; back in
+// Protect it does, and that is said then.
+func TestAPolicyInMonitoringIsNotTakenAsReported(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	s.policy("shop", "web-allow", "Monitoring")
+	s.quiet(2, "in Monitoring")
+	s.policy("shop", "web-allow", "Protect")
+	s.start("web-v2-a", "app")
+	s.blocked("web-v2-a", "/bin/date")
+	if got := s.look(); len(got) != 1 {
+		t.Fatalf("back in Protect and killed again: reported %q", got)
+	}
+	s.want(s.marks(), webMark, "the mark")
 }
 
 func TestAnotherProgramKilledInTheOldVersionDoesNotHideIt(t *testing.T) {
