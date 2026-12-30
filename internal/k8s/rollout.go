@@ -19,9 +19,9 @@ import (
 // security event.
 //
 // An attack looks the same in one pod: a program is killed and the container
-// stops. So it is said only while a rollout is under way, which is while
-// pods of another version are there or were at the last look, and until the
-// new pods have served; and only of a pod that has not served, which is one
+// stops. So it is said only while a rollout is under way, which is from when
+// pods of another version are there or were at the last look, or the newest
+// version is another than at the last look, until the new pods have served; and only of a pod that has not served, which is one
 // that was not yet ready for a minute. Where that cannot be known, after a
 // start of Sentinel with no pod of another version left, nothing is said:
 // the kill is a security event of its own anyway.
@@ -240,6 +240,8 @@ type rollouts struct {
 	// The version of a workload that is being rolled out: pods of another
 	// were seen beside it, and its own have not all served yet.
 	rolling map[string]string
+	// The newest version of each workload at the last look.
+	newest map[string]string
 	// The pods, by UID, that were ready for a minute: what is killed in one
 	// of them is done to a pod that served, not a version that does not
 	// come up.
@@ -408,6 +410,21 @@ func (r *rollouts) under(now time.Time, before, snap *podSnapshot) {
 		}
 	}
 	r.served = served
+	// The newest version is another than at the last look: recreated, or
+	// scaled up from nothing, no pod of the old one is ever beside it. A
+	// StatefulSet that had one version is taken to have a second when it is
+	// only scaled.
+	if r.newest != nil {
+		for workload, version := range snap.newest {
+			if was, had := r.newest[workload]; had && was != version || !had && !strings.Contains(workload, "/StatefulSet/") {
+				r.rolling[workload] = version
+			}
+		}
+	}
+	r.newest = make(map[string]string, len(snap.newest))
+	for workload, version := range snap.newest {
+		r.newest[workload] = version
+	}
 	// Over when the newest is another, and when only pods of it are there
 	// and each has served.
 	others := map[string]bool{}

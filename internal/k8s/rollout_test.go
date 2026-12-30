@@ -848,3 +848,33 @@ func TestTheSameImageIsNamedOnce(t *testing.T) {
 		t.Fatalf("events = %+v", events)
 	}
 }
+
+// A Deployment that is recreated, or was scaled to zero, has no pod of the
+// old version beside the new one, nor at the look before: the newest version
+// having changed since the last look is the rollout.
+func TestARolloutWithNoOldPodLeft(t *testing.T) {
+	for _, first := range []bool{false, true} {
+		s := newRolloutScene(t)
+		s.pod("Deployment/web", "v1", "web-v1-a")
+		if !first {
+			s.newest["shop/Deployment/web"] = "v1"
+		}
+		s.quiet(1, "the old version serves")
+		delete(s.pods, "shop/web-v1-a")
+		s.quiet(2, "no pod")
+		s.fresh("Deployment/web", "v2", "web-v2-a")
+		s.newest["shop/Deployment/web"] = "v2"
+		s.blocked("web-v2-a", "/bin/date")
+		s.want(s.look(), []string{"shop/web-allow blocks Deployment shop/web v2: /bin/date ×1; 1 restarting, 0 running"}, fmt.Sprintf("reported (its first change: %v)", first))
+	}
+	// A StatefulSet that is only scaled has a new generation and no new version.
+	s := newRolloutScene(t)
+	s.policy("shop", "db-allow", "Protect")
+	s.pod("StatefulSet/db", "r1", "db-0")
+	s.quiet(1, "one version")
+	s.newest["shop/StatefulSet/db"] = "r1"
+	s.fresh("StatefulSet/db", "r1", "db-1")
+	s.kill("db-1", "app", "db-allow", "/usr/bin/nc")
+	s.stop("db-1", "app", 2*time.Second)
+	s.quiet(3, "scaled, and a pod of it attacked")
+}
