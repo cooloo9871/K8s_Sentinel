@@ -20,10 +20,13 @@ import (
 // because the fake client does not enforce that rule itself.
 func TestApplyRawUpdatesAPolicyTheClusterReturned(t *testing.T) {
 	scheme := runtime.NewScheme()
+	// At the version the manifest below was read at.
+	stored := tracingPolicy("watch-exec")
+	stored.SetResourceVersion("12345")
 	client := dynfake.NewSimpleDynamicClientWithCustomListKinds(scheme, map[schema.GroupVersionResource]string{
 		tracingPolicyGVR:           "TracingPolicyList",
 		tracingPolicyNamespacedGVR: "TracingPolicyNamespacedList",
-	}, tracingPolicy("watch-exec"))
+	}, stored)
 	client.PrependReactor("create", "tracingpolicies", func(action k8stesting.Action) (bool, runtime.Object, error) {
 		obj := action.(k8stesting.CreateAction).GetObject().(*unstructured.Unstructured)
 		if obj.GetResourceVersion() != "" {
@@ -43,7 +46,7 @@ metadata:
 spec:
   kprobes: []
 `
-	if err := s.ApplyRaw(context.Background(), raw, "admin"); err != nil {
+	if _, err := s.ApplyRaw(context.Background(), raw, "admin", ""); err != nil {
 		t.Fatalf("ApplyRaw on a cluster-returned manifest failed: %v", err)
 	}
 }

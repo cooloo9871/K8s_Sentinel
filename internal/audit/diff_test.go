@@ -194,3 +194,14 @@ func TestDiffLimits(t *testing.T) {
 		}
 	})
 }
+
+// The mark Sentinel keeps on a policy of its last change is not something
+// anyone asked for: an entry does not list it as changed.
+func TestDiffLeavesOutSentinelsOwnMark(t *testing.T) {
+	before := "kind: X\nmetadata:\n  annotations:\n    sentinel.io/last-change: written:1\n    team: a\n"
+	after := "kind: X\nmetadata:\n  annotations:\n    team: b\n"
+	changes, _ := Diff(Manifest(before), Manifest(after), nil)
+	if len(changes) != 1 || changes[0].Path != "metadata.annotations.team" {
+		t.Fatalf("changes = %+v, want only the team", changes)
+	}
+}

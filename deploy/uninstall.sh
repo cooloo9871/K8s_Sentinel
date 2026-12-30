@@ -197,6 +197,29 @@ if served tracingpolicies.cilium.io; then
   del tracingpolicies.cilium.io sentinel-host-connections
 fi
 
+# ── Temporary policies ────────────────────────────────────────────────────────
+# What Sentinel puts beside a tracing policy for the seconds a change of it
+# takes. One is left only when Sentinel stopped in the middle of a change, and
+# then it goes on enforcing with nothing to remove it.
+for kind in tracingpolicies.cilium.io tracingpoliciesnamespaced.cilium.io; do
+  served "$kind" || continue
+  # Not waited for: one that a finalizer holds would keep this script for ever.
+  # A cluster that refuses the delete does not end it either: what stays is
+  # named below.
+  del "$kind" -A -l sentinel.io/bridge=true --wait=false || true
+  # What is still there is named, with whether it kills: that goes on for as
+  # long as a Tetragon runs.
+  $DRY_RUN || kubectl get "$kind" -A -l sentinel.io/bridge=true \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}|{.metadata.name}|{.metadata.finalizers}|{.spec.kprobes[*].selectors[*].matchActions[*].action} {.spec.tracepoints[*].selectors[*].matchActions[*].action} {.spec.uprobes[*].selectors[*].matchActions[*].action} {.spec.lsmhooks[*].selectors[*].matchActions[*].action}{"\n"}{end}' 2>/dev/null |
+    while IFS='|' read -r ns name held actions; do
+      case "$actions" in
+        *Sigkill*) mode="in Protect: it goes on killing while Tetragon runs" ;;
+        *) mode="in Monitoring" ;;
+      esac
+      echo "  still there: ${ns:+$ns/}$name${held:+, held by $held}, $mode"
+    done
+done
+
 # What deploy/install-job.yaml leaves. In kube-system from a version before
 # v0.90.0; since then it is in the namespace removed above.
 del job -n kube-system sentinel-installer

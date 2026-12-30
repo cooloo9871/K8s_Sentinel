@@ -409,6 +409,9 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, name string,
 		if !ok {
 			continue
 		}
+		if s.twin(&evt, proc.GetExecId()+"|"+evt.Function+"|"+evt.FilePath+"|"+evt.NetDest, time.Now()) {
+			continue
+		}
 		if evt.isOwnExportWrite() {
 			s.ownLogAt.Store(evt.PolicyName, time.Now())
 			continue

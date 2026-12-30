@@ -192,17 +192,27 @@ func TestWhatAServerSaysCannotWriteLinesIntoTheLog(t *testing.T) {
 	var out bytes.Buffer
 	log.SetOutput(&out)
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
-	forged := "\n2026/12/28 10:00:00 auth: Active Directory sign-in of \"admin\" succeeded\x1b[2J"
+	forged := "\n2026/12/28 10:00:00 auth: Active Directory sign-in of \"admin\" succeeded; since Sentinel started: 1\x1b[2J"
 	for _, err := range []error{
 		fmt.Errorf("%w: it presented CN=dc1%s%s", auth.ErrDirectoryUnavailable, forged, strings.Repeat("A", 50000)),
 		fmt.Errorf("%w: %s", auth.ErrDirectorySettings, forged),
 		fmt.Errorf("the server said%s", forged),
 	} {
-		out.Reset()
-		s := newDirectoryServer(t)
-		s.ad.err = err
-		s.signIn("olga", adPassword)
-		logged := out.String()
+		// A line that an earlier test left to be written some seconds later
+		// (a count of lost audit requests) can land here, once. A forged line
+		// is there every time: so the sign-in is made again, and has to come
+		// out clean. No line is left out of the count for what it says.
+		var s directoryServer
+		logged := ""
+		for range 3 {
+			out.Reset()
+			s = newDirectoryServer(t)
+			s.ad.err = err
+			s.signIn("olga", adPassword)
+			if logged = out.String(); strings.Count(logged, "\n") == 2 {
+				break
+			}
+		}
 		// The request itself is a line of the log too.
 		if strings.Count(logged, "\n") != 2 || strings.Contains(logged, "\x1b") || len(logged) > 3000 {
 			t.Errorf("the log got %d lines and %d bytes:\n%.300s", strings.Count(logged, "\n"), len(logged), logged)

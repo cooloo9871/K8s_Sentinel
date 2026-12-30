@@ -48,6 +48,12 @@ func imageLockStore(t *testing.T, files map[string][]string, objs ...runtime.Obj
 		tracingPolicyGVR:           "TracingPolicyList",
 		tracingPolicyNamespacedGVR: "TracingPolicyNamespacedList",
 	})
+	answerImageFiles(t, files)
+	return NewStore(dyn, k8sfake.NewSimpleClientset(objs...), nil, "")
+}
+
+// answerImageFiles answers the node read with the given files per container ID.
+func answerImageFiles(t *testing.T, files map[string][]string) {
 	prev := imageFilesOn
 	imageFilesOn = func(_ context.Context, _ *Store, _ string, ids []string) ([]byte, error) {
 		var b strings.Builder
@@ -63,7 +69,6 @@ func imageLockStore(t *testing.T, files map[string][]string, objs ...runtime.Obj
 		return []byte(b.String()), nil
 	}
 	t.Cleanup(func() { imageFilesOn = prev })
-	return NewStore(dyn, k8sfake.NewSimpleClientset(objs...), nil, "")
 }
 
 func lockSelectors(t *testing.T, obj map[string]any) []any {
