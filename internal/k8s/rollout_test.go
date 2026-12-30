@@ -306,6 +306,7 @@ func TestABlockedRolloutEnds(t *testing.T) {
 	}{
 		"the new pods run for a minute": {func(s *rolloutScene) { s.start("web-v2-a", "app") }, 3},
 		"it is taken back": {func(s *rolloutScene) {
+			delete(s.pods, "shop/web-v2-a")
 			s.newest["shop/Deployment/web"] = "v1"
 		}, 0},
 		"the new pods are gone": {func(s *rolloutScene) { delete(s.pods, "shop/web-v2-a") }, 0},
@@ -350,7 +351,9 @@ func TestOneEventForAVersionAndOneForTheNext(t *testing.T) {
 	s.start("web-v2-a", "app")
 	s.pod("Deployment/web", "v3", "web-v3-a")
 	s.newest["shop/Deployment/web"] = "v3"
-	s.quiet(1, "a new version that runs")
+	// The pod of v2 is still there and has only just started again: its
+	// mark goes when it has run for a minute, or is gone.
+	s.quiet(4, "a new version that runs")
 	s.want(s.marks(), nil, "v2 is not the rollout any more")
 	// For the same program: what v2 was killed for was not the doing of a
 	// version that served.
@@ -373,6 +376,61 @@ func TestARolloutTakenBackAndMadeAgain(t *testing.T) {
 	s.blocked("web-v2-b", "/bin/date")
 	// What it was killed for the first time is counted with it.
 	s.want(s.look(), []string{strings.Replace(webBlocked, "×1", "×2", 1)}, "made again")
+}
+
+// A StatefulSet whose rollout is taken back keeps the pods that do not come
+// up until somebody deletes them: the workload is as blocked as it was, and
+// the mark stays until those pods are gone.
+func TestTakenBackWhileItsPodsStay(t *testing.T) {
+	s := newRolloutScene(t)
+	s.pod("StatefulSet/db", "1", "db-0")
+	s.pod("StatefulSet/db", "2", "db-1")
+	s.newest["shop/StatefulSet/db"] = "2"
+	s.blocked("db-1", "/bin/date")
+	if got := s.look(); len(got) != 1 {
+		t.Fatalf("reported %q", got)
+	}
+	mark := []string{"shop/web-allow: StatefulSet shop/db"}
+	s.newest["shop/StatefulSet/db"] = "1"
+	for i := 0; i < 6; i++ {
+		s.start("db-1", "app")
+		s.blocked("db-1", "/bin/date")
+		s.quiet(1, "taken back, its pod still killed")
+		s.want(s.marks(), mark, "the mark while the pod stays")
+	}
+	// The same version rolled out again is the same blocked rollout.
+	s.newest["shop/StatefulSet/db"] = "2"
+	s.quiet(2, "made again with its pods still there")
+	s.want(s.marks(), mark, "the mark")
+	s.newest["shop/StatefulSet/db"] = "1"
+	delete(s.pods, "shop/db-1")
+	s.quiet(2, "its pod deleted")
+	s.want(s.marks(), nil, "the mark when the pod is gone")
+}
+
+// After a restart the kills of a version that was reported are still those
+// of a blocked version: they do not hide the next version being blocked for
+// the same program.
+func TestAfterARestartABlockedVersionIsNotOneThatServed(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	stored := s.r.look(s.now.Add(15*time.Second), s.snapshot(), []PolicyRecord{s.policies["shop/web-allow"]})
+	if len(stored) != 1 {
+		t.Fatalf("stored = %+v", stored)
+	}
+	s.now = s.now.Add(15 * time.Second)
+	s.r = &rollouts{}
+	s.r.recall(stored[0], 1)
+	s.r.recall(TetragonEvent{Type: "kprobe", Action: "kill", Time: s.now.Add(-10 * time.Second).Format(time.RFC3339Nano),
+		Namespace: "shop", Pod: "web-v2-a", Container: "app", Binary: "/bin/date", PolicyName: "web-allow"}, 3)
+	// The next version, while the pod of the one before is still there.
+	s.pod("Deployment/web", "v3", "web-v3-a")
+	s.newest["shop/Deployment/web"] = "v3"
+	s.blocked("web-v3-a", "/bin/date")
+	if got := s.look(); len(got) != 1 || !strings.Contains(got[0], "v3") {
+		t.Fatalf("the next version: reported %q", got)
+	}
 }
 
 // A look that cannot tell the versions concludes nothing: what stood stands,

@@ -58,3 +58,18 @@ func TestStoredEventsAreRecalledForRollouts(t *testing.T) {
 		t.Errorf("recalled = %+v", got)
 	}
 }
+
+// A policy of the whole cluster that blocks workloads of one name in two
+// namespaces at one look raises two events, each one of its own in a list.
+func TestRolloutsOfOneLookAreToldApart(t *testing.T) {
+	s := NewStore(t.TempDir() + "/events.json")
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for _, namespace := range []string{"shop", "data"} {
+		s.Add(k8s.TetragonEvent{Type: k8s.EventRolloutBlocked, Function: k8s.EventRolloutBlocked, Time: now,
+			Namespace: namespace, Pod: "Deployment/web", PolicyName: "all",
+			Rollout: &k8s.RolloutDetail{Kind: "Deployment", Name: "web", Mode: "Protect", Version: "6d5f7c8b9"}})
+	}
+	if list := s.List(); len(list) != 2 || list[0].ID == list[1].ID {
+		t.Errorf("events = %+v", list)
+	}
+}

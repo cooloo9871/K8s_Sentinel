@@ -347,11 +347,41 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			killsOf[k.workload] = append(killsOf[k.workload], kill{key, k})
 		}
 	}
+	// A kill in a version whose rollout was reported is of a version that
+	// was blocked, also after a restart, when both come from stored events.
+	for workload, kills := range killsOf {
+		namespace, _, _ := splitWorkloadKey(workload)
+		for _, k := range kills {
+			if rec := policyNamed(records, k.policy, namespace); rec != nil && r.known[rolloutKey{workload, k.version, covKey(rec.Namespace, rec.Name)}] != nil {
+				k.blocked = true
+			}
+		}
+	}
+	// The versions of which a pod does not stay up.
+	down := map[[2]string]bool{}
+	if len(r.known) > 0 {
+		for i, workload := range snap.workloadKeys() {
+			if pod := &snap.pods[i]; pod.unsettled(now) {
+				down[[2]string{workload, pod.Version}] = true
+			}
+		}
+	}
 	knownOf := map[string][]rolloutKey{}
-	for key := range r.known {
-		// Taken back, rolled on, or deleted: that rollout is over.
+	for key, b := range r.known {
+		// Taken back, rolled on, or deleted: that rollout is over, when its
+		// pods are gone or stay up. A StatefulSet that is taken back keeps
+		// the pods that do not come up until somebody deletes them, and is
+		// as blocked as it was.
 		if snap.newest[key.workload] != key.version {
-			delete(r.known, key)
+			held := false
+			if b.standing && down[[2]string{key.workload, key.version}] {
+				for i := range records {
+					held = held || covKey(records[i].Namespace, records[i].Name) == key.policy && records[i].Mode != "Monitoring"
+				}
+			}
+			if !held {
+				delete(r.known, key)
+			}
 			continue
 		}
 		knownOf[key.workload] = append(knownOf[key.workload], key)
