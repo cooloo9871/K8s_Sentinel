@@ -106,6 +106,10 @@ describe('one page for both directories', () => {
     await waitFor(() => expect(url().value).toBe('ldaps://dc2.example.test'))
     // Choosing is not switching on, nor saving.
     expect(apis.ad.save).not.toHaveBeenCalled()
-    expect((screen.getByRole('checkbox', { name: /Let Active Directory accounts sign in/ })).getAttribute('aria-checked')).toBe('false')
+    const enable = screen.getByRole('checkbox', { name: 'Enable Active Directory' })
+    expect(enable.getAttribute('aria-checked')).toBe('false')
+    // Both switches read alike; what they are called says which directory.
+    expect(enable.closest('label')?.textContent).toBe('Enable')
+    expect(screen.getByRole('checkbox', { name: 'Enable LDAP', hidden: true }).closest('label')?.textContent).toBe('Enable')
   })
 })
