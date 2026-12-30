@@ -31,7 +31,7 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to count pods"})
 				return
 			}
-			counts = inScope(scopeOf(r), counts, func(c k8s.PodCount) string { return c.Namespace })
+			counts = store.WithLost(inScope(scopeOf(r), counts, func(c k8s.PodCount) string { return c.Namespace }))
 			writeJSON(w, http.StatusOK, map[string]any{"age": age.Milliseconds(), "counts": counts})
 			return
 		}
@@ -52,6 +52,7 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		// After the account's namespaces are picked out: a number is only
 		// worked out for a policy the account may see.
 		store.MarkSelected(r.Context(), records)
+		store.MarkLost(records)
 		writeJSON(w, http.StatusOK, records)
 	}
 }

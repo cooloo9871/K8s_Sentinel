@@ -147,7 +147,7 @@ func New(cfg Config) http.Handler {
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage))
 				r.Group(func(r chi.Router) {
-					r.Use(logGate)
+					r.Use(logGate, meantInSentinel(cfg.Store))
 					r.Post("/api/policies", createPolicy(cfg.Store))
 					r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
 					r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
@@ -159,6 +159,17 @@ func New(cfg Config) http.Handler {
 					r.Use(clusterWide, logGate)
 					r.Put("/api/mode", setMode(cfg.Store))
 				})
+			})
+		})
+
+		// The workloads a Tracing Policy no longer selects.
+		r.Group(func(r chi.Router) {
+			r.Use(need(auth.AreaTracing, view))
+			r.Get("/api/protection-lost", listProtectionLost(cfg.Store))
+			r.Group(func(r chi.Router) {
+				r.Use(need(auth.AreaTracing, manage))
+				r.Post("/api/protection-lost/check", bounded(stopsSelecting(cfg.Store)))
+				r.With(logGate).Post("/api/protection-lost/dismiss", dismissProtectionLost(cfg.Store))
 			})
 		})
 

@@ -49,6 +49,8 @@ type WebhookPayload struct {
 	NetDest     string            `json:"netDest,omitempty"`
 	NetSrc      string            `json:"netSrc,omitempty"`
 	DropReason  string            `json:"dropReason,omitempty"`
+	// Of a workload a policy no longer selects; Pod is "Kind/name" of it.
+	Lost *k8s.LostDetail `json:"lost,omitempty"`
 }
 
 // ruleType labels the alert with what the rule governs. Content first — a
@@ -58,6 +60,9 @@ type WebhookPayload struct {
 // execution that never happened. Kept in step with the UI's classifier
 // (web/src/utils/ruleType.ts).
 func ruleType(p WebhookPayload) string {
+	if p.Lost != nil {
+		return "Protection lost"
+	}
 	if p.NetDest != "" || p.NetSrc != "" {
 		return "Network Rule"
 	}
@@ -78,6 +83,19 @@ func buildSlackText(p WebhookPayload) string {
 	}
 	if p.PolicyName != "" {
 		lines = append(lines, fmt.Sprintf("*Policy:* `%s`", p.PolicyName))
+	}
+	if l := p.Lost; l != nil {
+		lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", l.Kind, p.Namespace, l.Name),
+			fmt.Sprintf("*Not selected:* %d of %d pods", l.NotSelected, l.Of))
+		if l.PolicyGone {
+			lines = append(lines, "*Policy deleted*")
+		} else if l.Selector != "" {
+			lines = append(lines, fmt.Sprintf("*Selector:* `%s`", l.Selector))
+		}
+		if l.PodLabels != "" {
+			lines = append(lines, fmt.Sprintf("*Pod labels:* `%s`", l.PodLabels))
+		}
+		return strings.Join(lines, "\n")
 	}
 	lines = append(lines, fmt.Sprintf("*Pod:* `%s/%s`", p.Namespace, p.Pod))
 	if p.Binary != "" {
@@ -586,6 +604,7 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, coold
 		NetDest:    evt.NetDest,
 		NetSrc:     evt.NetSrc,
 		DropReason: evt.DropReason,
+		Lost:       evt.Lost,
 	}
 	buildPayload(&payload)
 	body, err := json.Marshal(payload)

@@ -96,6 +96,10 @@ var routePerms = map[string][]perm{
 	"PUT /api/cnp/{name}":                        networkM,
 	"DELETE /api/cnp/{name}":                     networkM,
 
+	"GET /api/protection-lost":          tracingV,
+	"POST /api/protection-lost/check":   tracingM,
+	"POST /api/protection-lost/dismiss": tracingM,
+
 	"GET /api/vap":                    admitV,
 	"GET /api/vap/{name}":             admitV,
 	"GET /api/vap-bindings":           admitV,

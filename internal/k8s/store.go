@@ -49,6 +49,9 @@ type PolicyRecord struct {
 	// See policy_pods.go.
 	Pods      *int         `json:"pods,omitempty"`
 	selection podSelection `json:"-"`
+	// The workloads it selected and no longer selects all the running pods
+	// of: see coverage.go.
+	Lost []LostWorkload `json:"lost,omitempty"`
 	// Which object this is, and which version of it: what the agents said of
 	// an earlier one is not said of this one.
 	UID        string `json:"-"`
@@ -154,6 +157,9 @@ type Store struct {
 	// Every pod as the Tracing Policies select them: see policy_pods.go.
 	podsRead podsCache
 	podsNow  func() time.Time // the clock, for tests
+
+	// Which workloads each policy has selected: see coverage.go.
+	coverage coverage
 
 	// Policy attribution cache (CNP selectors + pod labels), used to name the
 	// policy behind a denial Hubble could not correlate

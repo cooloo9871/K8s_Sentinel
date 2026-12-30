@@ -40,6 +40,8 @@ type Event struct {
 	NetDest    string  `json:"netDest,omitempty"`
 	NetSrc     string  `json:"netSrc,omitempty"`
 	DropReason string  `json:"dropReason,omitempty"`
+	// Of a workload a policy no longer selects: see k8s.LostDetail.
+	Lost *k8s.LostDetail `json:"lost,omitempty"`
 }
 
 // The most that is kept of an event's texts: a path's length in Linux for
@@ -357,6 +359,14 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	eventfile.ShortenAll(maxTextBytes, &raw.Binary, &raw.Arguments, &raw.ParentBin, &raw.FilePath)
 	eventfile.ShortenAll(maxNameBytes, &raw.Namespace, &raw.Pod, &raw.Container, &raw.NodeName, &raw.Function,
 		&raw.PolicyName, &raw.FileOp, &raw.NetDest, &raw.NetSrc, &raw.DropReason)
+	if raw.Lost != nil {
+		lost := *raw.Lost
+		eventfile.ShortenAll(maxTextBytes, &lost.Selector, &lost.PodLabels)
+		if len(lost.Containers) > 32 {
+			lost.Containers = lost.Containers[:32]
+		}
+		raw.Lost = &lost
+	}
 	t, err := parseTime(raw.Time)
 	if err != nil {
 		// A timestamp this store cannot read poisons everything downstream: the
@@ -430,6 +440,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		NetDest:    raw.NetDest,
 		NetSrc:     raw.NetSrc,
 		DropReason: raw.DropReason,
+		Lost:       raw.Lost,
 	}
 	// Whether the store will actually keep this one. It does not when it is
 	// older than the TTL, or of a severity whose retention cap is zero — and

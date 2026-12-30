@@ -82,6 +82,9 @@ func main() {
 	store.KeepPolicyLoads(ctx)
 	store.StartDiscoveryLoop(ctx)
 	store.StartImageLockLoop(ctx)
+	// What each Tracing Policy has selected, so that a workload one stops
+	// selecting is reported.
+	store.StartCoverage(ctx, data("coverage.json"))
 	// Single Tetragon stream — the security store reads it, and the alert and
 	// rsyslog dispatchers the store, rather than opening independent streams.
 	store.StartTetragonBroadcast(ctx)

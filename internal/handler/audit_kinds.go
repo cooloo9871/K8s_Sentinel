@@ -37,6 +37,7 @@ const (
 	verbDisable    = "Disable"
 	verbQuarantine = "Quarantine"
 	verbRelease    = "Release"
+	verbDismiss    = "Dismiss"
 	verbScan       = "Scan"
 	verbTest       = audit.VerbTest
 	verbClear      = "Clear"
@@ -69,6 +70,8 @@ var auditRoutes = map[string]auditSpec{
 	"POST /api/cnp":          {kindNetwork, verbCreate, "Create network policy"},
 	"PUT /api/cnp/{name}":    {kindNetwork, verbChange, "Update network policy"},
 	"DELETE /api/cnp/{name}": {kindNetwork, verbDelete, "Delete network policy"},
+
+	"POST /api/protection-lost/dismiss": {kindTracing, verbDismiss, "Dismiss protection warning"},
 
 	"POST /api/vap":                   {kindAdmission, verbCreate, "Create admission policy"},
 	"PUT /api/vap/{name}":             {kindAdmission, verbChange, "Update admission policy"},
@@ -124,6 +127,8 @@ var auditRoutes = map[string]auditSpec{
 var unauditedWrites = map[string]string{
 	"POST /api/policies/preview": "renders a form as YAML; nothing is saved",
 	"POST /api/selector-preview": "lists the pods a selector matches; nothing is saved",
+
+	"POST /api/protection-lost/check": "lists the workloads a save would stop selecting; nothing is saved",
 }
 
 // Sign-in and sign-out are recorded by their own handlers: they are outside

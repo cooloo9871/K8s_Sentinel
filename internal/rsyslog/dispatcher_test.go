@@ -1,6 +1,11 @@
 package rsyslog
 
-import "testing"
+import (
+	"strings"
+	"testing"
+
+	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
+)
 
 // The syslog type= field says what the rule governs, and SIEM rules key on it.
 // This was the fourth divergent copy of the classifier — it forwarded LSM and
@@ -18,6 +23,7 @@ func TestSecurityRuleTypeAgreesWithTheUI(t *testing.T) {
 		"__x64_sys_execve":         "process",
 		"raw_syscalls/sys_enter":   "kernel",
 		"bpf":                      "kernel",
+		"protection-lost":          "protection-lost",
 		// Events with no function predate the hook kinds; keep their label.
 		"": "process",
 	}
@@ -25,5 +31,19 @@ func TestSecurityRuleTypeAgreesWithTheUI(t *testing.T) {
 		if got := securityRuleType(fn); got != want {
 			t.Errorf("securityRuleType(%q) = %q, want %q", fn, got, want)
 		}
+	}
+}
+
+// A workload a policy no longer selects is forwarded with what a SIEM rule
+// would key on: the policy, its mode and how many pods.
+func TestTheSyslogLineOfProtectionLost(t *testing.T) {
+	got := buildMessage(k8s.TetragonEvent{
+		Type: k8s.EventProtectionLost, Function: k8s.EventProtectionLost,
+		Namespace: "shop", Pod: "Deployment/web", PolicyName: "web-allow",
+		Lost: &k8s.LostDetail{Kind: "Deployment", Name: "web", Mode: "Protect", NotSelected: 1, Of: 3},
+	}, "critical")
+	want := "severity=CRITICAL type=protection-lost namespace=shop pod=Deployment/web policy=web-allow mode=Protect not_selected=1 running=3"
+	if !strings.HasPrefix(got, want) {
+		t.Errorf("line = %q, want it to begin %q", got, want)
 	}
 }

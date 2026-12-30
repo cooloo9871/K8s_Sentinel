@@ -257,6 +257,12 @@ type podSnapshot struct {
 	start map[string]int // namespace → index of its first pod
 	// The labels of every node, read when a policy first asks.
 	nodes func() (map[string]map[string]string, error)
+	// "namespace/Kind/name" of every ReplicaSet and Job, and of what owns
+	// one: workloads that are there whether or not they have a pod.
+	tops map[string]bool
+	// See workloadKeys.
+	keys     []string
+	keysOnce sync.Once
 }
 
 func newPodSnapshot() *podSnapshot {
@@ -432,6 +438,8 @@ type PodCount struct {
 	Namespace string `json:"namespace,omitempty"`
 	Name      string `json:"name"`
 	Pods      *int   `json:"pods,omitempty"`
+	// What it no longer selects: see WithLost.
+	Lost []LostWorkload `json:"lost,omitempty"`
 }
 
 // countsCache is the numbers worked out from one reading of the pods.
@@ -480,10 +488,13 @@ func (s *Store) readPods(ctx context.Context) (*podSnapshot, error) {
 	// As CachedPodWorkloads reads them. Without either of these a pod is
 	// named by what owns it directly, the ReplicaSet or the Job.
 	owners := map[string]metav1.OwnerReference{}
+	tops := map[string]bool{}
 	owned := func(kind string) func(*metav1.PartialObjectMetadata) {
 		return func(o *metav1.PartialObjectMetadata) {
+			tops[workloadKey(o.Namespace, Workload{Kind: kind, Name: o.Name})] = true
 			if ref := metav1.GetControllerOf(o); ref != nil {
 				owners[kind+"/"+o.Namespace+"/"+o.Name] = *ref
+				tops[workloadKey(o.Namespace, Workload{Kind: ref.Kind, Name: ref.Name})] = true
 			}
 		}
 	}
@@ -491,6 +502,7 @@ func (s *Store) readPods(ctx context.Context) (*podSnapshot, error) {
 	_ = eachListed(ctx, s.typed.BatchV1().RESTClient(), "jobs", owned("Job"))
 
 	snap := newPodSnapshot()
+	snap.tops = tops
 	some := make([]corev1.Pod, 0, podsAtATime)
 	err := eachListed(ctx, s.typed.CoreV1().RESTClient(), "pods", func(pod *corev1.Pod) {
 		if some = append(some, *pod); len(some) == podsAtATime {
