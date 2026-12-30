@@ -172,9 +172,9 @@ export function DirectoryPage({ kind }: { kind: DirectoryKind }) {
           </CardHeader>
           <CardContent className="flex flex-col gap-3 pt-4">
             <label className="flex cursor-pointer items-center gap-2 text-sm">
-              <Checkbox checked={form.enabled} disabled={!canManage}
+              <Checkbox aria-label={`Enable ${name}`} checked={form.enabled} disabled={!canManage}
                 onCheckedChange={on => set({ enabled: on === true })} />
-              Let {name} accounts sign in
+              Enable
             </label>
             <div className={`grid gap-3 ${ldap ? 'grid-cols-[10rem_1fr_1fr]' : 'grid-cols-2'}`}>
               {ldap && (

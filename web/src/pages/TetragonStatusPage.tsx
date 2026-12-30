@@ -351,7 +351,7 @@ export function TetragonStatusPage() {
               forwarders on a cluster that reads the log from its nodes. */}
           {(webhook || audit.length > 0) && (
             <>
-              <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">Audit log</h5>
+              <h5 className="mb-3 mt-8 text-sm font-semibold text-muted-foreground">API Server</h5>
               <div className="grid gap-4 lg:grid-cols-2 xl:grid-cols-3">
                 {webhook && (
                   <Card className={webhook.lastError ? 'border-destructive/40 bg-destructive/5' : ''}>

@@ -202,7 +202,7 @@ export function DashboardPage() {
           <ul className="mt-1.5 space-y-0.5 text-xs">
             {ingestProblems.map(s => (
               <li key={`${s.kind}:${s.name}`}>
-                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : s.kind === 'audit-webhook' ? 'Audit log' : s.kind === 'audit' ? `Audit log on ${s.name}` : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
+                {(s.connected && missingNodesMessage(s)) || `${s.kind === 'hubble' ? (s.name === 'agent' ? 'Flow agents' : 'Hubble') : s.kind === 'audit-webhook' ? 'API Server' : s.kind === 'audit' ? `API Server on ${s.name}` : `Tetragon ${s.name}`}: ${s.lastError || 'stream down'}`}
               </li>
             ))}
           </ul>
