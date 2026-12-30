@@ -305,6 +305,73 @@ export interface VAPBindingRecord {
   namespaces?: string[]
 }
 
+// Signed Images: a rule type of the Admission Policy page kept in kinds of
+// Sentinel's own. A key is listed by its name and fingerprint.
+export interface SignedPolicyRecord {
+  name: string
+  images: string[]
+  keys: { name: string; fingerprint: string }[]
+  createdBy: string
+  createdAt: string
+  rawYaml: string
+  namespaces?: string[]
+  // What was found of its images the last time someone opened them.
+  found?: SignedImageCounts
+  // A binding of the policy is for no namespace: its selector cannot be read.
+  bindingUnread?: boolean
+}
+
+export interface SignedImageCounts {
+  images: number
+  signed: number
+  notSigned: number
+  notChecked: number
+  checking: number
+  notCovered: number
+}
+
+export type SignedImageResult = 'signed' | 'not-signed' | 'not-checked' | 'checking' | 'not-covered'
+
+export interface SignedImageRow {
+  result: SignedImageResult
+  image: string
+  digest: string
+  // The node reported no digest: the answer is about what the tag points to now.
+  byTag?: boolean
+  namespace: string
+  kind: string
+  name: string
+  key?: string
+  reason?: string
+  // The registry to enter under Registries, when the reason asks for that.
+  registry?: string
+  checkedAt?: string
+}
+
+export interface SignedImagesPageData {
+  problems: string[]
+  counts: SignedImageCounts
+  namespaces: string[]
+  asking: number
+  // When "check again" will next ask a registry anything; absent when it would now.
+  againAt?: string
+  total: number
+  page: number
+  pageSize: number
+  rows: SignedImageRow[]
+}
+
+export interface SignedBindingRecord {
+  name: string
+  policyName: string
+  createdBy: string
+  createdAt: string
+  rawYaml: string
+  namespaces?: string[]
+  // Why the binding is for no namespace: its selector cannot be read.
+  problem?: string
+}
+
 export interface AdmissionEvent {
   id: string
   time: string
@@ -333,6 +400,27 @@ export const admissionApi = {
 }
 
 
+
+export const signedImagesApi = {
+  listPolicies: (): Promise<SignedPolicyRecord[]> =>
+    api.get('/signed-images/policies').then((r) => r.data),
+  applyPolicy: (rawYaml: string): Promise<void> =>
+    api.post('/signed-images/policies', { rawYaml }),
+  updatePolicy: (name: string, rawYaml: string): Promise<void> =>
+    api.put(`/signed-images/policies/${name}`, { rawYaml }),
+  deletePolicy: (name: string): Promise<void> =>
+    api.delete(`/signed-images/policies/${name}`),
+  images: (name: string, params: Record<string, string>): Promise<SignedImagesPageData> =>
+    api.get(`/signed-images/policies/${name}/images`, { params }).then((r) => r.data),
+  listBindings: (): Promise<SignedBindingRecord[]> =>
+    api.get('/signed-images/bindings').then((r) => r.data),
+  applyBinding: (rawYaml: string): Promise<void> =>
+    api.post('/signed-images/bindings', { rawYaml }),
+  updateBinding: (name: string, rawYaml: string): Promise<void> =>
+    api.put(`/signed-images/bindings/${name}`, { rawYaml }),
+  deleteBinding: (name: string): Promise<void> =>
+    api.delete(`/signed-images/bindings/${name}`),
+}
 
 export const vapApi = {
   listPolicies: (): Promise<VAPRecord[]> =>
