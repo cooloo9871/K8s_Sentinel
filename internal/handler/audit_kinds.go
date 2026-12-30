@@ -55,13 +55,14 @@ type auditSpec struct {
 // auditRoutes is every route that changes something. One that is added and
 // not put here, or in unauditedWrites, fails TestEveryWriteRouteIsAudited.
 var auditRoutes = map[string]auditSpec{
-	"POST /api/policies":             {kindTracing, verbCreate, "Create tracing policy"},
-	"POST /api/policies/image-lock":  {kindTracing, verbCreate, "Image Lockdown"},
-	"PUT /api/policies/{name}":       {kindTracing, verbChange, "Update tracing policy"},
-	"PUT /api/policies/{name}/mode":  {kindTracing, verbChange, "Set tracing policy mode"},
-	"DELETE /api/policies/{name}":    {kindTracing, verbDelete, "Delete tracing policy"},
-	"PUT /api/mode":                  {kindTracing, verbChange, "Set all tracing policies to Monitoring"},
-	"DELETE /api/discovery/profiles": {kindDiscovery, verbClear, "Clear behavior discovery"},
+	"POST /api/policies":              {kindTracing, verbCreate, "Create tracing policy"},
+	"POST /api/policies/image-lock":   {kindTracing, verbCreate, "Image Lockdown"},
+	"PUT /api/policies/{name}":        {kindTracing, verbChange, "Update tracing policy"},
+	"PUT /api/policies/{name}/mode":   {kindTracing, verbChange, "Set tracing policy mode"},
+	"POST /api/policies/{name}/apply": {kindTracing, verbChange, "Apply tracing policy without bridge"},
+	"DELETE /api/policies/{name}":     {kindTracing, verbDelete, "Delete tracing policy"},
+	"PUT /api/mode":                   {kindTracing, verbChange, "Set all tracing policies to Monitoring"},
+	"DELETE /api/discovery/profiles":  {kindDiscovery, verbClear, "Clear behavior discovery"},
 
 	"POST /api/templates":        {kindTemplate, verbCreate, "Create policy template"},
 	"PUT /api/templates/{id}":    {kindTemplate, verbChange, "Update policy template"},

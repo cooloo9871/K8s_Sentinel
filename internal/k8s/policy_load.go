@@ -71,6 +71,9 @@ type seenPolicy struct {
 type policyRound struct {
 	asked, answered time.Time
 	agents          []string // that answered
+	// Every agent that was asked, by its node, and the ones that said nothing.
+	nodes  map[string]string
+	silent []string
 }
 
 type agentLoads struct {
@@ -124,6 +127,7 @@ var tracingPoliciesOn = func(ctx context.Context, agent podEndpoint) ([]*tetrago
 // agentAnswer is what one agent said in a round, or that it said nothing.
 type agentAnswer struct {
 	name     string
+	node     string
 	policies []*tetragon.TracingPolicyStatus
 	err      error
 }
@@ -144,7 +148,7 @@ func (s *Store) askAgents(ctx context.Context) (answers []agentAnswer, ok bool) 
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			answers[i].name = p.Name
+			answers[i].name, answers[i].node = p.Name, p.Node
 			answers[i].policies, answers[i].err = tracingPoliciesOn(ctx, p)
 		}()
 	}
@@ -257,9 +261,12 @@ func (s *Store) ask(stop context.Context) {
 		l.agents = map[string]*agentLoads{}
 	}
 	there := make(map[string]bool, len(answers))
+	round.nodes = make(map[string]string, len(answers))
 	for _, answer := range answers {
 		there[answer.name] = true
+		round.nodes[answer.name] = answer.node
 		if answer.err != nil {
+			round.silent = append(round.silent, answer.name)
 			continue
 		}
 		if l.agents[answer.name] == nil {
@@ -351,9 +358,13 @@ func (l *policyLoads) mark(records []PolicyRecord) (pending bool) {
 func (s *Store) MarkInactive(ctx context.Context, records []PolicyRecord) {
 	l := &s.policyLoads
 	now := time.Now()
+	// The temporary policies are in no list a reader is given, and are loaded
+	// by the agents like any other: they are asked about with the rest.
+	seen := append(records[:len(records):len(records)], s.bridges.stored()...)
 	l.mu.Lock()
-	told := l.see(records, now).Add(policyLoadSettle)
-	pending := l.mark(records)
+	told := l.see(seen, now).Add(policyLoadSettle)
+	// While there is one, the agents are asked as for a policy not yet loaded.
+	pending := l.mark(records) || len(seen) > len(records)
 	old := l.last == nil || now.After(l.last.answered.Add(policyLoadTTL)) ||
 		(pending && now.After(l.last.answered.Add(policyLoadAgain)))
 	if !old || l.asking != nil {
