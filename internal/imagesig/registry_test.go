@@ -79,6 +79,10 @@ func TestARegistryThatIsNotEnteredIsOnlyReachedAtAPublicAddress(t *testing.T) {
 	if got := c.Check(bg, "localhost:"+port+"/shop/app:v1", "", []Key{teamA.Key}); got.Code != CodeAddress || len(reg.requests()) != 0 {
 		t.Errorf("stopped at the connection: %+v", got)
 	}
+	// And the reason names the host as the image does, not where it leads.
+	if got := c.Check(bg, "localhost:"+port+"/shop/app:v1", "", []Key{teamA.Key}); !strings.HasPrefix(got.Reason, "localhost:"+port+" is not a public address") {
+		t.Errorf("reason %q", got.Reason)
+	}
 
 	// Entered under Registries, it is reached where it is.
 	c = New(Options{roots: roots, Registries: func() []Registry { return []Registry{{Host: reg.host, SkipTLSVerify: true}} }})
