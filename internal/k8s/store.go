@@ -276,7 +276,7 @@ func (s *Store) StartTetragonBroadcast(ctx context.Context) {
 			events := make(chan TetragonEvent, 512)
 			go func() {
 				defer close(events)
-				if err := s.StreamTetragonEvents(ctx, events); err != nil && ctx.Err() == nil {
+				if err := s.streamTetragonEvents(ctx, events, s.unrecorded); err != nil && ctx.Err() == nil {
 					log.Printf("tetragon-broadcast: stream error: %v", err)
 				}
 			}()

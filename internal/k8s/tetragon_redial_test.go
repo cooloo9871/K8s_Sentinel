@@ -130,7 +130,7 @@ func streamStoreOf(t *testing.T, typed *k8sfake.Clientset) *Store {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		s.StreamTetragonEvents(ctx, out)
+		s.streamTetragonEvents(ctx, out, s.unrecorded)
 	}()
 	t.Cleanup(func() { cancel(); <-done })
 	return s
@@ -273,7 +273,7 @@ func TestAPeriodEndsWhenItsNodeIsGone(t *testing.T) {
 		s.unrecorded.ended(node, "a", time.Now())
 	}
 	// w2 has an agent again, which has not been reached yet.
-	s.closeGoneNodes(context.Background(), map[string]podEndpoint{"tetragon-b": {Name: "tetragon-b", Node: "w2"}})
+	s.closeGoneNodes(context.Background(), s.unrecorded, map[string]podEndpoint{"tetragon-b": {Name: "tetragon-b", Node: "w2"}})
 	open := map[string]bool{}
 	for _, p := range s.UnrecordedPeriods() {
 		open[p.Node] = p.To == nil
@@ -352,5 +352,39 @@ func TestAnAgentThatIsSlowToListenIsFoundWithinASecond(t *testing.T) {
 	opened := agent.waitStreams(t, 1, 6*time.Second)
 	if took := opened.Sub(listening); took > 1100*time.Millisecond {
 		t.Errorf("dialled %s after the agent listened, want within a second", took)
+	}
+}
+
+// Behavior Discovery, and a page that follows the events live, read the
+// agents by streams of their own. Those opening and ending says nothing about
+// what was stored: the periods are of the streams that are stored from.
+func TestOnlyTheStoredStreamsMakePeriods(t *testing.T) {
+	set(t, &streamLasted, 20*time.Millisecond)
+	agent := startStandIn(t, "127.0.0.1", agentPort(t))
+	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
+	agent.waitStreams(t, 1, 2*time.Second)
+
+	// A viewer comes, is dropped with everyone, and leaves.
+	ctx, leave := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		s.StreamTetragonEvents(ctx, make(chan TetragonEvent, 16))
+	}()
+	agent.waitStreams(t, 2, 2*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	agent.dropStreams()
+	agent.waitStreams(t, 4, 2*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	leave()
+	<-done
+	time.Sleep(50 * time.Millisecond)
+
+	periods := s.UnrecordedPeriods()
+	if len(periods) != 1 || periods[0].To == nil {
+		t.Fatalf("periods = %+v, want the one of the stored stream, ended", periods)
+	}
+	if st, _ := s.ingestion.TetragonStatus("w1"); !st.Connected {
+		t.Error("the node is said to have no stream after the viewer left")
 	}
 }

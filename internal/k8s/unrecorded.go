@@ -104,6 +104,9 @@ func (u *unrecordedPeriods) openPeriod(node string) *Unrecorded {
 // opened records that a stream to the node's agent is open, which ends the
 // node's period.
 func (u *unrecordedPeriods) opened(node, stream string) time.Time {
+	if u == nil {
+		return time.Now()
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	at := u.now().UTC()
@@ -122,6 +125,9 @@ func (u *unrecordedPeriods) opened(node, stream string) time.Time {
 // without one. Its period begins at the stream's last message, heard, or where
 // there was none at its end.
 func (u *unrecordedPeriods) ended(node, stream string, heard time.Time) bool {
+	if u == nil {
+		return false
+	}
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	at := u.now().UTC()
@@ -312,10 +318,13 @@ func (s *Store) UnrecordedPeriods() []Unrecorded {
 // closeGoneNodes ends the periods of nodes that have no agent and are not in
 // the cluster any more. A node that is still there keeps its period: nothing
 // records what happens on it.
-func (s *Store) closeGoneNodes(ctx context.Context, agents map[string]podEndpoint) {
+func (s *Store) closeGoneNodes(ctx context.Context, periods *unrecordedPeriods, agents map[string]podEndpoint) {
+	if periods == nil {
+		return
+	}
 	var waiting []string
 next:
-	for _, node := range s.unrecorded.waiting() {
+	for _, node := range periods.waiting() {
 		for _, p := range agents {
 			if p.Node == node {
 				continue next
@@ -337,7 +346,7 @@ next:
 	}
 	for _, node := range waiting {
 		if !there[node] {
-			s.unrecorded.gone(node)
+			periods.gone(node)
 		}
 	}
 }
