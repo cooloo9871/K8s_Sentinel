@@ -874,9 +874,12 @@ was keep, with no condition on it. Only the second carries the `resourceVersion`
 pod was read at, so a pod that began to be deleted in between is not reported as
 kept; on a conflict it is read and tried again a few times. Whatever stops the
 second, the pod is quarantined: the answer and the Audit Log entry say `kept: no`
-and why (`notKept`). Kept and not quarantined never occurs. Asked for a pod that is
-quarantined already, keep is the whole request and is recorded as `Keep quarantined
-pod`. The dialog's question whether to offer the box (`GET
+and why (`notKept`). Kept and not quarantined never occurs. **Keep** on the Quarantine list sends
+the same request with `"only": "keep"`: the second patch alone, recorded as `Keep
+quarantined pod`. It never quarantines. The list may be older than somebody's
+release, so a pod that is not quarantined (when read, or by the time the patch on
+that `resourceVersion` arrives) is refused with "it is no longer quarantined" and
+left as it is. The dialog's question whether to offer the box (`GET
 /api/quarantine/{namespace}/{pod}`) reads one pod and one ReplicaSet and waits behind
 no list; the Quarantine button does not wait for its answer. Release leaves a kept
 pod outside its Deployment, and Sentinel never deletes one.

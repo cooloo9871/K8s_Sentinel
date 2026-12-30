@@ -52,12 +52,13 @@ export function QuarantinePage() {
   const keep = async (p: QuarantinedPod) => {
     setBusy(p.namespace + '/' + p.pod)
     try {
-      await quarantineApi.add(p.namespace, p.pod, true)
+      await quarantineApi.keep(p.namespace, p.pod)
       toast.success(`${p.pod} kept`)
-      load()
     } catch (err) {
-      toast.error(err instanceof Error ? err.message : `Could not keep ${p.pod}`)
+      toast.error(err instanceof Error ? `${p.pod}: ${err.message}` : `Could not keep ${p.pod}`)
     } finally {
+      // Refused, the row was out of date: released, or being deleted, since.
+      load()
       setBusy('')
     }
   }

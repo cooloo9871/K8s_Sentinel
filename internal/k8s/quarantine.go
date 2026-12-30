@@ -395,8 +395,7 @@ func (s *Store) keep(ctx context.Context, p *corev1.Pod) (last *corev1.Pod, not 
 // quarantined and not kept, is what every quarantine was before there was
 // keep; kept and not quarantined never occurs.
 //
-// For a pod that is quarantined already, keep is the whole request: who
-// quarantined it and when stay as they are.
+// To keep a pod that is quarantined already, and not quarantine it: see Keep.
 func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string, keep bool) (was, now Quarantined, err error) {
 	if namespace == "" || pod == "" {
 		return was, now, fmt.Errorf("namespace and pod are required")
@@ -413,21 +412,19 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string, keep 
 	if created {
 		was.Policy = ""
 	}
-	if !keep || err != nil || p.Labels[QuarantineLabel] != "true" {
-		yes, when := "true", time.Now().UTC().Format(time.RFC3339)
-		p, err = s.patchPod(ctx, namespace, pod, podMeta{
-			Labels:      map[string]*string{QuarantineLabel: &yes},
-			Annotations: map[string]*string{quarantineByAnnotation: &by, quarantineAtAnnotation: &when},
-		})
-		if err != nil {
-			if created {
-				// The pod is as it was, and the policy is there that was not.
-				return Quarantined{}, Quarantined{Policy: policy}, err
-			}
-			return was, now, err
+	yes, when := "true", time.Now().UTC().Format(time.RFC3339)
+	p, err = s.patchPod(ctx, namespace, pod, podMeta{
+		Labels:      map[string]*string{QuarantineLabel: &yes},
+		Annotations: map[string]*string{quarantineByAnnotation: &by, quarantineAtAnnotation: &when},
+	})
+	if err != nil {
+		if created {
+			// The pod is as it was, and the policy is there that was not.
+			return Quarantined{}, Quarantined{Policy: policy}, err
 		}
-		s.invalidateAttribution()
+		return was, now, err
 	}
+	s.invalidateAttribution()
 	if !keep {
 		return was, quarantinedOf(p, policy), nil
 	}
@@ -437,6 +434,26 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string, keep 
 		now.Kept, now.NotKept = "no", not
 	}
 	return was, now, nil
+}
+
+// Keep takes a pod that is quarantined out of its Deployment, and does
+// nothing else: for a pod quarantined without keep, or by v0.99. Who
+// quarantined it and when stay as they are.
+//
+// It never quarantines. The list it is asked from may be older than a
+// release, and a pod somebody let go is not to be cut off again by a button
+// that says Keep: not says so, and the pod is as it was. The change carries
+// the version the pod was read at (see keep), so a release in between is seen.
+func (s *Store) Keep(ctx context.Context, namespace, pod string) (was, now Quarantined, not string, err error) {
+	if s.typed == nil {
+		return was, now, "", fmt.Errorf("no cluster connection")
+	}
+	p, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{})
+	if err != nil {
+		return was, now, "", podError(namespace, pod, err)
+	}
+	last, not := s.keep(ctx, p)
+	return quarantinedOf(p, ""), quarantinedOf(last, ""), not, nil
 }
 
 // Release lets a pod back onto the network by removing the label. The

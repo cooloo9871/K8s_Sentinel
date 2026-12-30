@@ -28,6 +28,9 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			// Keep through rollouts. Absent, as from a script written before
 			// there was keep, the pod stays in its Deployment as it always did.
 			Keep bool `json:"keep"`
+			// "keep": keep a pod that is quarantined already, and do nothing
+			// else. What Keep on the Quarantine list asks: see k8s.Store.Keep.
+			Only string `json:"only"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
 			writeError(w, http.StatusBadRequest, "namespace and pod are required")
@@ -37,12 +40,11 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditOf(r).target(body.Namespace, body.Pod)
-		was, now, err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username, body.Keep)
-		// Keep, of a pod that was quarantined already, is all that was asked.
-		later := body.Keep && was.Label != ""
-		if later {
-			auditOf(r).as(verbChange, "Keep quarantined pod")
+		if body.Only != "" {
+			keepOnly(store, w, r, body.Namespace, body.Pod, body.Only)
+			return
 		}
+		was, now, err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username, body.Keep)
 		if err != nil {
 			if now.Policy != "" {
 				auditOf(r).was(was)
@@ -51,10 +53,6 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			}
 			auditOf(r).cause(err)
 			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		if later && now.NotKept != "" {
-			writeError(w, http.StatusBadRequest, "not kept: "+now.NotKept)
 			return
 		}
 		auditOf(r).was(was)
@@ -68,6 +66,31 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			Kept: now.NotKept == "", NotKept: now.NotKept, NotApplicable: now.NotKept == k8s.NotADeployments,
 		})
 	}
+}
+
+// keepOnly keeps a pod that is quarantined already. It is the same request as
+// a quarantine, so that it is allowed whenever a quarantine is, and its own
+// entry in the Audit Log. A pod that is not quarantined is refused and left
+// as it is: the row it was asked from was older than somebody's release.
+func keepOnly(store *k8s.Store, w http.ResponseWriter, r *http.Request, namespace, pod, only string) {
+	if only != "keep" {
+		writeError(w, http.StatusBadRequest, `only: "keep" is the one value there is`)
+		return
+	}
+	auditOf(r).as(verbChange, "Keep quarantined pod")
+	was, now, not, err := store.Keep(r.Context(), namespace, pod)
+	if err != nil {
+		auditOf(r).cause(err)
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	if not != "" {
+		writeError(w, http.StatusBadRequest, "not kept: "+not)
+		return
+	}
+	auditOf(r).was(was)
+	auditOf(r).now(now)
+	writeJSON(w, http.StatusOK, keepResult{Kept: true})
 }
 
 // keepResult is what a quarantine with keep answers. NotApplicable is the one

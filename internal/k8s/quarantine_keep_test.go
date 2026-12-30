@@ -242,9 +242,9 @@ func TestKeepIsOfferedForADeploymentsPod(t *testing.T) {
 	}
 }
 
-// Keep, later, is the same request again: for a pod quarantined without
-// keep, by v0.99 or with the box unticked. It is not a second quarantine:
-// who quarantined the pod and when stay as they were.
+// Keep, later: for a pod quarantined without keep, by v0.99 or with the box
+// unticked. It is not a second quarantine: who quarantined the pod and when
+// stay as they were.
 func TestKeepAQuarantinedPodLater(t *testing.T) {
 	s := keepStore(t, deploymentPod())
 	ctx := context.Background()
@@ -258,9 +258,9 @@ func TestKeepAQuarantinedPodLater(t *testing.T) {
 	}
 	typed := s.typed.(*k8sfake.Clientset)
 	typed.ClearActions()
-	was, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "alice", true)
-	if err != nil {
-		t.Fatalf("keep, later: %v", err)
+	was, now, not, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp")
+	if err != nil || not != "" {
+		t.Fatalf("keep, later: %v %q", err, not)
 	}
 	p := podNow(t, s, "web-7c9d8f6b5-x2kqp")
 	if p.Labels[podTemplateHashLabel] != KeptHash || p.Annotations[keptFromAnnotation] != "web/7c9d8f6b5" {
@@ -272,21 +272,120 @@ func TestKeepAQuarantinedPodLater(t *testing.T) {
 	if was.Label == "" || was.Kept != "" || now.Kept != "yes" || was.TemplateHash != "7c9d8f6b5" || now.TemplateHash != KeptHash {
 		t.Errorf("was %+v, now %+v", was, now)
 	}
-	patches := 0
-	for _, a := range typed.Actions() {
-		if a.Matches("patch", "pods") {
-			patches++
-		}
-	}
-	if patches != 1 {
-		t.Errorf("%d patches of a pod that was quarantined already, want the keep alone", patches)
+	if n := podPatches(typed); n != 1 {
+		t.Errorf("%d patches of a pod that was quarantined already, want the keep alone", n)
 	}
 	// Twice is once.
-	if _, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "carol", true); err != nil || now.Kept != "yes" {
-		t.Errorf("keep of a kept pod: %v %+v", err, now)
+	if _, now, not, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp"); err != nil || not != "" || now.Kept != "yes" {
+		t.Errorf("keep of a kept pod: %v %q %+v", err, not, now)
 	}
 	if got := podNow(t, s, "web-7c9d8f6b5-x2kqp").Annotations; got[keptFromAnnotation] != "web/7c9d8f6b5" || got[quarantineByAnnotation] != "bob" {
 		t.Errorf("after a second keep: %v", got)
+	}
+}
+
+func podPatches(typed *k8sfake.Clientset) int {
+	n := 0
+	for _, a := range typed.Actions() {
+		if a.Matches("patch", "pods") {
+			n++
+		}
+	}
+	return n
+}
+
+// The second review of pull request 27, must-fix 1. Keep never quarantines:
+// asked from a list older than somebody's release, it changes nothing and
+// says the pod is no longer quarantined.
+func TestKeepNeverQuarantines(t *testing.T) {
+	ctx := context.Background()
+	untouched := func(t *testing.T, s *Store, not string, err error) {
+		t.Helper()
+		if err != nil || not != notKeptReleased {
+			t.Errorf("keep of a pod that is not quarantined: %v %q", err, not)
+		}
+		p := podNow(t, s, "web-7c9d8f6b5-x2kqp")
+		if p.Labels[QuarantineLabel] == "true" || p.Labels[podTemplateHashLabel] != "7c9d8f6b5" || p.Annotations[keptFromAnnotation] != "" || p.Annotations[quarantineByAnnotation] != "" {
+			t.Errorf("the pod was changed: %v %v", p.Labels, p.Annotations)
+		}
+	}
+	for name, label := range map[string]string{"released": "", "label false": "false"} {
+		t.Run(name, func(t *testing.T) {
+			p := deploymentPod()
+			if label != "" {
+				p.Labels[QuarantineLabel] = label
+			}
+			s := keepStore(t, p)
+			typed := s.typed.(*k8sfake.Clientset)
+			typed.ClearActions()
+			_, _, not, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp")
+			if n := podPatches(typed); n != 0 {
+				t.Errorf("%d patches", n)
+			}
+			if label == "" {
+				untouched(t, s, not, err)
+			} else if not != notKeptReleased {
+				t.Errorf("not = %q", not)
+			}
+		})
+	}
+
+	// Released between the read and the change: the change is on the version
+	// that was read, the cluster refuses it, and the pod read again is not
+	// quarantined.
+	t.Run("released in between", func(t *testing.T) {
+		s := keepStore(t, deploymentPod())
+		if _, _, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "bob", false); err != nil {
+			t.Fatal(err)
+		}
+		typed := s.typed.(*k8sfake.Clientset)
+		released := false
+		typed.PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+			patch := string(a.(k8stesting.PatchAction).GetPatch())
+			if released || !strings.Contains(patch, KeptHash) {
+				return false, nil, nil
+			}
+			if !strings.Contains(patch, `"resourceVersion"`) {
+				t.Errorf("the keep is not on the version that was read: %s", patch)
+			}
+			released = true
+			// Somebody's release, as the cluster would hold it.
+			pods := corev1.SchemeGroupVersion.WithResource("pods")
+			obj, err := typed.Tracker().Get(pods, "shop", "web-7c9d8f6b5-x2kqp")
+			if err != nil {
+				t.Error(err)
+				return true, nil, err
+			}
+			p := obj.(*corev1.Pod).DeepCopy()
+			delete(p.Labels, QuarantineLabel)
+			p.Annotations = nil
+			if err := typed.Tracker().Update(pods, p, "shop"); err != nil {
+				t.Error(err)
+			}
+			return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "pods"}, "web-7c9d8f6b5-x2kqp", nil)
+		})
+		_, _, not, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp")
+		if !released {
+			t.Fatal("the keep was never sent")
+		}
+		untouched(t, s, not, err)
+	})
+}
+
+// A quarantine is a quarantine whatever the pod carried: with keep, of a pod
+// that is quarantined already or whose label says anything else, it sets who
+// and when as it always did.
+func TestQuarantineWithKeepAlwaysQuarantines(t *testing.T) {
+	ctx := context.Background()
+	p := deploymentPod()
+	p.Labels[QuarantineLabel] = "false"
+	s := keepStore(t, p)
+	was, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "alice", true)
+	if err != nil || was.Label != QuarantineLabel+"=false" || now.Label != QuarantineLabel+"=true" || now.By != "alice" || now.Kept != "yes" {
+		t.Errorf("%v: was %+v, now %+v", err, was, now)
+	}
+	if _, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "carol", true); err != nil || now.By != "carol" || now.Kept != "yes" {
+		t.Errorf("again: %v %+v", err, now)
 	}
 }
 

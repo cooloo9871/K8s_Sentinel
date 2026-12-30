@@ -2,12 +2,14 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { KeepResult, QuarantinedPod } from '../api/client'
 
-const pods: QuarantinedPod[] = [
+let pods: QuarantinedPod[] = []
+const loaded: QuarantinedPod[] = [
   { namespace: 'shop', pod: 'web-7c9d8f6b5-x2kqp', node: 'w1', by: 'alice', at: '2026-12-29T06:03:02Z', kept: true, deployment: 'web' },
   { namespace: 'shop', pod: 'api-5b7c9d4f6-8hjrt', node: 'm1', by: 'bob', at: '2026-12-28T14:17:40Z', kept: false, deployment: 'api' },
   { namespace: 'data', pod: 'db-0', node: 'w2', by: 'admin', at: '2026-12-21T01:51:10Z' },
 ]
 const release = vi.fn(async () => {})
+const keep = vi.fn(async () => {})
 const add = vi.fn(async (): Promise<KeepResult | undefined> => undefined)
 // What the server says of the pod, and whether it has said it yet.
 let keepable = true
@@ -20,6 +22,7 @@ vi.mock('../api/client', async importOriginal => ({
     list: async () => pods,
     keepable: () => answered ? Promise.resolve(keepable) : new Promise(() => {}),
     add: (...a: unknown[]) => add(...a as []),
+    keep: (...a: unknown[]) => keep(...a as []),
     release: (...a: unknown[]) => release(...a as []),
   },
 }))
@@ -33,7 +36,8 @@ import { QuarantinePage } from './QuarantinePage'
 import { QuarantineAction } from '../components/QuarantineAction'
 
 beforeEach(() => {
-  release.mockClear(); add.mockReset(); toast.success.mockClear(); toast.error.mockClear()
+  pods = loaded
+  release.mockClear(); keep.mockReset(); add.mockReset(); toast.success.mockClear(); toast.error.mockClear()
   keepable = true
   answered = true
   manage = true
@@ -54,7 +58,19 @@ describe('the Quarantine list', () => {
     expect(within(never).queryByRole('button', { name: 'Keep' })).toBeNull()
 
     fireEvent.click(within(not).getByRole('button', { name: 'Keep' }))
-    await waitFor(() => expect(add).toHaveBeenCalledWith('shop', 'api-5b7c9d4f6-8hjrt', true))
+    await waitFor(() => expect(keep).toHaveBeenCalledWith('shop', 'api-5b7c9d4f6-8hjrt'))
+    expect(add).not.toHaveBeenCalled()
+  })
+
+  it('quarantines nothing when Keep is pressed on a row somebody released since, says so and reads the list again', async () => {
+    render(<QuarantinePage />)
+    const row = await rowOf('api-5b7c9d4f6-8hjrt')
+    pods = loaded.filter(p => p.pod !== 'api-5b7c9d4f6-8hjrt')
+    keep.mockRejectedValue(new Error('not kept: it is no longer quarantined'))
+    fireEvent.click(within(row).getByRole('button', { name: 'Keep' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith('api-5b7c9d4f6-8hjrt: not kept: it is no longer quarantined'))
+    expect(add).not.toHaveBeenCalled()
+    await waitFor(() => expect(screen.queryByText('api-5b7c9d4f6-8hjrt')).toBeNull())
   })
 
   it('says before releasing a kept pod that it stays outside its Deployment', async () => {

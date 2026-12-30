@@ -322,7 +322,7 @@ A kept pod is found with `kubectl get pods -A -l pod-template-hash=quarantined`,
 - If the replacement cannot start (quota, no room on a node), the Deployment runs one short and says so in its own status
 - `kubectl drain` refuses a node with a kept pod, which has no owner, unless `--force` is given, and then the pod is gone. A lost node, an eviction or a crash of its container ends it too
 
-`POST /api/quarantine` takes `"keep": true`. Without the field nothing is kept and the answer is `204`, as before. With it the answer is `200` and `{"kept": true}`, or `{"kept": false, "notKept": "<why>"}` for a pod that is quarantined and not kept. For a pod that is quarantined already the request only keeps it, and answers `400` with the reason when it cannot.
+`POST /api/quarantine` takes `"keep": true`. Without the field nothing is kept and the answer is `204`, as before. With it the answer is `200` and `{"kept": true}`, or `{"kept": false, "notKept": "<why>"}` for a pod that is quarantined and not kept. With `"only": "keep"` the request keeps a pod that is quarantined already and does nothing else, which is what **Keep** on the list sends: who quarantined the pod and when stay, and a pod that cannot be kept, or that somebody has released, is answered `400` with the reason and left as it is.
 
 > **Manual only.** Automatic quarantine on a policy violation is deliberately not
 > here. The Tracing Policy form defaults to whitelist mode, where anything *not*
