@@ -147,11 +147,13 @@ type covOfPolicy struct {
 	// Not kept across a restart, and started again after one: since when
 	// pods of a workload are seen lost, since when the policy is not in the
 	// cluster, the pods (UID) it selected at the last look with those it lost
-	// since, and the generation Sentinel last wrote it as.
-	seen map[string]time.Time
-	gone time.Time
-	sel  map[string]struct{}
-	gen  int64
+	// since, since when it is for every pod of a workload it selected in
+	// part, and the generation Sentinel last wrote it as.
+	seen  map[string]time.Time
+	whole map[string]time.Time
+	gone  time.Time
+	sel   map[string]struct{}
+	gen   int64
 }
 
 type covFile struct {
@@ -346,6 +348,7 @@ func (c *coverage) forget(p *covOfPolicy, w string) {
 		c.dirty = true
 	}
 	delete(p.seen, w)
+	delete(p.whole, w)
 }
 
 // partly says that the policy selects the workload in part, or no longer so.
@@ -659,7 +662,21 @@ func (c *coverage) lookAt(now time.Time, snap *podSnapshot, r *PolicyRecord, p *
 		case remembered && mixed:
 			c.partly(p, w, true)
 		case remembered && whole:
-			c.partly(p, w, false)
+			// Not at once: a role that passes on is for a moment on two.
+			if _, partly := p.Partly[w]; !partly {
+				break
+			}
+			if since, ok := p.whole[w]; !ok {
+				if p.whole == nil {
+					p.whole = map[string]time.Time{}
+				}
+				p.whole[w] = now
+			} else if now.Sub(since) >= lossAfter {
+				c.partly(p, w, false)
+			}
+		}
+		if _, partly := p.Partly[w]; !partly || !whole {
+			delete(p.whole, w)
 		}
 		_, partly := p.Partly[w]
 		lost, runs := 0, false

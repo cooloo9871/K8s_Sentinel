@@ -102,6 +102,35 @@ func TestAPolicyForPartOfAWorkloadIsNeverReported(t *testing.T) {
 	want(t, "nothing stands", s.standing())
 }
 
+// The role passes on in a workload of two pods, and for a moment both carry
+// it: the policy then selects every pod there is, and is still one that
+// selects a part.
+func TestARoleThatTwoPodsCarryForAMomentIsStillARole(t *testing.T) {
+	s := newLostScene(t)
+	s.pod("data", "StatefulSet/db", "db-0", "app=db,role=primary")
+	s.pod("data", "StatefulSet/db", "db-1", "app=db")
+	s.policy("data", "primary", "Protect", `{"podSelector":{"matchLabels":{"role":"primary"}}}`)
+	s.quiet(4, "selected")
+	for i := 0; i < 3; i++ {
+		s.pod("data", "StatefulSet/db", "db-1", "app=db,role=primary")
+		s.quiet(1, "both carry the role")
+		s.pod("data", "StatefulSet/db", "db-0", "app=db")
+		s.quiet(8, "passed to db-1")
+		s.pod("data", "StatefulSet/db", "db-0", "app=db,role=primary")
+		s.quiet(1, "both carry the role")
+		s.pod("data", "StatefulSet/db", "db-1", "app=db")
+		s.quiet(8, "passed back")
+	}
+	want(t, "nothing stands", s.standing())
+	// Once it has selected every pod for half a minute, it selects the whole:
+	// a pod that then loses the label is a loss.
+	s.pod("data", "StatefulSet/db", "db-1", "app=db,role=primary")
+	s.quiet(4, "both carry it for a minute")
+	s.pod("data", "StatefulSet/db", "db-0", "app=db")
+	s.quiet(2, "not yet half a minute")
+	want(t, "one of two", s.look(), "critical data/primary: StatefulSet data/db 1 of 2")
+}
+
 // What such a policy did select and no longer does is a loss all the same.
 func TestAPolicyForPartOfAWorkloadLosesWhatItSelected(t *testing.T) {
 	// The role is taken from the pod that had it, and given to none.
