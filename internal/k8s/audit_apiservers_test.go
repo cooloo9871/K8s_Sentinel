@@ -1,6 +1,8 @@
 package k8s
 
 import (
+	"fmt"
+	"os"
 	"reflect"
 	"testing"
 	"time"
@@ -110,7 +112,7 @@ func posts(h *IngestionHealth, clock *time.Time, d time.Duration, names ...strin
 	for end := clock.Add(d); ; *clock = clock.Add(10 * time.Second) {
 		for _, n := range names {
 			h.AuditWebhookReceived()
-			h.AuditWebhookSender("10.89.0.1:4000"+n[len(n)-1:], []string{APIServerIdentity(n)})
+			h.AuditWebhookSender("10.89.0.1:4000"+n[len(n)-1:], 1, []string{APIServerIdentity(n)})
 		}
 		if !clock.Before(end) {
 			return
@@ -215,7 +217,7 @@ func TestAPIServersThatCannotBeToldApart(t *testing.T) {
 	h := three(t, &clock)
 	for i := 0; i < 60; i++ {
 		h.AuditWebhookReceived()
-		h.AuditWebhookSender("10.89.0.1:40001", nil)
+		h.AuditWebhookSender("10.89.0.1:40001", 1, nil)
 		clock = clock.Add(10 * time.Second)
 	}
 	wantStates(t, h, "no batch says whose it is", nil)
@@ -238,9 +240,9 @@ func TestASenderThatCannotBeToldApartBesideOnesThatCan(t *testing.T) {
 		for end := clock.Add(d); clock.Before(end); clock = clock.Add(5 * time.Second) {
 			h.AuditWebhookReceived()
 			if clock.Second()%10 == 0 {
-				h.AuditWebhookSender("10.89.0.1:40001", []string{APIServerIdentity("cp1")})
+				h.AuditWebhookSender("10.89.0.1:40001", 1, []string{APIServerIdentity("cp1")})
 			} else {
-				h.AuditWebhookSender("10.89.0.1:40001", nil)
+				h.AuditWebhookSender("10.89.0.1:40001", 1, nil)
 			}
 		}
 	}
@@ -248,7 +250,7 @@ func TestASenderThatCannotBeToldApartBesideOnesThatCan(t *testing.T) {
 	wantStates(t, h, "before", map[string]string{"cp1": "receiving", "cp2": "none!", "cp3": "none!"})
 
 	h.AuditWebhookReceived()
-	h.AuditWebhookSender("10.89.0.1:40002", nil)
+	h.AuditWebhookSender("10.89.0.1:40002", 1, nil)
 	cp1(30 * time.Second)
 	wantStates(t, h, "a batch on a connection that has not had its minute", map[string]string{"cp1": "receiving", "cp2": "none!", "cp3": "none!"})
 
@@ -264,10 +266,10 @@ func TestASenderThatCannotBeToldApartBesideOnesThatCan(t *testing.T) {
 
 	// A connection that said whose it is, was closed, and whose address
 	// another sender now has: that one has said nothing yet.
-	h.AuditWebhookSender("10.89.0.1:40003", []string{APIServerIdentity("cp1")})
+	h.AuditWebhookSender("10.89.0.1:40003", 1, []string{APIServerIdentity("cp1")})
 	cp1(5 * time.Minute)
 	h.AuditWebhookReceived()
-	h.AuditWebhookSender("10.89.0.1:40003", nil)
+	h.AuditWebhookSender("10.89.0.1:40003", 1, nil)
 	cp1(2 * time.Minute)
 	wantStates(t, h, "an address taken over by a sender that does not say", nil)
 }
@@ -318,7 +320,7 @@ func TestAPIServersThatComeAndGo(t *testing.T) {
 	// It is back, and its first batch has not come yet.
 	h.SetAPIServers(servers("cp1", "cp2", "cp3"))
 	posts(h, &clock, time.Minute, "cp1", "cp2")
-	wantStates(t, h, "cp3 back for a minute", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "receiving"})
+	wantStates(t, h, "cp3 back for a minute", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none"})
 	posts(h, &clock, time.Minute, "cp1", "cp2", "cp3")
 	wantStates(t, h, "cp3 sending again", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "receiving"})
 
@@ -341,7 +343,9 @@ func TestAPIServersThatComeAndGo(t *testing.T) {
 }
 
 // Sentinel's own time down is not an API server's silence: after a start
-// each has the two minutes again, and what was known of them is kept.
+// each has the two minutes again, and what was known of them is kept. Until it
+// is heard again an API server is not receiving, whatever it was before, and
+// one that had stopped is raised from when it did.
 func TestAPIServersOverARestart(t *testing.T) {
 	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	path := t.TempDir() + "/audit-webhook.json"
@@ -364,12 +368,15 @@ func TestAPIServersOverARestart(t *testing.T) {
 	}
 
 	posts(again, &clock, time.Minute, "cp1")
-	wantStates(t, again, "a minute after the start", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none"})
+	wantStates(t, again, "a minute after the start", map[string]string{"cp1": "receiving", "cp2": "none", "cp3": "none"})
 	posts(again, &clock, 70*time.Second, "cp1")
 	wantStates(t, again, "over two minutes after the start", map[string]string{"cp1": "receiving", "cp2": "stopped!", "cp3": "none!"})
 	for _, s := range again.Snapshot() {
-		if s.Name == "cp2" && s.LastEventAt != "2026-12-30T10:05:00Z" {
-			t.Errorf("cp2 after the restart: last batch %q, want the one from before it, 10:05", s.LastEventAt)
+		if s.Name == "cp2" && (s.LastEventAt != "2026-12-30T10:05:00Z" || s.LastErrorAt != "2026-12-30T10:07:00Z") {
+			t.Errorf("cp2 after the restart: last batch %q, raised from %q, want the batch from before it, 10:05, and 10:07", s.LastEventAt, s.LastErrorAt)
+		}
+		if s.Name == "cp3" && s.LastErrorAt != "2026-12-30T10:32:00Z" {
+			t.Errorf("cp3 after the restart: raised from %q, want two minutes after the start, 10:32", s.LastErrorAt)
 		}
 	}
 }
@@ -404,5 +411,284 @@ func TestAPIServersWhenNothingGetsIn(t *testing.T) {
 func TestAPIServersOnANilReceiver(t *testing.T) {
 	var h *IngestionHealth
 	h.SetAPIServers(servers("cp1"))
-	h.AuditWebhookSender("10.89.0.1:40001", []string{APIServerIdentity("cp1")})
+	h.AuditWebhookSender("10.89.0.1:40001", 1, []string{APIServerIdentity("cp1")})
+}
+
+// oneRed is three API servers of which the third has no webhook and is raised.
+func oneRed(t *testing.T, clock *time.Time) *IngestionHealth {
+	t.Helper()
+	h := three(t, clock)
+	posts(h, clock, 5*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "before", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+	return h
+}
+
+// once is one batch on a connection of its own that does not say whose it is.
+func once(h *IngestionHealth, port string) {
+	h.AuditWebhookReceived()
+	h.AuditWebhookSender("10.89.0.1:"+port, 1, nil)
+}
+
+// A Sentinel that does not get to run for a quarter of a minute: each API
+// server opens a connection for every batch that falls due meanwhile, and
+// uses it once. Half of those batches do not say whose they are. They are not
+// senders that cannot be told apart: the card that was raised stays raised.
+func TestASentinelThatDidNotGetToRun(t *testing.T) {
+	for _, stalled := range []time.Duration{15 * time.Second, 25 * time.Second} {
+		clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+		h := oneRed(t, &clock)
+		h.Tick()
+		clock = clock.Add(stalled)
+		// What was waiting comes in before the clock is looked at again.
+		once(h, "50001")
+		once(h, "50002")
+		h.AuditWebhookSender("10.89.0.1:50003", 1, []string{APIServerIdentity("cp1")})
+		h.Tick()
+		clock = clock.Add(2 * time.Second)
+		once(h, "50004")
+		for _, after := range []time.Duration{70 * time.Second, 10 * time.Minute, time.Hour} {
+			for end := clock.Add(after); clock.Before(end); {
+				posts(h, &clock, 9*time.Second, "cp1", "cp2")
+				clock = clock.Add(-9 * time.Second).Add(time.Second)
+				h.Tick()
+			}
+			wantStates(t, h, stalled.String()+" stalled, "+after.String()+" on", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+		}
+	}
+}
+
+// What the hour is for: an API server whose policy leaves the leases out and
+// that is written through seldom posts a batch now and then, each on a new
+// connection. It is not raised for that. One post with the token that has
+// audit events in it and no lease renewal, from anywhere, is the same to
+// Sentinel, and takes the cards away for as long.
+func TestAnIdleAPIServerWhosePolicyLeavesTheLeasesOut(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := oneRed(t, &clock)
+	once(h, "50001")
+	posts(h, &clock, 50*time.Second, "cp1", "cp2")
+	wantStates(t, h, "a connection that has not had its minute", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+	posts(h, &clock, 20*time.Second, "cp1", "cp2")
+	wantStates(t, h, "after its minute", nil)
+	posts(h, &clock, 58*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "within the hour", nil)
+	posts(h, &clock, 2*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "after the hour", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+
+	// One that came in while Sentinel did not get to run and went on posting
+	// is no batch that was waiting.
+	h.Tick()
+	clock = clock.Add(20 * time.Second)
+	once(h, "50002")
+	h.Tick()
+	for i := 0; i < 9; i++ {
+		posts(h, &clock, 0, "cp1", "cp2")
+		clock = clock.Add(10 * time.Second)
+		h.Tick()
+		once(h, "50002")
+	}
+	wantStates(t, h, "a connection that goes on without saying", nil)
+}
+
+// A post without an audit event in it is no batch of an API server, and says
+// nothing of who sends.
+func TestAPostWithoutEvents(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := oneRed(t, &clock)
+	h.AuditWebhookReceived()
+	h.AuditWebhookSender("10.89.0.1:50001", 0, nil)
+	posts(h, &clock, 5*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "after a post without events", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+}
+
+// While every API server is heard, a post that does not say whose it is takes
+// no card away: it is one of theirs, or of nobody the cards are about.
+func TestAStrayPostWhileAllSend(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := three(t, &clock)
+	posts(h, &clock, 5*time.Minute, "cp1", "cp2", "cp3")
+	once(h, "50001")
+	all := map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "receiving"}
+	for i := 0; i < 30; i++ {
+		posts(h, &clock, 10*time.Second, "cp1", "cp2", "cp3")
+		wantStates(t, h, "after a stray post", all)
+	}
+	// And one of them that stops after it is raised.
+	posts(h, &clock, 3*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "cp3 stopped", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "stopped!"})
+}
+
+// A policy that left the leases out is corrected: the API server says whose
+// its batches are, and the cards are back within two minutes, not after the
+// hour its earlier batches would have counted for.
+func TestAPolicyWithoutLeasesThatIsCorrected(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := three(t, &clock)
+	for i := 0; i < 30; i++ {
+		posts(h, &clock, 0, "cp1", "cp2")
+		once(h, "50001")
+		clock = clock.Add(10 * time.Second)
+	}
+	wantStates(t, h, "one policy without leases", nil)
+
+	posts(h, &clock, 110*time.Second, "cp1", "cp2", "cp3")
+	wantStates(t, h, "corrected", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "receiving"})
+	posts(h, &clock, 3*time.Minute, "cp1", "cp2")
+	wantStates(t, h, "and then stopped", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "stopped!"})
+}
+
+// An API server is receiving only once it is heard: not for having been heard
+// before it left the list and came back.
+func TestAnAPIServerThatIsListedAgain(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := three(t, &clock)
+	posts(h, &clock, 5*time.Minute, "cp1", "cp2", "cp3")
+	h.SetAPIServers(servers("cp1", "cp2"))
+	posts(h, &clock, 30*time.Second, "cp1", "cp2")
+	h.SetAPIServers(servers("cp1", "cp2", "cp3")) // back without its webhook
+	posts(h, &clock, time.Minute, "cp1", "cp2")
+	wantStates(t, h, "back and not heard", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none"})
+	posts(h, &clock, 70*time.Second, "cp1", "cp2")
+	wantStates(t, h, "back and silent", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "stopped!"})
+}
+
+// A round or two in which the API servers cannot be named leaves each as it
+// was: a card that was raised is not unraised by it. Longer, and there is the
+// one card, since the ones named before may no longer be the ones there are.
+func TestAPIServersThatCannotBeNamedForARound(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := oneRed(t, &clock)
+	red := map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"}
+	h.SetAPIServers(nil)
+	wantStates(t, h, "not named", red)
+	posts(h, &clock, 15*time.Second, "cp1", "cp2")
+	h.SetAPIServers(nil)
+	wantStates(t, h, "not named for a second round", red)
+	posts(h, &clock, 15*time.Second, "cp1", "cp2")
+	h.SetAPIServers(servers("cp1", "cp2", "cp3"))
+	wantStates(t, h, "named again", red)
+
+	h.SetAPIServers(nil)
+	posts(h, &clock, time.Minute, "cp1", "cp2")
+	wantStates(t, h, "not named for a minute", nil)
+	h.SetAPIServers(servers("cp1", "cp2", "cp3"))
+	posts(h, &clock, 0, "cp1", "cp2")
+	wantStates(t, h, "named after a minute", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none"})
+}
+
+// What whoever has the token can make Sentinel hold has an end, and names
+// nobody has take no place from the API servers there are.
+func TestWhatIsHeldOfSendersHasAnEnd(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	path := t.TempDir() + "/audit-webhook.json"
+	h := NewIngestionHealth()
+	h.now = fixedClock(&clock)
+	h.LoadAuditWebhook(path)
+	h.SetAPIServers(servers("cp1", "cp2", "cp3"))
+	posts(h, &clock, 5*time.Minute, "cp1", "cp2")
+	for i := 0; i < 40000; i++ {
+		h.AuditWebhookReceived()
+		h.AuditWebhookSender(fmt.Sprintf("10.0.%d.%d:4000", i/250, i%250), 1, []string{fmt.Sprintf("apiserver-forged%d", i)})
+		if i%400 == 0 {
+			posts(h, &clock, 0, "cp1", "cp2")
+			clock = clock.Add(time.Second)
+		}
+	}
+	a := &h.apiServers
+	if len(a.senders) > maxAuditSenders || len(a.strangers) > maxAuditStrangers || len(a.heard) != 2 || len(a.known) != 3 {
+		t.Errorf("held: %d senders, %d strangers, %d heard, %d known; want at most %d and %d, and the 2 and 3 there are",
+			len(a.senders), len(a.strangers), len(a.heard), len(a.known), maxAuditSenders, maxAuditStrangers)
+	}
+	// Nothing is said of the API servers while such names are heard, and
+	// what is true of them is said again two minutes after.
+	wantStates(t, h, "during the flood", nil)
+	posts(h, &clock, 2*time.Minute+10*time.Second, "cp1", "cp2")
+	wantStates(t, h, "after the flood", map[string]string{"cp1": "receiving", "cp2": "receiving", "cp3": "none!"})
+	if data, _ := os.ReadFile(path); len(data) == 0 || len(data) > 1024 {
+		t.Errorf("kept over a restart: %d bytes, want the two API servers only", len(data))
+	}
+}
+
+// With the cards shown, a post that was refused is still on the page: on the
+// card of each API server that is not heard, since it may be why.
+func TestARefusedPostBesideTheAPIServers(t *testing.T) {
+	clock := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	h := three(t, &clock)
+	posts(h, &clock, 5*time.Minute, "cp1", "cp2", "cp3")
+	posts(h, &clock, time.Minute, "cp1", "cp2")
+	h.AuditWebhookRefused(false) // cp3, with a wrong token since 10:05
+	posts(h, &clock, 2*time.Minute, "cp1", "cp2")
+	for _, s := range h.Snapshot() {
+		want := ""
+		if s.Name == "cp3" {
+			want = "2026-12-30T10:06:00Z"
+		}
+		if s.Kind == "audit-apiserver" && s.LastRefusedAt != want {
+			t.Errorf("%s (%s): last refused %q, want %q", s.Name, s.State, s.LastRefusedAt, want)
+		}
+	}
+}
+
+// The nodes are read when the API servers are first named, when an address is
+// on none of those read, when told that what is held may no longer be so, and
+// every ten minutes: not on every round.
+func TestTheNodesAreNotReadOnEveryRound(t *testing.T) {
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	cluster := []corev1.Node{nodeAt("cp1", "10.0.0.1"), nodeAt("cp2", "10.0.0.2"), nodeAt("worker", "10.0.0.9")}
+	reads := 0
+	nodes := func() ([]corev1.Node, error) { reads++; return cluster, nil }
+	var l apiServerLister
+	round := func(stale bool, addresses ...string) []APIServer {
+		t.Helper()
+		got, err := l.servers(now, []discoveryv1.EndpointSlice{kubernetesSlice(addresses...)}, stale, nodes)
+		if err != nil {
+			t.Fatal(err)
+		}
+		now = now.Add(apiServerListEvery)
+		return got
+	}
+	for i := 0; i < 20; i++ {
+		if got := round(false, "10.0.0.1", "10.0.0.2"); !reflect.DeepEqual(got, servers("cp1", "cp2")) {
+			t.Fatalf("round %d: %+v", i, got)
+		}
+	}
+	if reads != 1 {
+		t.Errorf("five minutes of rounds: the nodes were read %d times, want once", reads)
+	}
+
+	// A third API server, on a node not read yet.
+	cluster = append(cluster, nodeAt("cp3", "10.0.0.3"))
+	if got := round(false, "10.0.0.1", "10.0.0.2", "10.0.0.3"); !reflect.DeepEqual(got, servers("cp1", "cp2", "cp3")) || reads != 2 {
+		t.Errorf("a new address: %+v after %d reads, want the three after 2", got, reads)
+	}
+
+	// The second is replaced by a node of another name at its address. It is
+	// known at once where its lease renewal is heard, and within ten minutes
+	// where it is not.
+	cluster[1] = nodeAt("cp2b", "10.0.0.2")
+	for i := 0; i < 4; i++ {
+		round(false, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+	}
+	if got := round(true, "10.0.0.1", "10.0.0.2", "10.0.0.3"); !reflect.DeepEqual(got, servers("cp1", "cp2b", "cp3")) || reads != 3 {
+		t.Errorf("a node replaced, told: %+v after %d reads, want cp2b after 3", got, reads)
+	}
+	cluster[1] = nodeAt("cp2c", "10.0.0.2")
+	for i := 0; i < 40; i++ {
+		round(false, "10.0.0.1", "10.0.0.2", "10.0.0.3")
+	}
+	if got := round(false, "10.0.0.1", "10.0.0.2", "10.0.0.3"); !reflect.DeepEqual(got, servers("cp1", "cp2c", "cp3")) || reads != 4 {
+		t.Errorf("a node replaced, not told: %+v after %d reads, want cp2c after 4", got, reads)
+	}
+
+	// An address on no node, as on a managed cluster: read once a minute, not
+	// on every round.
+	before := reads
+	for i := 0; i < 20; i++ {
+		if got := round(true, "172.16.0.7"); got != nil {
+			t.Fatalf("an address on no node: %+v", got)
+		}
+	}
+	if reads-before > 6 {
+		t.Errorf("five minutes on no node: the nodes were read %d times, want once a minute", reads-before)
+	}
 }

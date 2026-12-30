@@ -13,7 +13,7 @@ import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { RelativeTime } from '../components/RelativeTime'
 import { LostEvents } from '../components/LostEvents'
 import { formatTWTime } from '../utils/time'
-import { auditLogMissing, type AuditSource } from '../utils/ingestion'
+import { auditLogMissing, auditSources, type AuditSource } from '../utils/ingestion'
 import { withBase } from '../utils/base'
 import { IconChevronDown, IconChevronRight } from '@tabler/icons-react'
 
@@ -40,7 +40,7 @@ export function AdmissionEventsPage() {
     const read = () => fetch(withBase('/api/ingestion/health'))
       .then(r => (r.ok ? r.json() : Promise.reject()))
       .then((d: { sources?: (AuditSource & { kind: string })[] }) => {
-        if (!left) setAuditMissing(auditLogMissing((d.sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook')))
+        if (!left) setAuditMissing(auditLogMissing(auditSources(d.sources)))
       })
       .catch(() => {})
     read()

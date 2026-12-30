@@ -1,6 +1,7 @@
 package handler
 
 import (
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -89,5 +90,50 @@ func TestAuditWebhookTakesOnlyTheAPIServersOwnLeaseRenewal(t *testing.T) {
 		leaseRenewal("system:apiserver", "kube-controller-manager"))
 	if got := apiServersListed(health); len(got) != 0 {
 		t.Errorf("API servers %v, want none listed", got)
+	}
+}
+
+// An API server deletes the Lease of another that stopped renewing it, as
+// system:apiserver too: that is in the deleter's audit log, and is not a
+// batch of the one it was the Lease of.
+func TestAuditWebhookTakesNoLeaseAnotherAPIServerDeleted(t *testing.T) {
+	health := k8s.NewIngestionHealth()
+	health.SetAPIServers([]k8s.APIServer{
+		{Name: "cp1", Identities: []string{k8s.APIServerIdentity("cp1")}},
+		{Name: "cp3", Identities: []string{k8s.APIServerIdentity("cp3")}},
+	})
+	h := New(Config{Admission: admission.NewStore(""), AuditWebhookToken: "s3cret", Ingestion: health})
+
+	renewal := leaseRenewal("system:apiserver", k8s.APIServerIdentity("cp3"))
+	for _, verb := range []string{"delete", "get", "patch"} {
+		postAuditBatch(h, "10.89.0.1:40000", leaseRenewal("system:apiserver", k8s.APIServerIdentity("cp1")),
+			strings.Replace(renewal, `"verb":"update"`, `"verb":"`+verb+`"`, 1))
+		if got := apiServersListed(health); got["cp1"] != "receiving" || got["cp3"] != "none" {
+			t.Errorf("cp3's Lease, verb %s, in cp1's batch: API servers %v, want cp1 receiving and cp3 none", verb, got)
+		}
+	}
+	postAuditBatch(h, "10.89.0.1:40001", strings.Replace(renewal, `"verb":"update"`, `"verb":"create"`, 1))
+	if got := apiServersListed(health); got["cp3"] != "receiving" {
+		t.Errorf("cp3 making its Lease: API servers %v, want cp3 receiving", got)
+	}
+}
+
+// A request names the one API server it is from. However many it names, no
+// more than a few are taken up, and a post without an audit event in it is
+// told to be one.
+func TestAuditWebhookTakesFewAPIServersOfARequest(t *testing.T) {
+	var events, named []int
+	h := takeAuditEvents(admission.NewStore(""), func(_ *http.Request, n int, apiServers []string) {
+		events, named = append(events, n), append(named, len(apiServers))
+	})
+	var forged []string
+	for i := 0; i < 5000; i++ {
+		forged = append(forged, leaseRenewal("system:apiserver", fmt.Sprintf("apiserver-forged%d", i)))
+	}
+	forged = append(forged, leaseRenewal("system:apiserver", "apiserver-"+strings.Repeat("x", 4000)))
+	postAuditBatch(h, "10.89.0.1:40000", forged...)
+	postAuditBatch(h, "10.89.0.1:40000")
+	if len(events) != 2 || events[0] != 5001 || named[0] != maxAuditAPIServers || events[1] != 0 || named[1] != 0 {
+		t.Errorf("events %v naming %v API servers, want 5001 naming %d and 0 naming 0", events, named, maxAuditAPIServers)
 	}
 }

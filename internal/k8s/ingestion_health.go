@@ -116,8 +116,13 @@ func (h *IngestionHealth) LoadAuditWebhook(path string) {
 	if json.Unmarshal(data, &saved) == nil {
 		w := &h.webhook
 		w.receivedAt, w.gaps = saved.ReceivedAt, saved.Gaps
-		if len(saved.Servers) > 0 {
-			h.apiServers.heard, h.apiServers.senders = saved.Servers, map[string]*auditSender{}
+		// What was heard is of API servers that were listed then, and is
+		// held until they have been off the list for a day.
+		if n := len(saved.Servers); n > 0 && n <= maxSavedServers {
+			h.apiServers.heard, h.apiServers.known = saved.Servers, map[string]time.Time{}
+			for id := range saved.Servers {
+				h.apiServers.known[id] = h.started
+			}
 		}
 	}
 }

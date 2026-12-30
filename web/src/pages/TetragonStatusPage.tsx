@@ -377,6 +377,12 @@ export function TetragonStatusPage() {
                         <span className="text-muted-foreground">Last batch</span>
                         <span>{a.lastEventAt ? formatTWTime(a.lastEventAt) : 'None yet'}</span>
                       </div>
+                      {a.lastRefusedAt && (
+                        <div className="flex justify-between">
+                          <span className="text-muted-foreground">Last refused</span>
+                          <span>{formatTWTime(a.lastRefusedAt)}</span>
+                        </div>
+                      )}
                     </CardContent>
                   </Card>
                 ))}

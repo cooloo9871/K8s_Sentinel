@@ -483,23 +483,40 @@ address it comes from is not the API server's once kube-proxy, the CNI or a
 proxy has been at it. An API server renews a Lease of its own in `kube-system`
 every 10 seconds over its loopback, named `apiserver-` and a hash of its
 hostname (`APIServerIdentity`, `internal/k8s/audit_apiservers.go`), so that
-write is in its own audit log alone. `takeAuditEvents` hands the names found
-in a request, with the connection it came on, to `AuditWebhookSender`. The
+write is in its own audit log alone (`auditItem.apiServer`: `create` and
+`update` only, since another API server deletes an expired one).
+`takeAuditEvents` hands the number of events in a request, the names found in
+it (four at most) and the connection it came on to `AuditWebhookSender`. The
 cluster's API servers are listed every 15 seconds (`StartAPIServerWatch`) from
 the EndpointSlice of the Service `kubernetes` and the nodes that have its
 addresses, with no permission beyond those Sentinel had; `apiServersOf` gives
-none when an address is on no node. While the webhook as a whole is
+none when an address is on no node. The nodes are not read on every round:
+`apiServerLister` keeps the ones an API server is on and reads them again
+every 10 minutes, or within a minute when an address is on none of them or a
+Lease is heard that no listed API server has. While the webhook as a whole is
 **receiving** and no forwarders are there, `apiServerStatuses` puts one source
 of kind `audit-apiserver` for each listed API server in place of the
-`audit-webhook` one: **receiving**, **stopped** or **none**, with `lastError`
-set once it has been quiet for 2 minutes (`apiServerQuiet`), counted from its
-last batch, from when it was listed, or from Sentinel's start, whichever is
-latest. It returns nil, and the one source stays, when no listed API server's
-renewal was heard in those 2 minutes, when a renewal is heard of a Lease that
-was never listed (after two rounds of the list), or when a connection posted
-a batch and a minute later has still had no renewal in one (for an hour after
-its last batch). When each was last heard is written to
-`audit-webhook.json` with the rest.
+`audit-webhook` one. It is **receiving** once heard since it was listed and
+since Sentinel's start, and within 2 minutes (`apiServerQuiet`); otherwise
+**none** without an error for 2 minutes from the later of those two, and after
+that **stopped** with `lastError`, dated 2 minutes after its last batch, or
+**none** with `lastError` where there was no batch in a day. A list that
+cannot be made (`SetAPIServers(nil)`) leaves the last one in place for a
+minute.
+
+It returns nil, and the one source stays, when no listed API server's renewal
+was heard in those 2 minutes, when a renewal is heard of a Lease that was
+never listed (after two rounds of the list), or when a connection is of a
+sender that cannot be told apart (`apiServerSources.unknown`): it has posted
+for a minute and had no renewal in a batch. That counts for an hour after its
+last batch, unless every listed API server was heard at once a minute or more
+after it (`allHeardAt`). A connection whose batches all came within a minute,
+the first of them while Sentinel did not get to run or in the 10 seconds
+after, does not count: `Tick`, called every second, records as a stall any 3
+seconds in which it was not. What is held is bounded: 256 connections (the
+one that posted longest ago is dropped, and counts on as `unknownAt` if it
+never said), 64 Lease names nobody is listed by, and the times heard of
+listed names only, which is also all that is written to `audit-webhook.json`.
 
 ---
 

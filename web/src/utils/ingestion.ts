@@ -88,16 +88,24 @@ export interface AuditSource {
   state?: string
 }
 
+export const API_SERVER = 'audit-apiserver'
+
+// The audit log among the sources /api/ingestion/health gives.
+export function auditSources<T extends { kind: string }>(sources: T[] | undefined): T[] {
+  return (sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook' || s.kind === API_SERVER)
+}
+
 // Whether the audit log is not arriving, as Event Sources says it: a forwarder
-// that is silent or, without forwarders, an API server whose posts are refused,
-// have stopped or never came. Nothing known about it is not a no.
+// that is silent or, without forwarders, an API server that does not send, or
+// the API server whose posts are refused, have stopped or never came. Nothing
+// known about it is not a no.
 export function auditLogMissing(audit: AuditSource[]): boolean {
   const forwarders = audit.filter(a => !a.state)
   if (forwarders.length > 0) return forwarders.some(a => !a.connected)
+  const servers = audit.filter(a => a.kind === API_SERVER)
+  if (servers.length > 0) return servers.some(a => !!a.lastError)
   return ['refused', 'stopped', 'none'].includes(audit.find(a => a.state)?.state ?? '')
 }
-
-export const API_SERVER = 'audit-apiserver'
 
 // How many of the cluster's event sources are delivering, each kind counted
 // once: Tetragon (every node's agent), the flow stream, the audit log, the
