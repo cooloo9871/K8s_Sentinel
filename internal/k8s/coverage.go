@@ -148,11 +148,12 @@ type covOfPolicy struct {
 	// pods of a workload are seen lost, since when the policy is not in the
 	// cluster, the pods (UID) it selected at the last look with those it lost
 	// since, since when it is for every pod of a workload it selected in
-	// part, and the generation Sentinel last wrote it as.
+	// part, and which object Sentinel last wrote it as, at which generation.
 	seen  map[string]time.Time
 	whole map[string]time.Time
 	gone  time.Time
 	sel   map[string]struct{}
+	genOf string
 	gen   int64
 }
 
@@ -520,7 +521,7 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 		}
 		here[key] = true
 		p := c.policy(key)
-		if r.Generation < p.gen {
+		if r.UID == p.genOf && r.Generation < p.gen {
 			// Read before Sentinel last wrote it.
 			continue
 		}
@@ -962,15 +963,15 @@ func (c *coverage) dismiss(policy, workload string) bool {
 }
 
 // wrote is told that Sentinel wrote a policy, so that it selects is and no
-// longer was: what it stops selecting by that, somebody meant. gen is the
-// generation it was written as. Without the pods (snap is nil) nothing of
-// the policy is taken as selected before.
-func (c *coverage) wrote(policy string, gen int64, snap *podSnapshot, was, is podSelection, nodesWas, nodesIs map[string]map[string]string) {
+// longer was: what it stops selecting by that, somebody meant. uid and gen
+// are the object and the generation it was written as. Without the pods
+// (snap is nil) nothing of the policy is taken as selected before.
+func (c *coverage) wrote(policy, uid string, gen int64, snap *podSnapshot, was, is podSelection, nodesWas, nodesIs map[string]map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.save()
 	p := c.policy(policy)
-	p.gen = gen
+	p.genOf, p.gen = uid, gen
 	if snap == nil {
 		p.sel = map[string]struct{}{}
 		for w := range p.Workloads {
@@ -1323,7 +1324,7 @@ func (s *Store) wrote(ctx context.Context, before, after *unstructured.Unstructu
 	if err != nil {
 		snap = nil
 	}
-	s.coverage.wrote(key, after.GetGeneration(), snap, was, is, nodesWas, nodesIs)
+	s.coverage.wrote(key, string(after.GetUID()), after.GetGeneration(), snap, was, is, nodesWas, nodesIs)
 }
 
 // SpecOf is the spec of a Tracing Policy manifest, as JSON.

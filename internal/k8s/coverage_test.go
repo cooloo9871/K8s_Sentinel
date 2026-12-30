@@ -78,7 +78,7 @@ func (s *lostScene) write(namespace, name, mode, spec string) {
 	is := s.policies[covKey(namespace, name)]
 	is.Generation = was.Generation + 1
 	s.policies[covKey(namespace, name)] = is
-	s.c.wrote(covKey(namespace, name), is.Generation, s.snapshot(), was.selection, is.selection, nil, nil)
+	s.c.wrote(covKey(namespace, name), is.UID, is.Generation, s.snapshot(), was.selection, is.selection, nil, nil)
 }
 
 func (s *lostScene) policy(namespace, name, mode, spec string) {

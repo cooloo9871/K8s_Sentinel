@@ -235,6 +235,17 @@ func TestALookThatReadBeforeAWriteConcludesNothing(t *testing.T) {
 		t.Fatalf("reported %+v", events)
 	}
 	s.quiet(8, "written in Sentinel")
+	// Deleted and made again from outside under its name: another object,
+	// at its first generation, and looked at like any other.
+	s.write("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"frontend"}}}`)
+	again := s.policies["shop/web-allow"]
+	again.UID, again.Generation = "another", 1
+	s.policies["shop/web-allow"] = again
+	s.pod("shop", "Deployment/web", "web-b-1", "tier=frontend")
+	s.quiet(4, "selected")
+	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"none"}}}`)
+	s.quiet(2, "not yet half a minute")
+	want(t, "the new one, changed outside", s.look(), "critical shop/web-allow: Deployment shop/web 1 of 4")
 
 	s = webShop(t)
 	r := s.policies["shop/web-allow"]
