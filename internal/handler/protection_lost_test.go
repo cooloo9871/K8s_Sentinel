@@ -244,9 +244,9 @@ func TestWhatAPolicyNoLongerSelectsIsListed(t *testing.T) {
 	s.relabel("team-a", "web-v2")
 	s.relabel("team-b", "web-v2")
 	s.look(3)
+	// The policy of the cluster lost both at once, and says so in one event.
 	sameStrings(t, "reported", s.reported(), []string{
-		"every-web: team-a StatefulSet/web", "every-web: team-b StatefulSet/web",
-		"web-allow: team-a StatefulSet/web", "web-allow: team-b StatefulSet/web",
+		"every-web:  2 workloads", "web-allow: team-a StatefulSet/web", "web-allow: team-b StatefulSet/web",
 	})
 	sameStrings(t, "the whole cluster", s.standing(s.whole), []string{
 		"/every-web: StatefulSet team-a/web 2 of 2", "/every-web: StatefulSet team-b/web 2 of 2",
