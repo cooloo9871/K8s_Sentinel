@@ -202,7 +202,14 @@ func TestWhatAServerSaysCannotWriteLinesIntoTheLog(t *testing.T) {
 		s := newDirectoryServer(t)
 		s.ad.err = err
 		s.signIn("olga", adPassword)
-		logged := out.String()
+		// Not the lines about lost audit requests, which earlier tests left to
+		// be written some seconds later.
+		logged := ""
+		for _, line := range strings.SplitAfter(out.String(), "\n") {
+			if !strings.Contains(line, "; since Sentinel started: ") {
+				logged += line
+			}
+		}
 		// The request itself is a line of the log too.
 		if strings.Count(logged, "\n") != 2 || strings.Contains(logged, "\x1b") || len(logged) > 3000 {
 			t.Errorf("the log got %d lines and %d bytes:\n%.300s", strings.Count(logged, "\n"), len(logged), logged)
