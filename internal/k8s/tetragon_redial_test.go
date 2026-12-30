@@ -3,6 +3,7 @@ package k8s
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"sync"
 	"testing"
@@ -279,5 +280,62 @@ func TestAPeriodEndsWhenItsNodeIsGone(t *testing.T) {
 	}
 	if !open["w1"] || !open["w2"] || open["w3"] {
 		t.Errorf("open = %v, want w1 and w2 open and w3 ended", open)
+	}
+}
+
+// Every agent of a larger cluster replaced in the same moment: each new one is
+// dialled when it runs, once, and each node has its own period.
+func TestEveryAgentReplacedAtOnce(t *testing.T) {
+	const nodes = 100
+	port := agentPort(t)
+	var objs []runtime.Object
+	olds := make([]*standInAgent, nodes)
+	for i := range olds {
+		olds[i] = startStandIn(t, fmt.Sprintf("127.0.1.%d", i+1), port)
+		objs = append(objs, tetragonPod(fmt.Sprintf("tetragon-a%d", i), fmt.Sprintf("w%d", i), fmt.Sprintf("127.0.1.%d", i+1)))
+	}
+	s := streamStore(t, objs...)
+	pods := s.typed.CoreV1().Pods("sentinel-system")
+	ctx := context.Background()
+	for _, a := range olds {
+		a.waitStreams(t, 1, 5*time.Second)
+	}
+
+	news := make([]*standInAgent, nodes)
+	for i := range olds {
+		olds[i].server.Stop()
+		pods.Delete(ctx, fmt.Sprintf("tetragon-a%d", i), metav1.DeleteOptions{})
+		news[i] = startStandIn(t, fmt.Sprintf("127.0.2.%d", i+1), port)
+	}
+	replaced := time.Now()
+	for i := range news {
+		if _, err := pods.Create(ctx, tetragonPod(fmt.Sprintf("tetragon-b%d", i), fmt.Sprintf("w%d", i), fmt.Sprintf("127.0.2.%d", i+1)), metav1.CreateOptions{}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, a := range news {
+		a.waitStreams(t, 1, 3*time.Second)
+	}
+	t.Logf("%d new agents streamed from %s after they ran", nodes, time.Since(replaced).Round(time.Millisecond))
+	time.Sleep(300 * time.Millisecond)
+	for i, a := range news {
+		if n := len(a.streams()); n != 1 {
+			t.Errorf("the new agent of w%d was dialled %d times, want once", i, n)
+		}
+	}
+	perNode := map[string]int{}
+	for _, p := range s.UnrecordedPeriods() {
+		if p.To == nil {
+			t.Errorf("the period of %s has not ended", p.Node)
+		}
+		perNode[p.Node]++
+	}
+	if len(perNode) != nodes {
+		t.Errorf("%d nodes have a period, want %d", len(perNode), nodes)
+	}
+	for node, n := range perNode {
+		if n != 1 {
+			t.Errorf("%s has %d periods, want one", node, n)
+		}
 	}
 }
