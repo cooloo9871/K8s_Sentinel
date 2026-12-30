@@ -400,7 +400,7 @@ export function PolicyListPage() {
                           <div className="mt-1 flex flex-wrap items-center gap-1.5">
                             <Badge
                               variant={p.mode === 'Monitoring' ? 'default' : 'destructive'}
-                              className={`h-auto max-w-full whitespace-normal break-all text-left ${p.mode === 'Monitoring' ? 'bg-amber-500/15 text-amber-700' : ''}`}
+                              className={`h-auto max-w-full whitespace-normal break-words text-left ${p.mode === 'Monitoring' ? 'bg-amber-500/15 text-amber-700' : ''}`}
                               title={lostNames(p).join(', ')}
                             >
                               No longer selects {p.lost.length === 1 ? lostNames(p)[0] : `${p.lost.length} workloads`}
