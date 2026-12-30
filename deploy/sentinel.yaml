@@ -72,8 +72,8 @@ spec:
                     One repository (registry.example.com/team/app) or everything
                     under a path (registry.example.com/team/*); * alone is every
                     image. Lower case, without tag or digest. A name is read as
-                    a container runtime reads it: nginx is
-                    docker.io/library/nginx.
+                    a container runtime reads it: nginx is library/nginx of
+                    docker.io.
                   type: array
                   minItems: 1
                   maxItems: 64
