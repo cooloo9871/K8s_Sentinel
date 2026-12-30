@@ -67,6 +67,49 @@ checked**, never **not signed**.
 for its own policies, and a registry is asked about nothing else for it. It
 cannot enter a registry: the reason is shown, the link is not.
 
+## Installing and upgrading
+
+There is nothing to switch on and nothing more to install: no installer flag,
+no extra Deployment, no webhook, no image beside Sentinel's own. The check
+runs inside Sentinel, and the two kinds the policies are kept in come with
+`deploy/sentinel.yaml`, which every installer applies.
+
+| Upgrading from v0.100.0 or earlier with | What it takes |
+|---|---|
+| `deploy/install.sh` | Run it again from the new version's clone |
+| The installer Job | Delete the finished Job and apply `deploy/install-job.yaml` again |
+| The offline bundle | The three steps of [Offline install](install.md#offline-install) with the new release's bundle. Its image list has no new image, and `mirror-images.sh` nothing more to carry |
+| `kubectl apply -f deploy/sentinel.yaml` | Apply the new file, with [your edits](install.md#vulnerability-scanning) carried into it |
+| The image alone (`kubectl set image`) | Sentinel runs as before. The Signed Images rule says the file has to be applied, and nothing else is affected |
+
+Going back to v0.100.0 needs nothing. It does not read the two kinds; the
+policies stay in the cluster and are there again after the next upgrade.
+
+The Pod's requests and limits are unchanged: no more than 20000 answers are
+kept for the Images page, the oldest dropped first.
+
+## A cluster without a way out
+
+Sentinel asks the registry an image comes from, and nothing else: no
+transparency log, no certificate authority, no service of Sigstore's.
+
+| The image is in | Result |
+|---|---|
+| A registry inside your network, entered under **Vulnerabilities → Registries** | Checked, as anywhere |
+| A registry inside your network, not entered | Could not be checked. The reason names the registry, and the Images page links to where it is entered |
+| A public registry the cluster cannot reach | Could not be checked, with the reason (a timeout, a refused connection). It is never "not signed" |
+| A public registry reached through a proxy | Checked. Sentinel takes `HTTPS_PROXY` and `NO_PROXY` from its environment |
+
+A registry that mirrors public images holds their signatures only if they
+were copied with them (`cosign copy`, or a copy of the whole repository with
+its `sha256-….sig` tags and referrers). An image whose signature was left
+behind reads "not signed" there, because the registry Sentinel asked has
+none.
+
+The requests come from the Sentinel Pod, not from the nodes: a mirror
+configured in the container runtime is not used, and the registry has to be
+reachable from the Pod under the name the image is written with.
+
 ## What "signed" means
 
 That the image's registry holds a signature, made with `cosign sign --key`,
@@ -189,3 +232,10 @@ the token service the registry names, as a container runtime's does.
 
 **To have the images of an internal registry checked, enter it under
 Registries**, also when it needs no login.
+
+The form there is the one of [registry scanning](features.md#registry-scanning): the
+**URL** is the registry's host as the images name it, with `https://` (or
+`http://` for a registry without TLS), and the **Filters** say which of its
+images are scanned for vulnerabilities, which is a separate matter. Signatures
+are checked for every image of the registry a policy covers, whatever the
+filters are.
