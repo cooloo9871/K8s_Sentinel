@@ -103,6 +103,7 @@ func TestLostEventsOfOneLookAreToldApart(t *testing.T) {
 		e.Pod, e.Lost.Count = "2 workloads", 2
 		s.Add(e)
 	}
+	s.WaitForFlush()
 	ids := map[string]bool{}
 	for _, e := range s.List() {
 		ids[e.ID] = true
