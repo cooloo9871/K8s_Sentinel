@@ -187,8 +187,8 @@ oldest first, a flood of fakes pushed the real ones out. So:
 
 ## When the audit log does not arrive
 
-**Event Sources** has the audit log as a source on every cluster, under **Audit
-log**, and says which of four things is the case:
+**Event Sources** has the audit log as a source on every cluster, under **API
+Server**, and says which of four things is the case:
 
 | State | Meaning |
 |---|---|
@@ -207,9 +207,9 @@ log**, and says which of four things is the case:
 - **Where audit forwarders deliver the log** (OpenShift) the **API server** card is shown only while batches arrive at the webhook. Posts that are refused add no card and no red
 
 The Dashboard's **Event Sources** card counts the audit log as one of the
-cluster's sources: red, with **Audit log refused** or **Audit log stopped**,
-in those two states, and not counted as delivering, in grey with **No audit
-log**, when nothing is received.
+cluster's sources: red, with **API Server refused** or **API Server stopped**,
+in those two states, and not counted as delivering, in grey with **No API
+server events**, when nothing is received.
 
 Two logs say the same as **Refused**. Sentinel's own, at most one line a
 minute:
@@ -273,7 +273,7 @@ because the version before takes a URL that ends in a token as well:
 2. **Put the token at the end of the URL** in `/etc/kubernetes/audit-webhook.yaml` on every control-plane node and [restart each API server](#restarting-the-api-server). The old version goes on recording
 3. **Upgrade Sentinel.** It reads the Secret, which the installers keep as it is, and the batches already carry its token
 
-Then **Event Sources** shows **Receiving** under **Audit log**. Upgraded first,
+Then **Event Sources** shows **Receiving** under **API Server**. Upgraded first,
 it shows **Refused** and the Dashboard's Event Sources card is red until steps
 1 and 2 are done (step 1 only if the installer has not made the Secret
 already); what the API server sent in between is not recorded.
@@ -308,9 +308,9 @@ kubectl apply -f deploy/audit-forwarder.yaml
 - **What it installs.** A DaemonSet, `sentinel-audit-forwarder`, on the control-plane nodes in `sentinel-system`. Each pod follows `/var/log/kube-apiserver/audit.log` and `/var/log/openshift-apiserver/audit.log`, the second for the resources that are OpenShift's own, a `Route` for one
 - **What leaves the node.** Only the requests an admission policy refused or warned about. The rest of the log, which is nearly all of it, is read and dropped where it is
 - **How it reaches Sentinel.** Over the port Sentinel's flow agents use, which takes a caller only with the certificate Sentinel issues them. The token above plays no part: the forwarders work with or without the Secret
-- **What Event Sources shows.** A card for each node's forwarder under **Audit log**. The **API server** card of the webhook is not there beside them, since nothing is meant to post to it; it appears only while batches with the token arrive there
+- **What Event Sources shows.** A card for each node's forwarder under **API Server**. The **API server** card of the webhook is not there beside them, since nothing is meant to post to it; it appears only while batches with the token arrive there
 - **What it needs.** Root, to read a file only root may read, and on a node with SELinux the unconfined type. It has no capabilities, cannot gain any, and mounts the two log directories read only
-- **What it does not catch.** A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can; what it had to give up beyond that is counted, and **Event Sources** shows the count on that node's card under **Audit log**. A forwarder that starts again goes on from where it had read to, which Sentinel keeps for each node: requests refused while it was not running are still in the log and are passed on. They are missed only when the log was rotated in that time (what is in the rotated file is not read), or when Sentinel has no record of the node, as on a first install or after Sentinel's own data was lost: then the forwarder starts at the end of the log. A forwarder that has not reported for 90 seconds is shown as **Not Reporting**
+- **What it does not catch.** A forwarder that cannot reach Sentinel keeps the newest 5000 events and sends them when it can; what it had to give up beyond that is counted, and **Event Sources** shows the count on that node's card under **API Server**. A forwarder that starts again goes on from where it had read to, which Sentinel keeps for each node: requests refused while it was not running are still in the log and are passed on. They are missed only when the log was rotated in that time (what is in the rotated file is not read), or when Sentinel has no record of the node, as on a first install or after Sentinel's own data was lost: then the forwarder starts at the end of the log. A forwarder that has not reported for 90 seconds is shown as **Not Reporting**
 
 The audit profile is left as the cluster has it. `Default` records what is needed.
 

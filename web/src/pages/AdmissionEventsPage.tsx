@@ -1,5 +1,7 @@
-import { Fragment, useState } from 'react'
+import { Fragment, useEffect, useState } from 'react'
+import { Link } from 'react-router-dom'
 import { useAdmissionEvents } from '../layout/AdmissionEventsProvider'
+import { useAuth } from '../layout/AuthContext'
 import { Card, CardContent } from '@/components/ui/card'
 import {
   Table, TableHeader, TableBody, TableRow, TableHead, TableCell,
@@ -11,6 +13,8 @@ import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { RelativeTime } from '../components/RelativeTime'
 import { LostEvents } from '../components/LostEvents'
 import { formatTWTime } from '../utils/time'
+import { auditLogMissing, type AuditSource } from '../utils/ingestion'
+import { withBase } from '../utils/base'
 import { IconChevronDown, IconChevronRight } from '@tabler/icons-react'
 
 export function AdmissionEventsPage() {
@@ -22,6 +26,27 @@ export function AdmissionEventsPage() {
   const [severities, setSeverities] = useState<string[]>([])
   const [sources, setSources] = useState<string[]>(['audit'])
   const [expanded, setExpanded] = useState<Set<string>>(new Set())
+
+  // With nothing to list, whether the audit log is arriving is on Event
+  // Sources. An account limited to namespaces has no such page and is not
+  // told: the server would refuse it the answer.
+  const { limited } = useAuth()
+  const none = events.length === 0
+  const [auditMissing, setAuditMissing] = useState(false)
+  useEffect(() => {
+    setAuditMissing(false)
+    if (!none || limited) return
+    let left = false
+    const read = () => fetch(withBase('/api/ingestion/health'))
+      .then(r => (r.ok ? r.json() : Promise.reject()))
+      .then((d: { sources?: (AuditSource & { kind: string })[] }) => {
+        if (!left) setAuditMissing(auditLogMissing((d.sources ?? []).filter(s => s.kind === 'audit' || s.kind === 'audit-webhook')))
+      })
+      .catch(() => {})
+    read()
+    const timer = setInterval(read, 30_000)
+    return () => { left = true; clearInterval(timer) }
+  }, [none, limited])
 
   // Offer only the namespaces the chosen sources actually have events in.
   const sourceVisible = events.filter(e => matchesFilter(sources, e.source))
@@ -89,7 +114,7 @@ export function AdmissionEventsPage() {
             // any meaning, so the namespace choice is cleared with it.
             onChange: v => { setSources(v); setNamespaceFilter([]) },
             options: [
-              { key: 'audit', label: 'Audit log' },
+              { key: 'audit', label: 'API Server' },
               { key: 'k8s-event', label: 'K8s event' },
             ],
           },
@@ -114,15 +139,10 @@ export function AdmissionEventsPage() {
         <CardContent className="p-0">
           {filtered.length === 0 ? (
             <div className="py-10 text-center text-sm text-muted-foreground flex flex-col items-center gap-2">
-              {events.length === 0 ? (
+              {none ? (
                 <>
-                  <p>No admission violation events yet.</p>
-                  <p className="text-xs max-w-lg">
-                    To see violations here, configure the Kubernetes audit webhook to send events to K8s Sentinel:
-                  </p>
-                  <code className="text-xs bg-muted px-2 py-1 rounded font-mono">
-                    POST /api/admission-events/webhook
-                  </code>
+                  <p>No admission events yet</p>
+                  {auditMissing && <Link to="/cluster/tetragon" className="underline underline-offset-2">Event Sources</Link>}
                 </>
               ) : (
                 <p>No events match the current filters.</p>
@@ -160,7 +180,7 @@ export function AdmissionEventsPage() {
                         }
                       </TableCell>
                       <TableCell className="text-sm">
-                        {e.source === 'audit' ? 'audit log' : 'k8s event'}
+                        {e.source === 'audit' ? 'API Server' : 'K8s event'}
                       </TableCell>
                       <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
                       <TableCell className="text-sm">
