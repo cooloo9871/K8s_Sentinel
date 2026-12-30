@@ -183,7 +183,8 @@ func TestProtectionLostByANewVersionWithOtherLabels(t *testing.T) {
 func TestProtectionLostEventSaysWhatWasLost(t *testing.T) {
 	s := webShop(t)
 	s.policy("shop", "web-allow", "Monitoring", `{"podSelector":{"matchLabels":{"tier":"web"},"matchExpressions":[{"key":"app","operator":"In","values":["web","api"]}]},"containerSelector":{"matchExpressions":[{"key":"name","operator":"In","values":["app"]}]}}`)
-	s.pod("shop", "Deployment/web", "web-b-1", "app=web,tier=frontend", "app", "sidecar")
+	// What the ReplicaSet gave the pod is not what somebody would look for.
+	s.pod("shop", "Deployment/web", "web-b-1", "app=web,tier=frontend,pod-template-hash=5d4f8c7b9", "app", "sidecar")
 	s.look()
 	s.look()
 	s.now = s.now.Add(15 * time.Second)
@@ -614,6 +615,23 @@ func TestALookupThatIsNotAnsweredForgetsNothing(t *testing.T) {
 	}
 	if got := s.remembers("shop/web-allow"); len(got) != 3 {
 		t.Errorf("remembers %v, want all three", got)
+	}
+}
+
+// A label a controller gives its pods is among what the pods carry when the
+// policy asks for it.
+func TestTheEventNamesAControllersLabelThePolicyAsksFor(t *testing.T) {
+	s := newLostScene(t)
+	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"pod-template-hash":"5d4f8c7b9"}}}`)
+	s.pod("shop", "Deployment/web", "web-1", "app=web,pod-template-hash=5d4f8c7b9")
+	s.quiet(2, "selected")
+	s.pod("shop", "Deployment/web", "web-1", "app=web,pod-template-hash=77f9d6c5b4")
+	s.look()
+	s.look()
+	s.now = s.now.Add(15 * time.Second)
+	events := s.c.look(s.now, s.snapshot(), []PolicyRecord{s.policies["shop/web-allow"]}, nil)
+	if len(events) != 1 || events[0].Lost.PodLabels != "app=web, pod-template-hash=77f9d6c5b4" {
+		t.Fatalf("events = %+v", events)
 	}
 }
 

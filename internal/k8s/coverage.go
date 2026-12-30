@@ -586,6 +586,14 @@ func (c *coverage) isThere(now time.Time, snap *podSnapshot, w string, exists fu
 	return true
 }
 
+// controllerLabels are the labels a controller gives each of its pods.
+var controllerLabels = map[string]bool{
+	"pod-template-hash": true, "controller-revision-hash": true, "pod-template-generation": true,
+	"statefulset.kubernetes.io/pod-name": true, "apps.kubernetes.io/pod-index": true,
+	"batch.kubernetes.io/controller-uid": true, "batch.kubernetes.io/job-name": true,
+	"controller-uid": true, "job-name": true,
+}
+
 // lostEvent is the security event of a loss.
 func lostEvent(now time.Time, r *PolicyRecord, workload string, t *covTally, since time.Time) TetragonEvent {
 	namespace, kind, name := splitWorkloadKey(workload)
@@ -598,6 +606,11 @@ func lostEvent(now time.Time, r *PolicyRecord, workload string, t *covTally, sin
 	if pod := t.outside; pod != nil {
 		labels := make([]string, 0, len(pod.Labels))
 		for k, v := range pod.Labels {
+			// What its controller gave it says nothing of why, unless the
+			// policy asks for it.
+			if controllerLabels[k] && !strings.Contains(d.Selector, k) {
+				continue
+			}
 			labels = append(labels, k+"="+v)
 		}
 		sort.Strings(labels)
