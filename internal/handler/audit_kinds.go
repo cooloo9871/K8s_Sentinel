@@ -161,6 +161,7 @@ var auditKinds = map[string]audit.Schema{
 	// k8s.Quarantined
 	kindPod: {
 		"label": {Class: plain}, "quarantinedBy": {Class: plain}, "quarantinedAt": {Class: plain}, "policy": {Class: plain},
+		"podTemplateHash": {Class: plain}, "kept": {Class: plain}, "keptFrom": {Class: plain}, "notKept": {Class: plain},
 	},
 	kindSession: userFields,
 	kindUser:    userFields,

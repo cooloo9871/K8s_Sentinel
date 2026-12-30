@@ -5,14 +5,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"log"
+	"net"
 	"path"
 	"strings"
 	"sync"
 	"time"
 
 	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
+	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/watch"
 )
 
 // podEndpoint is a running pod reachable over gRPC: its name for logging, its
@@ -22,6 +26,9 @@ type podEndpoint struct {
 	Name string
 	IP   string
 	Node string // the node this agent runs on; the ingestion-health key
+	// When the pod was made, by the API server's clock: the same for as long
+	// as the pod is.
+	Created time.Time
 }
 
 // tetragonGRPCPort is where the Tetragon agent's gRPC server listens. The
@@ -107,84 +114,250 @@ func (e TetragonEvent) HookKind() string {
 	return ""
 }
 
+// agentRelistEvery is how often the agents are listed, whatever the watch on
+// them says: it is what finds them when the watch is refused or has broken.
+var agentRelistEvery = 30 * time.Second
+
+// redialAfter is how long each dial of an agent waits for the one before it. A
+// stream that ends is dialled again at once: an agent that restarted in place
+// is sending events from the moment it listens. A second apart for the half
+// minute an agent may take to load its programs before it listens, since
+// nothing says when it does: its pod is running all the while and has no
+// readiness probe. One that keeps failing is dialled every ten seconds, as it
+// always was.
+var redialAfter = func() []time.Duration {
+	after := []time.Duration{0, 500 * time.Millisecond}
+	for range 30 {
+		after = append(after, time.Second)
+	}
+	return append(after, 2*time.Second, 5*time.Second, 10*time.Second)
+}()
+
+// agentKeepalive is how a connection to an agent that has died without being
+// closed is found out: a node that lost power, a network that dropped the
+// connection. Sentinel only reads on it, so nothing else would say so until
+// the kernel's own two hours were over, and the node went unrecorded and was
+// shown as connected all that time.
+//
+// The kernel asks first: after ten seconds without a packet, every five
+// seconds, and gives the connection up when nothing has answered for twenty
+// (gRPC sets that last limit, to its own Timeout). The other end's kernel
+// answers, so no agent can take it amiss, and one that is only quiet answers
+// for ever.
+//
+// gRPC's own ping asks the agent's process, and finds one that is stopped
+// while its kernel answers. It may not be sent often: Tetragon starts its gRPC
+// server with no keepalive policy (cmd/tetragon/main.go, v1.2 to v1.8), which
+// in gRPC is "no ping within five minutes of the last", and a third ping that
+// is too early closes the connection as too_many_pings. That would end the
+// stream of every quiet agent. So: every five and a half minutes.
+var (
+	agentKeepalive    = keepalive.ClientParameters{Time: 5*time.Minute + 30*time.Second, Timeout: 20 * time.Second}
+	agentTCPKeepalive = net.KeepAliveConfig{Enable: true, Idle: 10 * time.Second, Interval: 5 * time.Second, Count: 3}
+)
+
+// agentDialOptions are for the connections the agents' events are read on.
+func agentDialOptions() []grpc.DialOption {
+	return []grpc.DialOption{
+		grpc.WithKeepaliveParams(agentKeepalive),
+		grpc.WithContextDialer(func(ctx context.Context, addr string) (net.Conn, error) {
+			return (&net.Dialer{KeepAliveConfig: agentTCPKeepalive}).DialContext(ctx, "tcp", addr)
+		}),
+	}
+}
+
+// agentStream is the stream kept open to one agent.
+type agentStream struct {
+	cancel context.CancelFunc
+	// Its pod has changed: it is dialled now, and on the schedule from its
+	// start. An agent started again in place keeps its pod and its address.
+	kick chan struct{}
+}
+
 // StreamTetragonEvents streams events from ALL Tetragon pods concurrently over
 // their gRPC APIs. In a multi-node cluster each pod only sees its own node's
 // events, so every one is connected to for complete cluster coverage.
 func (s *Store) StreamTetragonEvents(ctx context.Context, out chan<- TetragonEvent) error {
+	return s.streamTetragonEvents(ctx, out, nil)
+}
+
+// streamTetragonEvents is StreamTetragonEvents, for the streams whose events
+// are stored too: periods is given the times a node has none of those.
+// Behavior Discovery and a page that follows the events live have streams of
+// their own, and what those miss is missing from no list.
+func (s *Store) streamTetragonEvents(ctx context.Context, out chan<- TetragonEvent, periods *unrecordedPeriods) error {
 	if s.typed == nil {
 		return fmt.Errorf("kubernetes clients not initialised")
 	}
 
 	pods, err := s.findAllTetragonPods(ctx)
 	if err != nil {
+		periods.looking()
+		s.closeGoneNodes(ctx, periods, nil)
 		return err
 	}
+	// Sentinel was not looking until now. An agent among these that cannot be
+	// read has not been since its pod was made, or since Sentinel stopped.
+	for _, p := range pods {
+		periods.found(p.Node, p.Created)
+	}
+	periods.looking()
 
-	// Each agent has its own stream and its own reconnect loop, and the agents
-	// are listed again every half minute. Ending every stream when one ended
-	// meant a single agent that could not be dialled tore the healthy ones down
-	// every ten seconds, and a node that joined later was not connected to until
-	// some other stream happened to break.
-	running := map[podEndpoint]context.CancelFunc{}
+	// Each agent has its own stream and its own reconnect loop. Ending every
+	// stream when one ended meant a single agent that could not be dialled tore
+	// the healthy ones down every ten seconds.
+	//
+	// The agents are watched, and dialled when they run: a restarted agent is a
+	// new pod with a new address, and listing them every half minute left what
+	// it stopped in that time in no list. They are still listed, for a watch
+	// that is refused or has broken.
+	agents := make(map[string]podEndpoint, len(pods)) // by pod name
+	for _, p := range pods {
+		agents[p.Name] = p
+	}
+	changes := make(chan watch.Event)
+	go s.watchTetragonPods(ctx, changes)
+
+	running := map[podEndpoint]agentStream{}
 	var wg sync.WaitGroup
 	defer wg.Wait()
 	defer func() {
-		for _, cancel := range running {
-			cancel()
+		for _, st := range running {
+			st.cancel()
 		}
 	}()
-	relist := time.NewTicker(30 * time.Second)
+	relist := time.NewTicker(agentRelistEvery)
 	defer relist.Stop()
 	for {
-		alive := make(map[podEndpoint]bool, len(pods))
-		for _, p := range pods {
+		alive := make(map[podEndpoint]bool, len(agents))
+		for _, p := range agents {
 			alive[p] = true
 			if _, ok := running[p]; ok {
 				continue
 			}
+			// One that was not there before: not read from now, until its
+			// stream opens.
+			periods.found(p.Node, time.Time{})
 			podCtx, cancel := context.WithCancel(ctx)
-			running[p] = cancel
+			st := agentStream{cancel: cancel, kick: make(chan struct{}, 1)}
+			running[p] = st
 			wg.Add(1)
 			go func(p podEndpoint) {
 				defer wg.Done()
-				s.streamFromPodUntilDone(podCtx, p, out, &wg)
+				s.streamFromPodUntilDone(ctx, podCtx, p, st.kick, periods, out, &wg)
 			}(p)
 		}
-		for p, cancel := range running {
+		for p, st := range running {
 			if !alive[p] {
-				cancel()
+				st.cancel()
 				delete(running, p)
 			}
 		}
 		select {
 		case <-ctx.Done():
 			return nil
+		case ev := <-changes:
+			pod, ok := ev.Object.(*corev1.Pod)
+			if !ok {
+				continue
+			}
+			p, dialable := agentEndpoint(pod)
+			if ev.Type == watch.Deleted || !dialable {
+				delete(agents, pod.Name)
+				continue
+			}
+			agents[pod.Name] = p
+			// A container that restarted keeps its pod and its address.
+			if st, ok := running[p]; ok {
+				select {
+				case st.kick <- struct{}{}:
+				default:
+				}
+			}
 		case <-relist.C:
-		}
-		// A list that fails keeps the streams there are.
-		if next, err := s.findAllTetragonPods(ctx); err == nil {
-			pods = next
+			// A list that fails keeps the streams there are.
+			if next, err := s.findAllTetragonPods(ctx); err == nil {
+				agents = make(map[string]podEndpoint, len(next))
+				for _, p := range next {
+					agents[p.Name] = p
+				}
+			}
+			s.closeGoneNodes(ctx, periods, agents)
 		}
 	}
 }
 
-// streamFromPodUntilDone keeps one agent's stream open, dialling again ten
-// seconds after it ends, until the context is cancelled.
-func (s *Store) streamFromPodUntilDone(ctx context.Context, p podEndpoint, out chan<- TetragonEvent, placing *sync.WaitGroup) {
+// watchTetragonPods sends every change to an agent's pod, until ctx ends. A
+// watch that ends is opened again, and begins with the pods there are.
+func (s *Store) watchTetragonPods(ctx context.Context, changes chan<- watch.Event) {
 	for {
-		if err := s.streamFromPod(ctx, p, out, placing); err != nil && ctx.Err() == nil {
-			log.Printf("tetragon-stream: pod %s: %v", p.Name, err)
+		pause := 10 * time.Second
+		sel, _ := s.tetragonSelector.Load().(string)
+		w, err := s.typed.CoreV1().Pods(tetragonNamespace()).Watch(ctx, metav1.ListOptions{LabelSelector: sel})
+		if err == nil {
+			pause = time.Second
+			for ev := range w.ResultChan() {
+				select {
+				case changes <- ev:
+				case <-ctx.Done():
+					w.Stop()
+					return
+				}
+			}
+			w.Stop()
 		}
 		select {
 		case <-ctx.Done():
 			return
-		case <-time.After(10 * time.Second):
+		case <-time.After(pause):
 		}
 	}
 }
 
-func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, out chan<- TetragonEvent, placing *sync.WaitGroup) error {
-	conn, err := dialGRPC("TETRAGON_GRPC", pod.IP+":"+tetragonGRPCPort())
+// streamLife is what a stream to an agent went through: when it opened, if it
+// did, and when its last message came, if any did.
+type streamLife struct {
+	opened, heard time.Time
+}
+
+// streamFromPodUntilDone keeps one agent's stream open, dialling again on the
+// schedule of redialAfter when it ends, until ctx is cancelled: the agent's pod
+// is gone, or, with all the streams, Sentinel is stopping.
+func (s *Store) streamFromPodUntilDone(all, ctx context.Context, p podEndpoint, kick <-chan struct{}, periods *unrecordedPeriods, out chan<- TetragonEvent, placing *sync.WaitGroup) {
+	stream := p.Name + "/" + p.IP
+	for try := 0; ; {
+		var life streamLife
+		if err := s.streamFromPod(ctx, p, stream, periods, &life, out, placing); err != nil && ctx.Err() == nil {
+			log.Printf("tetragon-stream: pod %s: %v", p.Name, err)
+		}
+		// Sentinel stopping is not a period yet: what it was streaming from is
+		// written down as it is, for the Sentinel that starts next.
+		if all.Err() != nil {
+			return
+		}
+		try++
+		if !life.opened.IsZero() {
+			if time.Since(life.opened) >= streamLasted {
+				try = 0
+			}
+			if periods.ended(p.Node, stream, life.heard) && ctx.Err() != nil {
+				s.ingestion.MarkTetragonClosed(p.Node)
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-kick:
+			// Its container was started again, perhaps: it will listen in a
+			// moment, which is what the start of the schedule is for.
+			try = 0
+		case <-time.After(redialAfter[min(try, len(redialAfter)-1)]):
+		}
+	}
+}
+
+func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, name string, periods *unrecordedPeriods, life *streamLife, out chan<- TetragonEvent, placing *sync.WaitGroup) error {
+	conn, err := dialGRPC("TETRAGON_GRPC", pod.IP+":"+tetragonGRPCPort(), agentDialOptions()...)
 	if err != nil {
 		if ctx.Err() == nil { // not a mark for our own cancellation
 			s.ingestion.MarkTetragonError(pod.Node, err)
@@ -203,6 +376,7 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, out chan<- T
 	// The stream is open; from here the agent is genuinely reachable, which
 	// pod readiness alone never told us.
 	s.ingestion.MarkTetragonConnected(pod.Node)
+	life.opened = periods.opened(pod.Node, name)
 	// Whatever started while nothing was listening is in no event, only in
 	// the agent's cache.
 	s.lineage.askSeed(pod)
@@ -219,6 +393,7 @@ func (s *Store) streamFromPod(ctx context.Context, pod podEndpoint, out chan<- T
 		// A received message means the stream is live and delivering, the
 		// heartbeat that distinguishes a quiet cluster from a broken one.
 		s.ingestion.MarkTetragonEvent(pod.Node)
+		life.heard = time.Now()
 		proc, parent, exited := eventProcesses(resp)
 		if exited {
 			s.lineage.exited(proc, parent, time.Now())
@@ -440,6 +615,20 @@ func (s *Store) MarkOwnLog(records []PolicyRecord) {
 	}
 }
 
+// agentEndpoint is where an agent's pod is dialled, and whether it can be:
+// only a running pod with an address. A pending one has none and would fail
+// the connection on every reconnect.
+func agentEndpoint(p *corev1.Pod) (podEndpoint, bool) {
+	if p.Status.Phase != corev1.PodRunning || p.Status.PodIP == "" {
+		return podEndpoint{}, false
+	}
+	node := p.Spec.NodeName
+	if node == "" {
+		node = p.Name // fall back so the key is never empty
+	}
+	return podEndpoint{Name: p.Name, IP: p.Status.PodIP, Node: node, Created: p.CreationTimestamp.UTC()}, true
+}
+
 func (s *Store) findAllTetragonPods(ctx context.Context) ([]podEndpoint, error) {
 	for _, sel := range []string{"app.kubernetes.io/name=tetragon", "app=tetragon"} {
 		list, err := s.typed.CoreV1().Pods(tetragonNamespace()).List(ctx, metav1.ListOptions{
@@ -449,20 +638,14 @@ func (s *Store) findAllTetragonPods(ctx context.Context) ([]podEndpoint, error) 
 		if err != nil {
 			continue
 		}
-		// Only running pods with an assigned IP can be dialled; a pending or
-		// terminating one has none and would fail the connection on every
-		// reconnect.
 		var pods []podEndpoint
 		for _, p := range list.Items {
-			if p.Status.Phase == corev1.PodRunning && p.Status.PodIP != "" {
-				node := p.Spec.NodeName
-				if node == "" {
-					node = p.Name // fall back so the key is never empty
-				}
-				pods = append(pods, podEndpoint{Name: p.Name, IP: p.Status.PodIP, Node: node})
+			if e, ok := agentEndpoint(&p); ok {
+				pods = append(pods, e)
 			}
 		}
 		if len(pods) > 0 {
+			s.tetragonSelector.Store(sel)
 			return pods, nil
 		}
 	}

@@ -5,6 +5,7 @@ import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { formatCount, formatTWTime } from '../utils/time'
 import { API_SERVER, isLosing, isNotDetected, missingNodesMessage, type RelayNodes } from '../utils/ingestion'
+import { periodText, type Unrecorded } from '../utils/unrecorded'
 import { vulnApi, type VulnOverview } from '../api/client'
 import { scannerState } from '../utils/vulnerabilities'
 import { withBase } from '../utils/base'
@@ -24,6 +25,7 @@ interface TetragonAgent {
   ingestLastError?: string
   ingestLost?: number
   ingestLastLostAt?: string
+  unrecorded?: Unrecorded
 }
 
 // The pod is Ready but Sentinel's gRPC stream to it is not connected — the
@@ -63,7 +65,7 @@ function StatusBadge({ agent }: { agent: TetragonAgent }) {
     return <Badge className="bg-amber-500/15 text-amber-700 font-medium">Not Ready</Badge>
   }
   if (streamDown(agent)) {
-    return <Badge variant="destructive" className="font-medium">Stream Down</Badge>
+    return <Badge className="bg-amber-500/15 text-amber-700 font-medium">Reconnecting</Badge>
   }
   if (isLosing(agent.ingestLastLostAt)) {
     return <Badge className="bg-amber-500/15 text-amber-700 font-medium">Losing Events</Badge>
@@ -221,7 +223,7 @@ export function TetragonStatusPage() {
           {agents
             .sort((a, b) => a.nodeName.localeCompare(b.nodeName))
             .map(agent => (
-              <Card key={agent.podName} className={!agent.ready || streamDown(agent) ? 'border-destructive/40 bg-destructive/5' : ''}>
+              <Card key={agent.podName} className={!agent.ready ? 'border-destructive/40 bg-destructive/5' : ''}>
                 <CardHeader className="border-b pb-3">
                   <div className="flex items-center justify-between">
                     <CardTitle className="text-sm font-semibold truncate" title={agent.nodeName}>
@@ -248,11 +250,11 @@ export function TetragonStatusPage() {
                     <span className={
                       !agent.ingestObserved ? 'text-muted-foreground'
                         : agent.ingestConnected ? 'text-green-700 font-medium'
-                        : 'text-destructive font-medium'
+                        : 'text-amber-600 font-medium'
                     }>
                       {!agent.ingestObserved ? 'Not measured'
                         : agent.ingestConnected ? 'Connected'
-                        : 'Stream down'}
+                        : 'Reconnecting'}
                     </span>
                   </div>
                   {agent.ingestObserved && (
@@ -272,6 +274,14 @@ export function TetragonStatusPage() {
                     <div className="flex justify-between">
                       <span className="text-muted-foreground">Started</span>
                       <span>{formatTWTime(agent.startedAt)}</span>
+                    </div>
+                  )}
+                  {agent.unrecorded && (
+                    <div className="flex justify-between">
+                      <span className="text-muted-foreground">Not recorded</span>
+                      <span className={agent.unrecorded.to ? '' : 'text-amber-600 font-medium'}>
+                        {periodText(agent.unrecorded.from, agent.unrecorded.to)}
+                      </span>
                     </div>
                   )}
                   {agent.message && (
