@@ -198,3 +198,52 @@ func TestTheTracingPreviewKeepsALimitedAccountToItsNamespaces(t *testing.T) {
 		t.Errorf("own namespace: %d pods, want 3", got.Total)
 	}
 }
+
+// What a list left open asks for: the numbers alone, by policy, and for a
+// limited account only those of its own namespaces.
+func TestThePolicyListAnswersWithTheNumbersAlone(t *testing.T) {
+	h, whole, limited := podsScene(t)
+	ask := func(c *http.Cookie) (map[string]int, string) {
+		t.Helper()
+		w := do(h, c, http.MethodGet, "/api/policies?only=pods", "")
+		if w.Code != http.StatusOK {
+			t.Fatalf("numbers = %d %s", w.Code, w.Body)
+		}
+		var answer struct {
+			Age    *int64         `json:"age"`
+			Counts []k8s.PodCount `json:"counts"`
+		}
+		if err := json.Unmarshal(w.Body.Bytes(), &answer); err != nil {
+			t.Fatalf("%v: %s", err, w.Body)
+		}
+		if answer.Age == nil || *answer.Age < 0 || *answer.Age > 60_000 {
+			t.Errorf("the answer does not say how old it is: %s", w.Body)
+		}
+		got := map[string]int{}
+		for _, c := range answer.Counts {
+			got[c.Scope+" "+c.Namespace+"/"+c.Name] = *c.Pods
+		}
+		return got, w.Body.String()
+	}
+	got, body := ask(whole)
+	want := map[string]int{"namespaced team-a/web-allow": 2, "namespaced team-b/web-allow": 3, "cluster /every-web": 5}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("numbers = %v, want %v", got, want)
+	}
+	if strings.Contains(body, "rawYaml") || strings.Contains(body, "createdBy") {
+		t.Errorf("more than the numbers: %s", body)
+	}
+	// The same answer, cut down: worked out once, whoever asks.
+	got, body = ask(limited)
+	if want := map[string]int{"namespaced team-a/web-allow": 2}; !reflect.DeepEqual(got, want) {
+		t.Errorf("numbers of an account of team-a = %v, want %v", got, want)
+	}
+	for _, other := range []string{"team-b", "every-web", "secret"} {
+		if strings.Contains(body, other) {
+			t.Errorf("the numbers of an account of team-a say %q: %s", other, body)
+		}
+	}
+	if got, _ = ask(whole); len(got) != 3 {
+		t.Errorf("after a limited account asked, the whole cluster gets %v", got)
+	}
+}

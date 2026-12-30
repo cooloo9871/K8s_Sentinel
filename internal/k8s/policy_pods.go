@@ -391,6 +391,8 @@ type podsCache struct {
 	snap   *podSnapshot
 	err    error
 	expiry time.Time
+
+	counts countsCache
 }
 
 // pods is every pod of the cluster, read at most every podSnapshotTTL. A
@@ -400,10 +402,7 @@ func (s *Store) pods(ctx context.Context) (*podSnapshot, error) {
 	if s.typed == nil {
 		return nil, fmt.Errorf("kubernetes client not initialised")
 	}
-	now := time.Now
-	if s.podsNow != nil {
-		now = s.podsNow
-	}
+	now := s.podsClock()
 	c := &s.podsRead
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -417,6 +416,60 @@ func (s *Store) pods(ctx context.Context) (*podSnapshot, error) {
 	c.snap, c.err = s.readPods(loadCtx)
 	c.expiry = now().Add(podSnapshotTTL)
 	return c.snap, c.err
+}
+
+func (s *Store) podsClock() func() time.Time {
+	if s.podsNow != nil {
+		return s.podsNow
+	}
+	return time.Now
+}
+
+// PodCount is how many pods one policy selects now, and nothing else of the
+// policy: what a list that is left open asks for again and again.
+type PodCount struct {
+	Scope     string `json:"scope"`
+	Namespace string `json:"namespace,omitempty"`
+	Name      string `json:"name"`
+	Pods      *int   `json:"pods,omitempty"`
+}
+
+// countsCache is the numbers worked out from one reading of the pods.
+type countsCache struct {
+	mu     sync.Mutex
+	of     *podSnapshot
+	counts []PodCount
+	read   time.Time
+}
+
+// PodCounts is that number for every policy, and how long ago the policies
+// were read for it. It is worked out once for each reading of the pods,
+// however many ask: an open list costs the cluster nothing of its own. The
+// age is for the one who asks to tell an answer from before a change of a
+// policy it has since read.
+func (s *Store) PodCounts(ctx context.Context) ([]PodCount, time.Duration, error) {
+	snap, err := s.pods(ctx)
+	if err != nil {
+		return nil, 0, err
+	}
+	now := s.podsClock()
+	c := &s.podsRead.counts
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.of != snap {
+		read := now()
+		records, err := s.List(ctx)
+		if err != nil {
+			return nil, 0, err
+		}
+		snap.mark(records)
+		counts := make([]PodCount, len(records))
+		for i, r := range records {
+			counts[i] = PodCount{Scope: r.Scope, Namespace: r.Namespace, Name: r.Name, Pods: r.Pods}
+		}
+		c.of, c.counts, c.read = snap, counts, read
+	}
+	return c.counts, now().Sub(c.read), nil
 }
 
 // podsAtATime is how many pods are held as the API gives them, before what

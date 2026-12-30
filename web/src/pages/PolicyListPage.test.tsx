@@ -193,31 +193,117 @@ describe('the number of pods a policy selects', () => {
     expect(cell('unknown').textContent).toBe('')
   })
 
-  it('is read again when the page is come back to, and not while it is hidden', async () => {
-    server.answers = [[policy({ name: 'web-allow', pods: 3 })], [policy({ name: 'web-allow', pods: 5 })]]
+  // The numbers alone, as the server gives them to an open list. Each read
+  // of them is counted apart from the reads of the list.
+  const numbers = { reads: 0, age: 0, answer: [] as unknown as (Partial<PolicyRecord>[] | Error) }
+  beforeEach(async () => {
+    numbers.reads = 0
+    numbers.age = 0
+    numbers.answer = []
+    const { policyApi } = await import('../api/client')
+    ;(policyApi as { pods?: unknown }).pods = async () => {
+      numbers.reads++
+      if (numbers.answer instanceof Error) throw numbers.answer
+      return { age: numbers.age, counts: structuredClone(numbers.answer) }
+    }
+  })
+  afterEach(async () => {
+    const { policyApi } = await import('../api/client')
+    delete (policyApi as { pods?: unknown }).pods
+  })
+  const web = (pods?: number) => policy({ name: 'web-allow', pods })
+
+  it('is read again every quarter of a minute while the list is open, without reading the list', async () => {
+    server.answers = [[web(3), policy({ name: 'other', pods: 1 })]]
+    numbers.answer = [web(5)]
+    await open()
+    await pass(14_900)
+    expect(numbers.reads).toBe(0)
+    expect(cell('web-allow').textContent).toBe('3')
+    await pass(200)
+    expect(numbers.reads).toBe(1)
+    expect(cell('web-allow').textContent).toBe('5')
+    // A policy the answer does not speak of keeps its number.
+    expect(cell('other').textContent).toBe('1')
+    expect(skeleton()).toBeNull()
+
+    numbers.answer = [web(0)]
+    await pass(15_000)
+    expect(cell('web-allow').textContent).toBe('0')
+    expect(cell('web-allow').className).toContain('text-muted-foreground')
+    await pass(600_000)
+    expect(numbers.reads).toBe(42)
+    expect(server.reads).toBe(1)
+  })
+
+  it('is not read while the page is hidden, and at once when it is shown again', async () => {
+    server.answers = [[web(3)]]
+    numbers.answer = [web(5)]
     await open()
     const hidden = vi.spyOn(document, 'hidden', 'get')
     hidden.mockReturnValue(true)
     document.dispatchEvent(new Event('visibilitychange'))
-    await pass(0)
-    expect(server.reads).toBe(1)
+    await pass(120_000)
+    expect(numbers.reads).toBe(0)
 
     hidden.mockReturnValue(false)
     document.dispatchEvent(new Event('visibilitychange'))
     await pass(0)
-    expect(server.reads).toBe(2)
+    expect(numbers.reads).toBe(1)
     expect(cell('web-allow').textContent).toBe('5')
-    expect(skeleton()).toBeNull()
+    expect(server.reads).toBe(1)
     hidden.mockRestore()
   })
 
-  it('keeps the list when that read fails', async () => {
-    server.answers = [[policy({ name: 'web-allow', pods: 3 })], new Error('down') as never]
+  it('is read at once when the window gets the focus back', async () => {
+    server.answers = [[web(3)]]
+    numbers.answer = [web(5)]
     await open()
-    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(1000)
+    window.dispatchEvent(new Event('focus'))
     await pass(0)
+    expect(numbers.reads).toBe(1)
+    expect(cell('web-allow').textContent).toBe('5')
+  })
+
+  it('is emptied when the server can no longer count', async () => {
+    server.answers = [[web(3)]]
+    numbers.answer = [web()]
+    await open()
+    await pass(15_000)
+    expect(cell('web-allow').textContent).toBe('')
+  })
+
+  it('keeps the numbers when that read fails, and says nothing', async () => {
+    server.answers = [[web(3)]]
+    numbers.answer = new Error('down')
+    await open()
+    await pass(15_000)
+    expect(numbers.reads).toBe(1)
     expect(cell('web-allow').textContent).toBe('3')
     expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  // The server counts once for everyone and for a quarter of a minute, so an
+  // answer may be of the policies as they were before a change the page has
+  // already read.
+  it('drops numbers counted before the list on the page was read', async () => {
+    server.answers = [[web(3)], [web(8)]]
+    numbers.answer = [web(5)]
+    await open()
+    await pass(10_000)
+    fireEvent.click(screen.getByText('Refresh'))
+    await pass(0)
+    expect(cell('web-allow').textContent).toBe('8')
+    // Five seconds after the list, an answer the server worked out nine seconds ago.
+    numbers.age = 9000
+    await pass(5000)
+    expect(numbers.reads).toBe(1)
+    expect(cell('web-allow').textContent).toBe('8')
+    // The next is of a count made after it.
+    numbers.age = 2000
+    await pass(15_000)
+    expect(cell('web-allow').textContent).toBe('5')
   })
 
   it('fills the whole row that says there is no policy', async () => {

@@ -64,6 +64,12 @@ export const policyApi = {
   list: (): Promise<PolicyRecord[]> =>
     api.get('/policies').then((r) => r.data),
 
+  // How many pods each policy selects now, and nothing else: what an open list
+  // asks for by itself. age is how long ago, in milliseconds, the server read
+  // the policies it counted for.
+  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods'>[] }> =>
+    api.get('/policies', { params: { only: 'pods' } }).then((r) => r.data),
+
   get: (name: string, namespace?: string): Promise<PolicyRecord> =>
     api.get(`/policies/${name}`, { params: { namespace } }).then((r) => r.data),
 

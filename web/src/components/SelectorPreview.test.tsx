@@ -81,3 +81,50 @@ describe('the preview of a Network Policy', () => {
     expect(calls.tracing).toEqual([])
   })
 })
+
+// The sentence around the number, for each thing the form can have named.
+describe('what the preview says', () => {
+  const some = { total: 1, pods: [{ namespace: 'data', name: 'bare' }], containers: ['app', 'dbg'] }
+  const none = { total: 0, pods: [], containers: ['app'] }
+  const said = async (labels: Record<string, string>, containers: string[] | undefined, namespace: string, value: typeof some) => {
+    answer.value = value
+    render(<SelectorPreview namespace={namespace} matchLabels={labels} tracing={containers && { containers }} />)
+    await settle()
+    const line = document.querySelector('p')!
+    const colour = ['text-destructive', 'text-amber-600', 'text-muted-foreground'].find(c => line.className.includes(c))
+    cleanup()
+    return `${colour}: ${line.textContent}`
+  }
+
+  it('does not say every pod when a container is named', async () => {
+    expect(await said({}, ['dbg'], 'data', some)).toBe('text-muted-foreground: Selects 1 pod in data: bare')
+    expect(await said({}, ['dbg'], '', some)).toBe('text-muted-foreground: Selects 1 pod in the cluster: data/bare')
+    expect(await said({ app: 'db' }, ['dbg'], 'data', some)).toBe('text-muted-foreground: Selects 1 pod in data: bare')
+  })
+
+  it('says every pod only when neither a label nor a container is named', async () => {
+    expect(await said({}, [], 'data', some)).toBe('text-amber-600: No labels: selects every pod in data, currently 1. bare')
+    expect(await said({}, [' '], 'data', some)).toBe('text-amber-600: No labels: selects every pod in data, currently 1. bare')
+    expect(await said({}, undefined, 'data', some)).toBe('text-amber-600: No labels: selects every pod in data, currently 1. bare')
+    expect(await said({ app: 'db' }, [], 'data', some)).toBe('text-muted-foreground: Selects 1 pod in data: bare')
+  })
+
+  it('blames what was named when nothing is selected', async () => {
+    const noPods = { total: 0, pods: [], containers: [] }
+    expect(await said({ app: 'bd' }, [], 'data', noPods))
+      .toBe('text-destructive: Selects no pods in data right now. A typo in a label selects nothing, silently.')
+    // No pod carries the labels: the container named is not what is wrong.
+    expect(await said({ app: 'bd' }, ['app'], 'data', noPods))
+      .toBe('text-destructive: Selects no pods in data right now. A typo in a label selects nothing, silently.')
+    // Pods carry them, and none runs the container: one that has finished, or a name nobody has.
+    expect(await said({ app: 'db' }, ['setup'], '', none))
+      .toBe('text-destructive: Selects no pods in the cluster right now. None of the containers named is running.')
+    expect(await said({}, ['setup'], 'data', none))
+      .toBe('text-destructive: Selects no pods in data right now. None of the containers named is running.')
+    expect(await said({}, ['dgb'], 'data', noPods))
+      .toBe('text-destructive: Selects no pods in data right now. None of the containers named is running.')
+    // Nothing typed and nothing there: no typo to blame.
+    expect(await said({}, [], 'data', none)).toBe('text-amber-600: No labels: selects every pod in data, currently none.')
+    expect(await said({}, undefined, 'data', none)).toBe('text-amber-600: No labels: selects every pod in data, currently none.')
+  })
+})

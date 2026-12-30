@@ -24,6 +24,7 @@ import (
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
+	k8stesting "k8s.io/client-go/testing"
 )
 
 // covPod is a pod as the API gives one: "name" is a container that runs,
@@ -624,4 +625,70 @@ func benchCluster(pods, policies int) (*podSnapshot, []PolicyRecord) {
 		records = append(records, PolicyRecord{Name: fmt.Sprintf("p-%03d", i), Namespace: ns, selection: sel})
 	}
 	return snap, records
+}
+
+// A list left open asks for the numbers alone. They are worked out once for
+// each reading of the pods, however many ask, and the policies are read no
+// more often than that.
+func TestPodCountsAreWorkedOutOnceForEachReadingOfThePods(t *testing.T) {
+	s, stub := covStore(t, covPods(),
+		covPolicy("shop", "web-allow", map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"app": "web"}}}),
+		covPolicy("", "everything", map[string]any{}))
+	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
+	s.podsNow = func() time.Time { return now }
+	lists := 0
+	s.client.(*dynfake.FakeDynamicClient).PrependReactor("list", "*", func(k8stesting.Action) (bool, runtime.Object, error) {
+		lists++
+		return false, nil, nil
+	})
+	said := func(counts []PodCount) map[string]string {
+		got := map[string]string{}
+		for _, c := range counts {
+			got[c.Scope+" "+c.Namespace+"/"+c.Name] = fmt.Sprint(*c.Pods)
+		}
+		return got
+	}
+	var first map[string]string
+	for i := 0; i < 20; i++ {
+		counts, age, err := s.PodCounts(context.Background())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if want := time.Duration(i) * 500 * time.Millisecond; age != want {
+			t.Errorf("asked %d: the policies are said to be %v old, want %v", i, age, want)
+		}
+		if first = said(counts); first["cluster /everything"] != "7" || first["namespaced shop/web-allow"] != "3" || len(first) != 2 {
+			t.Fatalf("counts = %v", first)
+		}
+		now = now.Add(500 * time.Millisecond)
+	}
+	if stub.reads["pods"] != 1 || lists != 2 {
+		t.Errorf("asked twenty times in ten seconds: %d readings of the pods and %d lists of policies, want 1 and 2 (one of each kind)", stub.reads["pods"], lists)
+	}
+
+	// A pod that came, and a policy that was made: both in the next reading.
+	more := covPod("shop", "web-new", map[string]string{"app": "web"}, "app")
+	stub.add("pods", &more)
+	if _, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("shop").Create(context.Background(), covPolicy("shop", "later", map[string]any{}), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(podSnapshotTTL)
+	counts, age, err := s.PodCounts(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := said(counts)
+	if got["namespaced shop/web-allow"] != "4" || got["cluster /everything"] != "8" || got["namespaced shop/later"] == "" || age != 0 {
+		t.Errorf("after the wait: %v, %v old", got, age)
+	}
+}
+
+// Nothing is said when the pods cannot be read, and the policies are not
+// read for it.
+func TestPodCountsWhenThePodsCannotBeRead(t *testing.T) {
+	s, stub := covStore(t, covPods(), covPolicy("", "everything", map[string]any{}))
+	stub.fail["pods"] = true
+	if counts, _, err := s.PodCounts(context.Background()); err == nil {
+		t.Errorf("counts = %v, want an error", counts)
+	}
 }
