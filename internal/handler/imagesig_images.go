@@ -3,6 +3,7 @@ package handler
 import (
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"sort"
 	"strconv"
@@ -42,7 +43,12 @@ var imageResultOrder = map[string]int{imageNotSigned: 0, imageNotChecked: 1, ima
 type imageSurvey interface {
 	Look(keys []imagesig.Key, images []imagesig.Image, again bool) (map[imagesig.Image]imagesig.Result, int)
 	Peek(keys []imagesig.Key, images []imagesig.Image) map[imagesig.Image]imagesig.Result
+	AgainAt(keys []imagesig.Key, images []imagesig.Image) time.Time
 }
+
+// What is said of an image no node has pulled, in a registry entered with a
+// login. Nothing of the registry is in it.
+const notPulled = "No node has pulled this image for the Pod"
 
 type imageRow struct {
 	Result string `json:"result"`
@@ -93,12 +99,31 @@ func (c *imageCounts) add(result string) {
 type signedImages struct {
 	store  *k8s.Store
 	survey imageSurvey
+	// entered is the registries entered under Registries.
+	entered func() []imagesig.Registry
 
 	// What the cluster runs, read at most every fifteen seconds: the page
 	// asks again every few seconds while answers are coming.
 	mu      sync.Mutex
 	running []k8s.RunningImage
 	readAt  time.Time
+}
+
+// cluster reads what the lines are made from. The bindings and namespaces
+// are read each time: someone who has just made a binding looks for it.
+func (si *signedImages) cluster(r *http.Request) (cluster, error) {
+	running, err := si.runningImages(r)
+	if err != nil {
+		return cluster{}, err
+	}
+	c := cluster{running: running}
+	if c.bound, c.namespaces, err = si.store.ImageSignatureBindingNamespaces(r.Context()); err != nil {
+		return cluster{}, err
+	}
+	if si.entered != nil {
+		c.entered = si.entered()
+	}
+	return c, nil
 }
 
 func (si *signedImages) runningImages(r *http.Request) ([]k8s.RunningImage, error) {
@@ -118,14 +143,47 @@ func (si *signedImages) runningImages(r *http.Request) ([]k8s.RunningImage, erro
 	return running, nil
 }
 
+// cluster is what the lines of a policy are made from beside the policy: what
+// runs, where bindings put each policy, which registries have a login, and
+// the cluster's namespaces.
+type cluster struct {
+	running    []k8s.RunningImage
+	bound      map[string]k8s.ImageSignatureBound
+	entered    []imagesig.Registry
+	namespaces map[string]bool
+}
+
+// inside says whether a registry's name is one of the cluster's own, a
+// Service's: such a name is not what a person enters under Registries.
+func (c cluster) inside(registry string) bool {
+	host := registry
+	if h, _, err := net.SplitHostPort(registry); err == nil {
+		host = h
+	}
+	if strings.HasSuffix(host, ".svc") || strings.Contains(host, ".svc.") || strings.HasSuffix(host, ".cluster.local") {
+		return true
+	}
+	service, namespace, two := strings.Cut(host, ".")
+	return two && service != "" && c.namespaces[namespace]
+}
+
 // imageRows is the lines of a policy for an account: every image that runs in
-// the namespaces the policy is for and the account may see. look answers for
+// the namespaces the policy is for and the account may see. Once the policy
+// has a binding, those are the namespaces its bindings select and no others:
+// the page says where the rule is, not where it could be. look answers for
 // the images the policy names.
 //
+// A registry entered with a login is asked only about a digest a node
+// reports for the Pod. An account that may write a Pod could otherwise name
+// any image of that registry and read, through the login an Admin entered,
+// whether it exists and who signed it; what a node pulled for the Pod, the
+// account's namespace was let to pull.
+//
 // problems are what keeps the policy from being what its author wrote: a
-// pattern that cannot be read names no image, and a key that cannot be read
-// signs none.
-func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, running []k8s.RunningImage,
+// pattern that cannot be read names no image, a key that cannot be read
+// signs none, and a binding whose selector cannot be read is for no
+// namespace.
+func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, c cluster,
 	look func([]imagesig.Key, []imagesig.Image) map[imagesig.Image]imagesig.Result) (rows []imageRow, problems []string) {
 	var patterns []imagesig.Pattern
 	for _, text := range policy.Images {
@@ -140,11 +198,19 @@ func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, running []k8s.Ru
 		problems = append(problems, fmt.Sprintf("%d of the %d keys cannot be read as a public key, and no signature is checked against it.", unread, len(policy.Keys)))
 	}
 
+	bound, isBound := c.bound[policy.Name]
+	for _, name := range bound.Unread {
+		problems = append(problems, fmt.Sprintf("The binding %q is for no namespace: its namespace selector cannot be read.", name))
+	}
+
 	rows = []imageRow{}
 	var named []imagesig.Image
 	seen := map[imagesig.Image]bool{}
-	for _, im := range running {
+	for _, im := range c.running {
 		if !sc.allows(im.Namespace) || !scope(policy.Namespaces).allows(im.Namespace) {
+			continue
+		}
+		if isBound && !bound.Namespaces[im.Namespace] {
 			continue
 		}
 		row := imageRow{Result: imageNotCovered, Image: im.Image, Digest: im.Digest, Namespace: im.Namespace, Kind: im.Kind, Name: im.Name}
@@ -154,6 +220,10 @@ func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, running []k8s.Ru
 		for _, p := range patterns {
 			if p.Match(ref) {
 				row.Result = imageChecking
+				if im.Digest == "" && imagesig.HasLogin(c.entered, ref.Registry) {
+					row.Result, row.Reason = imageNotChecked, notPulled
+					break
+				}
 				if key := (imagesig.Image{Name: im.Image, Digest: im.Digest}); !seen[key] {
 					seen[key] = true
 					named = append(named, key)
@@ -170,7 +240,7 @@ func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, running []k8s.Ru
 	}
 	for i := range rows {
 		row := &rows[i]
-		if row.Result == imageNotCovered {
+		if row.Result != imageChecking {
 			continue
 		}
 		if len(policy.PublicKeys) == 0 {
@@ -188,7 +258,7 @@ func imageRows(policy k8s.ImageSignaturePolicyRecord, sc scope, running []k8s.Ru
 			row.Digest, row.ByTag = res.Digest, true
 		}
 		if strings.Contains(res.Reason, "under Registries") {
-			if ref, err := imagesig.ParseRef(row.Image); err == nil {
+			if ref, err := imagesig.ParseRef(row.Image); err == nil && !c.inside(ref.Registry) {
 				row.Registry = ref.Registry
 			}
 		}
@@ -206,6 +276,9 @@ type imagesPage struct {
 	// Asking is how many of the policy's images a registry is being asked
 	// about now: there is more to come.
 	Asking int `json:"asking"`
+	// AgainAt is when "check again" will next ask a registry anything; left
+	// out when it would now.
+	AgainAt string `json:"againAt,omitempty"`
 	// Total is how many lines the filter leaves; Rows is one page of them.
 	Total    int        `json:"total"`
 	Page     int        `json:"page"`
@@ -225,20 +298,25 @@ func (si *signedImages) list(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("Signed Images policy %q not found", name), http.StatusNotFound)
 		return
 	}
-	running, err := si.runningImages(r)
+	c, err := si.cluster(r)
 	if err != nil {
-		http.Error(w, "The cluster's Pods could not be listed: "+err.Error(), http.StatusBadGateway)
+		http.Error(w, "The cluster could not be read: "+err.Error(), http.StatusBadGateway)
 		return
 	}
 	q := r.URL.Query()
 	again := q.Get("refresh") == "1"
 	asking := 0
-	rows, problems := imageRows(policy, sc, running, func(keys []imagesig.Key, images []imagesig.Image) (found map[imagesig.Image]imagesig.Result) {
+	var againAt time.Time
+	rows, problems := imageRows(policy, sc, c, func(keys []imagesig.Key, images []imagesig.Image) (found map[imagesig.Image]imagesig.Result) {
 		found, asking = si.survey.Look(keys, images, again)
+		againAt = si.survey.AgainAt(keys, images)
 		return found
 	})
 
 	page := imagesPage{Problems: problems, Namespaces: []string{}, Asking: asking, PageSize: imagePageSize, Rows: []imageRow{}}
+	if !againAt.IsZero() {
+		page.AgainAt = againAt.UTC().Format(time.RFC3339)
+	}
 	if page.Problems == nil {
 		page.Problems = []string{}
 	}
@@ -289,8 +367,8 @@ func (si *signedImages) list(w http.ResponseWriter, r *http.Request) {
 // found is what the list of policies says of a policy's images: what was
 // found the last time someone opened them. Nothing is asked for it, and a
 // policy nobody has looked at since Sentinel started has none.
-func (si *signedImages) found(r *http.Request, policy k8s.ImageSignaturePolicyRecord, running []k8s.RunningImage) *imageCounts {
-	rows, _ := imageRows(policy, scopeOf(r), running, si.survey.Peek)
+func (si *signedImages) found(r *http.Request, policy k8s.ImageSignaturePolicyRecord, cl cluster) *imageCounts {
+	rows, _ := imageRows(policy, scopeOf(r), cl, si.survey.Peek)
 	var c imageCounts
 	for _, row := range rows {
 		c.add(row.Result)

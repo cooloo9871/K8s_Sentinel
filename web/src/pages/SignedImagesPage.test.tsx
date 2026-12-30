@@ -117,6 +117,59 @@ describe('the images of a Signed Images policy', () => {
     expect(busy.disabled).toBe(true)
   })
 
+  it('cannot be asked to check again before a registry would be asked, and can from then on', async () => {
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    images.mockResolvedValue(answer({ againAt: new Date(Date.now() + 20_000).toISOString() }))
+    open()
+    const button = await screen.findByRole('button', { name: 'Check Again' }) as HTMLButtonElement
+    expect(button.disabled).toBe(true)
+    fireEvent.click(button)
+    expect(images).toHaveBeenCalledTimes(1)
+    await vi.advanceTimersByTimeAsync(21_000)
+    await waitFor(() => expect(button.disabled).toBe(false))
+    // Nothing was asked for by the waiting.
+    expect(images).toHaveBeenCalledTimes(1)
+    fireEvent.click(button)
+    await waitFor(() => expect(images.mock.calls[1]).toEqual(['shop-images', { page: '1', refresh: '1' }]))
+  })
+
+  it('gives the whole digest of a line when its short form is pressed', async () => {
+    images.mockResolvedValue(answer())
+    open()
+    await screen.findByText('registry.example.com/shop/cart:1.9')
+    const signed = line('registry.example.com/shop/cart:1.9')
+    const whole = 'sha256:' + 'a'.repeat(64)
+    expect(signed.textContent).not.toContain(whole)
+    fireEvent.click(within(signed).getByRole('button', { name: 'aaaaaaaaaaaa' }))
+    expect(within(signed).getByRole('button', { name: whole })).toBeTruthy()
+    // Of that line only.
+    expect(line('registry.example.com/shop/fx:latest').textContent).not.toContain(whole)
+    fireEvent.click(within(signed).getByRole('button', { name: whole }))
+    expect(signed.textContent).not.toContain(whole)
+  })
+
+  // What a browser does with this is in the pictures; here, that the columns
+  // which may be long wrap inside a width of their own, and the image has
+  // what is left.
+  it('gives the image the room, and lets a long workload wrap', async () => {
+    images.mockResolvedValue(answer({ rows: [row({ kind: 'Pod', name: 'kube-controller-manager-a-node-with-a-long-name', checkedAt: '2026-12-30T04:05:06Z' })] }))
+    open()
+    await screen.findByText('registry.example.com/shop/cart:1.9')
+    const table = screen.getByRole('table')
+    expect(table.className).toContain('table-fixed')
+    const heads = Object.fromEntries(within(table).getAllByRole('columnheader').map(h => [h.textContent, h.className]))
+    expect(Object.keys(heads)).toEqual(['Result', 'Image', 'Namespace', 'Workload', 'Checked'])
+    expect(heads['Image']).not.toMatch(/(^| )w-/)
+    for (const fixed of ['Result', 'Namespace', 'Workload', 'Checked']) expect(heads[fixed]).toMatch(/(^| )w-/)
+    const cells = within(line('registry.example.com/shop/cart:1.9')).getAllByRole('cell')
+    const workload = cells[3]
+    expect(workload.textContent).toBe('Pod / kube-controller-manager-a-node-with-a-long-name')
+    expect(workload.className).toContain('whitespace-normal')
+    expect(workload.className).toContain('[overflow-wrap:anywhere]')
+    // The time it was checked may break between the day and the hour, never be cut.
+    expect(cells[4].className).toContain('whitespace-normal')
+  })
+
   it('reads what has come while registries are being asked, without asking again', async () => {
     vi.useFakeTimers({ shouldAdvanceTime: true })
     images.mockResolvedValue(answer({ asking: 1 }))

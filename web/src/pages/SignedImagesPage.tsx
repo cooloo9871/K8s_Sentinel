@@ -67,6 +67,8 @@ export function SignedImagesPage() {
   const [results, setResults] = useState<string[]>([])
   const [page, setPage] = useState(1)
   const [busy, setBusy] = useState(false)
+  // The lines whose digest is shown in full.
+  const [whole, setWhole] = useState<Set<string>>(new Set())
 
   // The search is sent when the typing stops.
   useEffect(() => {
@@ -102,6 +104,18 @@ export function SignedImagesPage() {
     return () => clearInterval(t)
   }, [pending, load])
 
+  // "Check again" asks a registry no sooner than the page is told. Until then
+  // the button cannot be pressed, instead of being pressed for nothing.
+  const againAt = data?.againAt ? Date.parse(data.againAt) : 0
+  const [now, setNow] = useState(() => Date.now())
+  useEffect(() => {
+    setNow(Date.now())
+    if (!againAt || againAt <= Date.now()) return
+    const t = setTimeout(() => setNow(Date.now()), Math.min(againAt - Date.now(), 2 ** 31 - 1))
+    return () => clearTimeout(t)
+  }, [againAt])
+  const tooSoon = againAt > now
+
   const counts = data?.counts
   const from = data && data.total > 0 ? (data.page - 1) * data.pageSize + 1 : 0
   const to = data ? Math.min(data.page * data.pageSize, data.total) : 0
@@ -124,7 +138,7 @@ export function SignedImagesPage() {
           onChange: v => { setResults(v); setPage(1) },
           options: RESULT_ORDER.map(key => ({ key, label: RESULT_LABEL[key] })),
         }]} />
-        <Button variant="outline" size="sm" className="ml-auto" disabled={busy || pending || !data}
+        <Button variant="outline" size="sm" className="ml-auto" disabled={busy || pending || tooSoon || !data}
           onClick={() => load(true)}>
           {pending ? 'Checking…' : 'Check Again'}
         </Button>
@@ -155,44 +169,59 @@ export function SignedImagesPage() {
                 {counts.images === 0 ? 'No images' : 'No images match the current filters.'}
               </p>
             ) : (
-              <Table>
+              // The widths are fixed, so that a long workload name wraps in its
+              // own column and the image, which is what the page is about, has
+              // what is left.
+              <Table className="table-fixed">
                 <TableHeader>
                   <TableRow>
-                    <TableHead>Result</TableHead>
-                    <TableHead className="w-full">Image</TableHead>
-                    <TableHead>Digest</TableHead>
-                    <TableHead>Namespace</TableHead>
-                    <TableHead>Workload</TableHead>
-                    <TableHead>Checked</TableHead>
+                    <TableHead className="w-28 xl:w-40">Result</TableHead>
+                    <TableHead>Image</TableHead>
+                    <TableHead className="w-28">Namespace</TableHead>
+                    <TableHead className="w-[22%]">Workload</TableHead>
+                    <TableHead className="w-28 xl:w-44">Checked</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
-                  {data.rows.map(row => (
-                    <TableRow key={[row.namespace, row.kind, row.name, row.image, row.digest].join(' ')}
-                      className={row.result === 'not-signed' ? 'bg-destructive/5 hover:bg-destructive/10' : undefined}>
-                      <TableCell className="align-top"><Result row={row} /></TableCell>
-                      <TableCell className="align-top whitespace-normal">
-                        <span className="font-mono text-xs [overflow-wrap:anywhere]">
-                          {row.image.split('/').map((part, i) => <Fragment key={i}>{i > 0 && <>/<wbr /></>}{part}</Fragment>)}
-                        </span>
-                        {reasonOf(row) && (
-                          <p className="mt-1 text-xs text-muted-foreground">
-                            {reasonOf(row)}
-                            {row.registry && entersRegistries && (
-                              <Link to="/registries/new" className="ml-2 text-foreground underline underline-offset-2">Enter {row.registry}</Link>
-                            )}
-                          </p>
-                        )}
-                      </TableCell>
-                      <TableCell className="align-top font-mono text-xs text-muted-foreground">
-                        {row.digest ? shortDigest(row.digest) : '—'}
-                        {row.byTag && <Badge variant="outline" className="ml-2 font-sans text-[10px]">by tag</Badge>}
-                      </TableCell>
-                      <TableCell className="align-top">{row.namespace}</TableCell>
-                      <TableCell className="align-top">{row.kind} / {row.name}</TableCell>
-                      <TableCell className="align-top text-muted-foreground">{formatTWTime(row.checkedAt)}</TableCell>
-                    </TableRow>
-                  ))}
+                  {data.rows.map(row => {
+                    const key = [row.namespace, row.kind, row.name, row.image, row.digest].join(' ')
+                    return (
+                      <TableRow key={key}
+                        className={row.result === 'not-signed' ? 'bg-destructive/5 hover:bg-destructive/10' : undefined}>
+                        <TableCell className="align-top whitespace-normal [overflow-wrap:anywhere]"><Result row={row} /></TableCell>
+                        <TableCell className="align-top whitespace-normal">
+                          <span className="font-mono text-xs [overflow-wrap:anywhere]">
+                            {row.image.split('/').map((part, i) => <Fragment key={i}>{i > 0 && <>/<wbr /></>}{part}</Fragment>)}
+                          </span>
+                          {row.digest && (
+                            <p className="mt-1 font-mono text-xs text-muted-foreground">
+                              <button type="button" className="text-left [overflow-wrap:anywhere] hover:text-foreground"
+                                aria-expanded={whole.has(key)}
+                                onClick={() => setWhole(prev => {
+                                  const next = new Set(prev)
+                                  if (!next.delete(key)) next.add(key)
+                                  return next
+                                })}>
+                                {whole.has(key) ? row.digest : shortDigest(row.digest)}
+                              </button>
+                              {row.byTag && <Badge variant="outline" className="ml-2 font-sans text-[10px]">by tag</Badge>}
+                            </p>
+                          )}
+                          {reasonOf(row) && (
+                            <p className="mt-1 text-xs text-muted-foreground">
+                              {reasonOf(row)}
+                              {row.registry && entersRegistries && (
+                                <Link to="/registries/new" className="ml-2 text-foreground underline underline-offset-2">Enter {row.registry}</Link>
+                              )}
+                            </p>
+                          )}
+                        </TableCell>
+                        <TableCell className="align-top whitespace-normal [overflow-wrap:anywhere]">{row.namespace}</TableCell>
+                        <TableCell className="align-top whitespace-normal [overflow-wrap:anywhere]">{row.kind} / {row.name}</TableCell>
+                        <TableCell className="align-top whitespace-normal text-muted-foreground">{formatTWTime(row.checkedAt)}</TableCell>
+                      </TableRow>
+                    )
+                  })}
                 </TableBody>
               </Table>
             )}

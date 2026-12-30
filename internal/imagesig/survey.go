@@ -97,13 +97,43 @@ func (s *Survey) Look(keys []Key, images []Image, again bool) (map[Image]Result,
 	return found, asking
 }
 
+// AgainAt is when "check again" will next ask a registry about one of the
+// images: the zero time when it would now, or when nothing is known of them.
+func (s *Survey) AgainAt(keys []Key, images []Image) time.Time {
+	id := keysID(keys)
+	now := s.now()
+	var at time.Time
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, im := range images {
+		k := surveyKey(id, im)
+		r, known := s.kept[k]
+		if s.asking[k] {
+			continue
+		}
+		if !known || due(r, now, true) {
+			return time.Time{}
+		}
+		wait := surveyAgain
+		if r.Status == Signed {
+			wait = surveySigned
+		}
+		if next := r.At.Add(wait); at.IsZero() || next.Before(at) {
+			at = next
+		}
+	}
+	return at
+}
+
 func due(r Result, now time.Time, again bool) bool {
 	age := now.Sub(r.At)
 	switch {
 	case r.Status == Signed:
 		return age >= surveySigned
 	case again:
-		return age >= surveyAgain
+		// What cost no registry anything (it was not entered, its name is
+		// not known) may be tried again at once: perhaps it is entered now.
+		return age >= surveyAgain || r.Status == NotChecked && r.Requests == 0
 	case r.Status == NotSigned:
 		return age >= surveyNotSigned
 	}

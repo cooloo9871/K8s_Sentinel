@@ -207,6 +207,9 @@ func limitImageBinding(ctx context.Context, store *k8s.Store, sc scope, obj *uns
 type listedImagePolicy struct {
 	k8s.ImageSignaturePolicyRecord
 	Found *imageCounts `json:"found,omitempty"`
+	// BindingUnread says a binding of the policy is for no namespace because
+	// its selector cannot be read: what was found is not all there is.
+	BindingUnread bool `json:"bindingUnread,omitempty"`
 }
 
 func listImagePolicies(store *k8s.Store, signed *signedImages) http.HandlerFunc {
@@ -227,9 +230,9 @@ func listImagePolicies(store *k8s.Store, signed *signedImages) http.HandlerFunc 
 		}
 		listed := make([]listedImagePolicy, len(records))
 		// Without the Pods the list is still the list.
-		running, _ := signed.runningImages(r)
+		c, _ := signed.cluster(r)
 		for i, rec := range records {
-			listed[i] = listedImagePolicy{ImageSignaturePolicyRecord: rec, Found: signed.found(r, rec, running)}
+			listed[i] = listedImagePolicy{ImageSignaturePolicyRecord: rec, Found: signed.found(r, rec, c), BindingUnread: len(c.bound[rec.Name].Unread) > 0}
 		}
 		writeJSON(w, http.StatusOK, listed)
 	}

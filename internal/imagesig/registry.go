@@ -675,3 +675,13 @@ func sameRegistry(entered, registry string) bool {
 	}
 	return entered == registry
 }
+
+// HasLogin says whether a registry is among those entered with a login.
+func HasLogin(entered []Registry, registry string) bool {
+	for _, r := range entered {
+		if r.Username != "" && sameRegistry(r.Host, registry) {
+			return true
+		}
+	}
+	return false
+}

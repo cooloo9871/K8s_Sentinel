@@ -80,6 +80,9 @@ func New(cfg Config) http.Handler {
 		}}))
 	}
 	signed := &signedImages{store: cfg.Store, survey: cfg.ImageSurvey}
+	if cfg.Registries != nil {
+		signed.entered = cfg.Registries.ImageSignatureRegistries
+	}
 	if cfg.DirectorySettings == nil {
 		cfg.DirectorySettings = auth.NewDirectoryStore("")
 	}

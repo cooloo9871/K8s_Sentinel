@@ -11,9 +11,8 @@ tells.
 ## The Images page
 
 **Policies → Admission Policy → Images**, on the line of a Signed Images
-policy. It lists every image that runs in the namespaces the policy is for
-(all of them, or those of the limited account that made it), one line for
-each workload and image, with what the check found:
+policy. It lists every image that runs where the policy is (see **Bindings**
+below), one line for each workload and image, with what the check found:
 
 | | |
 |---|---|
@@ -23,18 +22,40 @@ each workload and image, with what the check found:
 | **Checking** | The registry is being asked; the page reads the answer when it comes |
 | **Not covered** | None of the policy's images names it. It is neither signed nor unsigned to this policy |
 
-The page works without a binding: a policy can be written, looked at, and
-bound to nothing.
+**Bindings decide which namespaces the page is of.**
+
+| The policy has | The page and the counts are of |
+|---|---|
+| No binding | Every namespace: what the policy would catch wherever it were bound. A policy can be written, looked at, and bound to nothing |
+| One binding or more | The namespaces its bindings select, as they are labelled now, and no others. A binding without a selector selects every namespace |
+| Only bindings that select no namespace | No image at all |
+| A binding whose selector cannot be read | That binding is for no namespace. The page says so at the top, and the list says **Binding not read** in place of a signed count: what was found is not all there is |
+
+An account limited to namespaces sees, of those, its own.
 
 **The digest** is the one the node reports for the running container. Where
 the node reports none of the image's own repository (the Pod has not started,
 the image was loaded into the node, or pulled through a mirror), the answer
 is about what the tag points to now, which is not necessarily what runs, and
-the line says **by tag**. A multi-platform image whose tag has moved since
+the line says **by tag**. The digest is shown short; press it for the whole
+of it, which is what `cosign verify registry/repository@sha256:…` takes. A multi-platform image whose tag has moved since
 the Pod started reads not signed even if it was signed when it started: the
 signed image is no longer reachable by the tag.
 
 **Checked** is when the registry was last asked about the image.
+
+**A registry entered with a login is asked only about what a node pulled.**
+The login was entered by an Admin of the whole cluster, and whoever may write
+a Pod chooses its image's name. So for an image of such a registry Sentinel
+uses the login only when a node reports the digest it pulled for that Pod,
+which the Pod's own namespace was allowed to pull. An image no node has
+pulled (the Pod is waiting, the pull failed, the image was loaded into the
+node) reads **Not checked: No node has pulled this image for the Pod**,
+whatever the registry holds, for every account. Without this an account
+limited to a namespace could name any image of the registry in a Pod and
+read from this page whether it exists, its digest and who signed it. What it
+still learns, of an image a node did pull for its Pod, is who signed it. A
+registry entered without a login, and a public one, is asked by the tag too.
 
 **A registry is asked only when someone opens this page**, and then no more
 often than this for an image, however often the page is opened:
@@ -48,14 +69,20 @@ often than this for an image, however often the page is opened:
 So Check Again is for what someone has just done something about: signed an
 image, entered a registry, added a CA. It cannot be used to ask a registry
 more often than once in 30 seconds about an image, and not at all about one
-that is signed. A cluster with N images named by a policy costs their
+that is signed: while pressing it would ask nothing, the button cannot be
+pressed. An answer that cost no registry anything (the registry was not
+entered) does not make it wait, so Check Again works at once after a
+registry is entered. A cluster with N images named by a policy costs their
 registries about 5 N requests the first time the page is opened after
 Sentinel starts (see below), spread out at no more than 10 a second to one
 registry.
 
-**The list of policies** shows what was found the last time (**3 not
-signed**, **1 not checked**) and asks no registry. After Sentinel restarts it
-shows nothing for a policy until its Images page is opened.
+**The list of policies** shows what was found the last time (**12 signed**,
+**3 not signed**, **1 not checked**) and asks no registry. **A policy without
+any count has not been looked at** since Sentinel started, or covers no
+running image where it is bound; one that was looked at and has nothing
+wrong says how many are signed. An image that started after the last look is in no count until
+the page is opened again.
 
 **What of a policy cannot be read is said at the top of the page.** A policy
 written with `kubectl` before the rules for patterns, or past them, may hold
@@ -66,6 +93,11 @@ checked**, never **not signed**.
 **An account limited to namespaces** sees the images of its own namespaces,
 for its own policies, and a registry is asked about nothing else for it. It
 cannot enter a registry: the reason is shown, the link is not.
+
+**A reason names a registry as the image does**, never the address the name
+leads to. For a name of the cluster's own (`registry.registry.svc`, a
+Service) there is no link either: it can be entered under Registries like
+any other, by whoever knows it should be.
 
 ## What "signed" means
 
