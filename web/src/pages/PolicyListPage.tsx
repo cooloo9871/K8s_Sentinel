@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from 'react'
-import { IconRefresh } from '@tabler/icons-react'
+import { IconLoader2, IconRefresh } from '@tabler/icons-react'
 import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { useLocation, useNavigate } from 'react-router-dom'
 import { formatTWTime } from '../utils/time'
@@ -30,6 +30,9 @@ import type { PolicyRecord } from '../api/types'
 // known, the page reads again by itself: after each of these waits, less and
 // less often, for some five minutes in all.
 const READ_AGAIN = [5, 3, 4, 6, 8, 10, 15, 20, 30, 30, 30, 60, 60].map(s => s * 1000)
+// While a policy is being changed, which is seconds, every second.
+const READ_CHANGING = 1000
+const changing = (list: PolicyRecord[]) => list.some(p => p.change)
 
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
@@ -105,9 +108,9 @@ export function PolicyListPage() {
   const reads = useRef(0)
 
   // A read of the page's own: no skeleton, and nothing said if it fails.
-  const readAgain = (n = 0) => {
+  const readAgain = (n = 0, soon = false) => {
     clearTimeout(again.current)
-    if (n >= READ_AGAIN.length) return
+    if (!soon && n >= READ_AGAIN.length) return
     again.current = setTimeout(async () => {
       const read = ++reads.current
       let list: PolicyRecord[] | undefined
@@ -116,8 +119,9 @@ export function PolicyListPage() {
       } catch { /* the list stays as it is */ }
       if (left.current || read !== reads.current) return
       if (list) setPolicies(list)
-      if (!list || list.some(p => p.pending)) readAgain(n + 1)
-    }, READ_AGAIN[n])
+      if (list ? changing(list) : soon) readAgain(0, true)
+      else if (!list || list.some(p => p.pending)) readAgain(n + 1)
+    }, soon ? READ_CHANGING : READ_AGAIN[n])
   }
 
   const fetchPolicies = async (showSpinner = false, changed = false) => {
@@ -128,7 +132,8 @@ export function PolicyListPage() {
       if (read !== reads.current) return
       setPolicies(list)
       hasLoaded.current = true
-      if (changed || list.some(p => p.pending)) readAgain()
+      if (changing(list)) readAgain(0, true)
+      else if (changed || list.some(p => p.pending)) readAgain()
     } catch {
       if (read !== reads.current) return
       toast.error('Failed to load policies')
@@ -150,10 +155,12 @@ export function PolicyListPage() {
 
   const handleStopEnforcing = async () => {
     try {
-      await modeApi.stop()
-      toast.success('All policies set to Monitoring')
-    } catch {
-      toast.error('Failed to set all policies to Monitoring')
+      const { left } = await modeApi.stop()
+      if (left?.length) toast.error(`All policies set to Monitoring. Could not be removed: ${left.join(', ')}`)
+      else toast.success('All policies set to Monitoring')
+    } catch (e) {
+      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      toast.error(msg || 'Failed to set all policies to Monitoring')
     }
     fetchPolicies(false, true)
   }
@@ -170,15 +177,11 @@ export function PolicyListPage() {
   }
 
   const handleModeChange = async (p: PolicyRecord, mode: 'Monitoring' | 'Protect') => {
-    setPolicies((prev) =>
-      prev.map((x) =>
-        x.name === p.name && x.namespace === p.namespace ? { ...x, mode } : x
-      )
-    )
     try {
-      await policyApi.setMode(p.name, p.namespace, mode)
-      toast.success(`${p.name}: mode set to ${mode}`)
-      readAgain()
+      const res = await policyApi.setMode(p.name, p.namespace, mode)
+      // 202: started, and the row says how far it is.
+      if (res?.status !== 202) toast.success(`${p.name}: mode set to ${mode}`)
+      fetchPolicies(false, true)
     } catch (e) {
       const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
       toast.error(msg || `Failed to update mode for ${p.name}`)
@@ -276,6 +279,12 @@ export function PolicyListPage() {
                         {p.imageBlocked && (
                           <Badge variant="destructive" className="mt-1" title={p.imageBlocked}>New image blocked, set to Monitoring</Badge>
                         )}
+                        {p.notChanged && (
+                          <div>
+                            {/* A node's name can be long: it wraps, and stays in its column. */}
+                            <Badge variant="destructive" className="mt-1 h-auto max-w-full justify-start rounded-xl text-left whitespace-normal">Not changed: {p.notChanged}</Badge>
+                          </div>
+                        )}
                         {p.ownLog && (
                           <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
                         )}
@@ -286,7 +295,13 @@ export function PolicyListPage() {
                         </Badge>
                       </TableCell>
                       <TableCell>
-                        {isAdmin ? (
+                        {p.change ? (
+                          <div className="flex items-center gap-2 whitespace-nowrap">
+                            <Badge variant={MODE_VARIANT[p.change.mode ?? ''] ?? 'outline'}>{p.change.mode}</Badge>
+                            <IconLoader2 size={14} className="animate-spin text-muted-foreground" />
+                            <span className="text-xs text-muted-foreground">{p.change.loaded} / {p.change.of} nodes</span>
+                          </div>
+                        ) : isAdmin ? (
                           <Select
                             value={p.mode === 'Mixed' ? 'Mixed' : p.mode}
                             onValueChange={(v) =>
@@ -326,6 +341,7 @@ export function PolicyListPage() {
                             <Button
                               variant="outline"
                               size="sm"
+                              disabled={!!p.change}
                               onClick={() =>
                                 navigate(`/policies/tracing/${p.name}/edit?namespace=${p.namespace ?? ''}`)
                               }
@@ -335,6 +351,7 @@ export function PolicyListPage() {
                             <Button
                               variant="destructive"
                               size="sm"
+                              disabled={!!p.change}
                               onClick={() => setDeleteTarget(p)}
                             >
                               Delete

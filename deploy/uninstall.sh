@@ -197,6 +197,19 @@ if served tracingpolicies.cilium.io; then
   del tracingpolicies.cilium.io sentinel-host-connections
 fi
 
+# ── Temporary policies ────────────────────────────────────────────────────────
+# What Sentinel puts beside a tracing policy for the seconds a change of it
+# takes. One is left only when Sentinel stopped in the middle of a change, and
+# then it goes on enforcing with nothing to remove it.
+for kind in tracingpolicies.cilium.io tracingpoliciesnamespaced.cilium.io; do
+  served "$kind" || continue
+  # Not waited for: one that a finalizer holds would keep this script for ever.
+  del "$kind" -A -l sentinel.io/bridge=true --wait=false
+  $DRY_RUN || kubectl get "$kind" -A -l sentinel.io/bridge=true --no-headers \
+    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,HELD:.metadata.finalizers' 2>/dev/null |
+    sed 's/^/  still there, held by a finalizer: /'
+done
+
 # What deploy/install-job.yaml leaves. In kube-system from a version before
 # v0.90.0; since then it is in the namespace removed above.
 del job -n kube-system sentinel-installer

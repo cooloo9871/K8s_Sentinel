@@ -49,16 +49,40 @@ func setMode(store *k8s.Store) http.HandlerFunc {
 				was[key], now[key] = p.Mode, req.Mode
 			}
 		}
-		if err := store.StopEnforcing(r.Context()); err != nil {
+		left, err := store.StopEnforcing(r.Context())
+		if err != nil {
+			// The others were switched all the same: the entry lists those,
+			// and the answer says what is still in force.
+			if records, lerr := store.List(r.Context()); lerr == nil {
+				for _, p := range records {
+					if p.Mode != req.Mode {
+						key := p.Name
+						if p.Namespace != "" {
+							key = p.Namespace + "/" + p.Name
+						}
+						delete(was, key)
+						delete(now, key)
+					}
+				}
+				auditOf(r).names()
+				auditOf(r).was(was)
+				auditOf(r).now(now)
+				auditOf(r).didPartOf()
+			}
 			auditOf(r).cause(err)
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to set mode"})
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Not every policy was set to Monitoring. " + err.Error()})
 			return
 		}
 		// The fields are policy names: one called detect-secret-access is not
 		// a secret.
+		// A temporary policy that could not be removed was set to Monitoring
+		// instead, and is a policy in the list from now on: said like the rest.
+		for _, key := range left {
+			was[key], now[key] = "Protect", req.Mode
+		}
 		auditOf(r).names()
 		auditOf(r).was(was)
 		auditOf(r).now(now)
-		writeJSON(w, http.StatusOK, map[string]string{"mode": req.Mode})
+		writeJSON(w, http.StatusOK, map[string]any{"mode": req.Mode, "left": left})
 	}
 }

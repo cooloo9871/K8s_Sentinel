@@ -36,6 +36,10 @@ export interface PolicyRecord {
   inactive?: string
   /** Whether Tetragon loaded it is not known yet. Shown as nothing. */
   pending?: boolean
+  /** A change under way: the mode it is going to, and on how many nodes it is. */
+  change?: { mode?: string; loaded: number; of: number }
+  /** Why the last change was not made. */
+  notChanged?: string
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */

@@ -56,10 +56,14 @@ type PolicyRecord struct {
 	// not on the list, and are only read once a container of it runs.
 	ImageBlocked string `json:"imageBlocked,omitempty"`
 	// The policy records the Tetragon agent writing its own log of events.
-	OwnLog    bool   `json:"ownLog,omitempty"`
-	CreatedBy string `json:"createdBy"` // sentinel username or "k8s-apply"
-	CreatedAt string `json:"createdAt"`
-	RawYAML   string `json:"rawYaml"`
+	OwnLog bool `json:"ownLog,omitempty"`
+	// A change of the policy that is under way, and why its last change was
+	// not made: see bridge.go.
+	Change     *PolicyChange `json:"change,omitempty"`
+	NotChanged string        `json:"notChanged,omitempty"`
+	CreatedBy  string        `json:"createdBy"` // sentinel username or "k8s-apply"
+	CreatedAt  string        `json:"createdAt"`
+	RawYAML    string        `json:"rawYaml"`
 }
 
 // Store manages TracingPolicy and TracingPolicyNamespaced CRDs.
@@ -85,6 +89,8 @@ type Store struct {
 	auditHandler http.Handler
 
 	policyLoads policyLoads
+	bridges     bridges
+	bridgeKeys  bridgeKeys
 
 	// The security events of every agent's stream, and the denials made
 	// from flows, on their way to the Security Events store.
@@ -864,7 +870,7 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 	for _, item := range clusterList.Items {
 		// Sentinel's own, for telling the pods on the host network apart. It
 		// is not a rule anyone wrote, and is kept as it is.
-		if item.GetName() == hostConnPolicyName {
+		if item.GetName() == hostConnPolicyName || s.isBridge(&item) {
 			continue
 		}
 		r, err := toRecord(item, "cluster")
@@ -879,6 +885,11 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 		return nil, fmt.Errorf("list TracingPolicyNamespaced: %w", err)
 	}
 	for _, item := range nsList.Items {
+		// A bridge is part of a change of another policy, and nobody's policy.
+		// Only one Sentinel made: see isBridge.
+		if s.isBridge(&item) {
+			continue
+		}
 		r, err := toRecord(item, "namespaced")
 		if err != nil {
 			return nil, err
@@ -903,6 +914,9 @@ func (s *Store) Get(ctx context.Context, name, namespace string) (PolicyRecord, 
 	}
 	if err != nil {
 		return PolicyRecord{}, fmt.Errorf("get policy %q: %w", name, err)
+	}
+	if s.isBridge(item) {
+		return PolicyRecord{}, fmt.Errorf("get policy %q: not found", name)
 	}
 	return toRecord(*item, scope)
 }
@@ -958,7 +972,17 @@ func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) 
 
 // Delete removes a policy by name and optional namespace.
 func (s *Store) Delete(ctx context.Context, name, namespace string) error {
-	var err error
+	// Its bridge first: left for a moment after the policy, it would go on
+	// stopping what the policy was deleted to let through.
+	orig, err := s.policies(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err == nil && s.isBridge(orig) {
+		return fmt.Errorf("delete policy %q: not found", name)
+	}
+	if err == nil {
+		if _, err := s.dropBridgeOf(ctx, namespace, orig, "the policy was deleted"); err != nil {
+			return fmt.Errorf("delete policy %q: %w", name, err)
+		}
+	}
 	if namespace != "" {
 		err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
 	} else {
@@ -1428,17 +1452,24 @@ func (s *Store) Enforcing(ctx context.Context) (enforcing, total int, err error)
 // having for all policies at once, for when enforcement is what is hurting.
 // The other direction is made one policy at a time, each after it has been
 // watched, and is not offered wholesale.
-func (s *Store) StopEnforcing(ctx context.Context) error {
+func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
 	records, err := s.List(ctx)
 	if err != nil {
-		return err
+		return nil, err
 	}
+	// Every one of them, also after one that could not be switched: this is
+	// the switch for when enforcement is what is hurting.
+	var failed []error
 	for _, r := range records {
-		if err := s.setPolicyAction(ctx, r.Name, r.Namespace, policy.ActionPost); err != nil {
-			return fmt.Errorf("policy %q: %w", r.Name, err)
+		bridge, err := s.setPolicyAction(ctx, r.Name, r.Namespace, policy.ActionPost)
+		if err != nil {
+			failed = append(failed, fmt.Errorf("policy %q: %w", r.Name, err))
+		}
+		if bridge != "" {
+			left = append(left, strings.TrimPrefix(bridge, "/"))
 		}
 	}
-	return nil
+	return left, errors.Join(failed...)
 }
 
 // modeAction is the Tetragon action a mode applies.
@@ -1462,24 +1493,30 @@ var probeFields = []string{"kprobes", "tracepoints", "uprobes", "lsmhooks"}
 // every field it does not know about. A policy applied with kubectl carrying
 // tracepoints, enforcers, matchNamespaces, tags or message lost them, and
 // nothing said so until the policy stopped doing what it was written to do.
-func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action string) error {
+func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action string) (left string, err error) {
 	var ri dynamic.ResourceInterface = s.client.Resource(tracingPolicyGVR)
 	if namespace != "" {
 		ri = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(namespace)
 	}
 	obj, err := ri.Get(ctx, name, metav1.GetOptions{})
 	if err != nil {
-		return err
+		return "", err
+	}
+	// Written at once, whatever change is under way: this is the switch for
+	// when enforcement is what is hurting. A bridge to Protect would go on
+	// killing until the next look at it.
+	if left, err = s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring"); err != nil {
+		return "", err
 	}
 	changed, held := rewriteActions(obj.Object, action)
 	if changed == 0 {
 		if held > 0 {
-			return ErrUnconditional
+			return left, ErrUnconditional
 		}
-		return nil // nothing to switch — leave the object untouched
+		return left, nil // nothing to switch — leave the object untouched
 	}
 	_, err = ri.Update(ctx, obj, metav1.UpdateOptions{})
-	return err
+	return left, err
 }
 
 // ErrUnconditional says a policy was asked to enforce and has nothing that can:
@@ -1587,6 +1624,9 @@ func preserveCreatedBy(obj, existing *unstructured.Unstructured) {
 }
 
 func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured.Unstructured, createdBy string) error {
+	if reserved(obj) {
+		return ErrReserved
+	}
 	setCreatedByAnnotation(obj, createdBy)
 	_, err := s.client.Resource(tracingPolicyGVR).Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
@@ -1606,6 +1646,9 @@ func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured
 }
 
 func (s *Store) applyNamespaced(ctx context.Context, ns, name string, obj *unstructured.Unstructured, createdBy string) error {
+	if reserved(obj) {
+		return ErrReserved
+	}
 	setCreatedByAnnotation(obj, createdBy)
 	_, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{})
 	if err == nil {
@@ -1710,7 +1753,8 @@ func detectMode(obj map[string]any) string {
 
 // SetPolicyMode updates the enforcement actions in a single policy.
 func (s *Store) SetPolicyMode(ctx context.Context, name, namespace, mode string) error {
-	return s.setPolicyAction(ctx, name, namespace, modeAction(mode))
+	_, err := s.setPolicyAction(ctx, name, namespace, modeAction(mode))
+	return err
 }
 
 // ListServicePodNames returns a map of "namespace/serviceName" → pod names

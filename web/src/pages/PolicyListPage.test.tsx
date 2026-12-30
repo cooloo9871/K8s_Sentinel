@@ -5,7 +5,7 @@ import type { PolicyRecord } from '../api/types'
 
 // The server: what the list answers with, read by read. The last answer is
 // repeated. Every read is counted.
-const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0 }))
+const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '' }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -19,7 +19,7 @@ vi.mock('../api/client', async (actual) => ({
       return structuredClone(answer)
     },
     delete: async () => {},
-    setMode: async () => {},
+    setMode: async () => { if (server.refuse) throw { response: { data: { error: server.refuse } } } },
   },
 }))
 vi.mock('../layout/AuthContext', () => ({ useAuth: () => ({ can: () => true, limited: false }) }))
@@ -49,7 +49,9 @@ beforeEach(() => {
   server.answers = []
   server.reads = 0
   server.hold = 0
+  server.refuse = ''
   toast.error.mockClear()
+  toast.success.mockClear()
 })
 afterEach(() => {
   cleanup()
@@ -212,5 +214,52 @@ describe('a change made on the list', () => {
     cleanup()
     await pass(60_000)
     expect(server.reads).toBe(1)
+  })
+})
+
+// A mode is switched behind a temporary policy, which takes seconds on every
+// node: the row says how far it is, and the policy is nobody's to change until
+// it has ended.
+describe('a policy whose mode is being switched', () => {
+  const changing = (loaded: number) => policy({ change: { mode: 'Protect', loaded, of: 3 } })
+
+  it('shows the mode it is going to and on how many nodes it is, and reads every second until it has ended', async () => {
+    server.answers = [[changing(0)], [changing(2)], [policy({ mode: 'Protect' })]]
+    await open()
+    const row = screen.getByText('block-shells').closest('tr') as HTMLElement
+    expect(row).toHaveTextContent('Protect')
+    expect(row).toHaveTextContent('0 / 3 nodes')
+    expect(row.querySelector('[role="combobox"]')).toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeDisabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeDisabled()
+
+    await pass(1000)
+    expect(server.reads).toBe(2)
+    expect(row).toHaveTextContent('2 / 3 nodes')
+
+    await pass(1000)
+    expect(server.reads).toBe(3)
+    expect(row).not.toHaveTextContent('nodes')
+    expect(row.querySelector('[role="combobox"]')).not.toBeNull()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    expect(screen.getByRole('button', { name: 'Delete' })).toBeEnabled()
+
+    await pass(60_000)
+    expect(server.reads).toBe(3)
+  })
+
+  it('goes on reading through a read that fails', async () => {
+    server.answers = [[changing(0)], new Error('502') as never, [changing(1)], [policy({ mode: 'Protect' })]]
+    await open()
+    await pass(3000)
+    expect(server.reads).toBe(4)
+    expect(screen.getByText('block-shells').closest('tr')).not.toHaveTextContent('nodes')
+  })
+
+  it('says why a change was not made', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it' })]]
+    await open()
+    expect(screen.getByText('Not changed: w2 did not load it')).toBeInTheDocument()
+    expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
   })
 })

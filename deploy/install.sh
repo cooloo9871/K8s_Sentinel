@@ -91,6 +91,25 @@ else
   unset audit_token
 fi
 
+# ── Key for temporary policies ───────────────────────────────────────────────
+# Sentinel marks the temporary policy of a change with a proof that it made
+# it, and checks it with this key: random, in a Secret of its own that only
+# Sentinel mounts, so that a restarted Sentinel still knows its own. A Secret
+# that is already there is kept as it is, and the key is never printed.
+bridge_secret="$(kubectl get secret sentinel-bridge-key -n sentinel-system --ignore-not-found -o name)"
+if [ -n "$bridge_secret" ]; then
+  echo "[bridge-key] the key Secret is already there, kept as it is"
+else
+  echo "[bridge-key] making a key in the Secret sentinel-bridge-key"
+  bridge_key="$(head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+  if [ "${#bridge_key}" -ne 64 ]; then
+    echo "[bridge-key] could not make a random key" >&2
+    exit 1
+  fi
+  printf '%s' "$bridge_key" | kubectl create secret generic sentinel-bridge-key -n sentinel-system --from-file=key=/dev/stdin
+  unset bridge_key
+fi
+
 # ── Sentinel ──────────────────────────────────────────────────────────────────
 
 # First, because the namespace is the first document in the manifest and

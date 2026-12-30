@@ -80,7 +80,8 @@ export const policyApi = {
   delete: (name: string, namespace?: string): Promise<void> =>
     api.delete(`/policies/${name}`, { params: { namespace } }),
 
-  setMode: (name: string, namespace: string | undefined, mode: 'Monitoring' | 'Protect'): Promise<void> =>
+  // 202 when the change was started and is not yet in force: the list says how far it is.
+  setMode: (name: string, namespace: string | undefined, mode: 'Monitoring' | 'Protect'): Promise<{ status: number } | void> =>
     api.put(`/policies/${name}/mode`, { mode }, { params: { namespace } }),
 
   // Limits a workload to the files its images came with. Reading them takes a
@@ -101,7 +102,8 @@ export const policyApi = {
 
 export const modeApi = {
   // Sets every tracing policy to Monitoring.
-  stop: (): Promise<void> => api.put('/mode', { mode: 'Monitoring' }),
+  // left: temporary policies that could not be removed, set to Monitoring instead.
+  stop: (): Promise<{ left?: string[] }> => api.put('/mode', { mode: 'Monitoring' }).then((r) => r.data),
 }
 
 export const namespaceApi = {
@@ -403,6 +405,9 @@ export interface AuditEntry {
   objects?: 'kept' | 'too large' | 'not read'
   // The resourceVersion the cluster gave the object after the change.
   resourceVersion?: string
+  // A change made behind a temporary policy: how long that was there, the
+  // nodes the change is on, and the ones it was not waited for or not seen on.
+  bridge?: { seconds: number; nodes?: string[]; notReady?: string[]; notConfirmed?: string[] }
 }
 
 export interface AuditUsage {
