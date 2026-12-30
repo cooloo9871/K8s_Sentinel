@@ -104,8 +104,9 @@ const EventProtectionLost = "protection-lost"
 type covLoss struct {
 	Since    time.Time `json:"since"`
 	Reported time.Time `json:"reported"`
-	// As of the last look.
-	notSelected, of int
+	// As last seen: written with the rest, and not a reason to write.
+	NotSelected int `json:"notSelected"`
+	Of          int `json:"of"`
 }
 
 // covOfPolicy is what is remembered of one policy.
@@ -449,11 +450,12 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			meant, isMeant := p.Meant[w]
 			if t == nil {
 				// No pod of it: nothing runs unprotected. Scaled to nothing
-				// it is still remembered; deleted, it is not.
-				delete(p.seen, w)
-				if _, ok := p.Lost[w]; ok {
-					delete(p.Lost, w)
-					c.dirty = true
+				// it is still remembered; deleted, it is not. A loss of it
+				// is not shown while nothing runs, and is the same loss when
+				// its pods are back outside the policy: a CronJob is not
+				// reported at each of its runs.
+				if loss := p.Lost[w]; loss != nil {
+					loss.NotSelected, loss.Of = 0, 0
 				}
 				if c.isThere(now, snap, w, exists, &asked) {
 					continue
@@ -482,7 +484,7 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 				continue
 			}
 			if loss := p.Lost[w]; loss != nil {
-				loss.notSelected, loss.of = t.uncovered, t.running
+				loss.NotSelected, loss.Of = t.uncovered, t.running
 				continue
 			}
 			if p.seen == nil {
@@ -500,7 +502,7 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			if p.Lost == nil {
 				p.Lost = map[string]*covLoss{}
 			}
-			p.Lost[w] = &covLoss{Since: since, Reported: now, notSelected: t.uncovered, of: t.running}
+			p.Lost[w] = &covLoss{Since: since, Reported: now, NotSelected: t.uncovered, Of: t.running}
 			c.dirty = true
 			events = append(events, lostEvent(now, r, w, t, since))
 		}
@@ -683,10 +685,14 @@ func (c *coverage) lost() []ProtectionLost {
 	for key, p := range c.policies {
 		policyNamespace, policy, _ := strings.Cut(key, "/")
 		for w, loss := range p.Lost {
+			if loss.Of == 0 {
+				// Nothing of it runs now.
+				continue
+			}
 			namespace, kind, name := splitWorkloadKey(w)
 			out = append(out, ProtectionLost{Policy: policy, PolicyNamespace: policyNamespace, LostWorkload: LostWorkload{
 				Kind: kind, Name: name, Namespace: namespace,
-				NotSelected: loss.notSelected, Of: loss.of, Since: loss.Since.UTC().Format(time.RFC3339),
+				NotSelected: loss.NotSelected, Of: loss.Of, Since: loss.Since.UTC().Format(time.RFC3339),
 			}})
 		}
 	}

@@ -246,8 +246,9 @@ func TestScaledToZeroIsNoLossAndIsRemembered(t *testing.T) {
 }
 
 // A CronJob between its runs has no pod and has lost nothing. A run with
-// other labels is reported once its pod has been seen for half a minute, and
-// a run that is over sooner never.
+// other labels is reported once its pods have been seen outside the policy
+// half a minute apart, in one run or in two, and reported once: not again at
+// each run.
 func TestCronJobBetweenRuns(t *testing.T) {
 	s := newLostScene(t)
 	s.policy("shop", "report-allow", "Protect", `{"podSelector":{"matchLabels":{"job":"report"}}}`)
@@ -264,14 +265,31 @@ func TestCronJobBetweenRuns(t *testing.T) {
 	s.quiet(2, "a short run")
 	delete(s.pods, "shop/report-x")
 	s.quiet(3, "after the short run")
-	// One that lasts.
+	// The next one: seen outside the policy a second time.
 	s.pod("shop", "CronJob/report", "report-y", "job=report2")
-	s.quiet(2, "a long run, not yet half a minute")
-	want(t, "a long run", s.look(), "critical shop/report-allow: CronJob shop/report 1 of 1")
-	// Over: the warning ends with it.
+	want(t, "the next run", s.look(), "critical shop/report-allow: CronJob shop/report 1 of 1")
+	// Over: nothing runs, and nothing is shown as lost.
 	delete(s.pods, "shop/report-y")
 	s.quiet(1, "the run is over")
-	want(t, "ended", s.standing())
+	want(t, "between runs", s.standing())
+	// The runs after it are the same loss: shown while they run, and not
+	// reported again.
+	for run := 0; run < 3; run++ {
+		s.pod("shop", "CronJob/report", fmt.Sprintf("report-z%d", run), "job=report2")
+		s.quiet(3, "a later run")
+		want(t, "a later run", s.standing(), "shop/report-allow: CronJob shop/report 1 of 1")
+		delete(s.pods, fmt.Sprintf("shop/report-z%d", run))
+		s.quiet(1, "between later runs")
+		want(t, "between later runs", s.standing())
+	}
+	// A run the policy selects again ends it, and the next loss is a new one.
+	s.pod("shop", "CronJob/report", "report-ok", "job=report")
+	s.quiet(1, "selected again")
+	delete(s.pods, "shop/report-ok")
+	s.quiet(1, "over")
+	s.pod("shop", "CronJob/report", "report-again", "job=report2")
+	s.quiet(2, "lost again, not yet half a minute")
+	want(t, "lost again", s.look(), "critical shop/report-allow: CronJob shop/report 1 of 1")
 }
 
 // A workload that was deleted, or whose namespace was, is forgotten without a
@@ -499,7 +517,7 @@ func TestTheMemoryIsKeptAcrossARestart(t *testing.T) {
 	}
 	s.c = restarted
 	want(t, "read back", s.remembers("shop/web-allow"), "shop/Deployment/web")
-	want(t, "still stands", s.standing(), "shop/api-allow: Deployment shop/api 0 of 0")
+	want(t, "still stands", s.standing(), "shop/api-allow: Deployment shop/api 1 of 1")
 	for i := 1; i <= 3; i++ {
 		delete(s.pods, fmt.Sprintf("shop/web-a-%d", i))
 	}
