@@ -83,7 +83,7 @@ spec:
                     # The same expression as internal/imagesig/pattern.go.
                     pattern: '^(\*|([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?/)?([a-z0-9]+([._-]+[a-z0-9]+)*/)*([a-z0-9]+([._-]+[a-z0-9]+)*|\*))$'
                     x-kubernetes-validations:
-                      - rule: "self == '*' || self.contains('/') || !self.contains('.')"
+                      - rule: "self == '*' || self.contains('/') || (!self.contains('.') && self != 'localhost')"
                         message: "to name every image of a registry, write its host and /*"
                 keys:
                   description: A signature by any one of them will do.
