@@ -144,6 +144,8 @@ describe('an image pattern', () => {
       expect(imageProblem(bad), bad).toBe(IMAGE_RULE)
     }
     expect(imageProblem('registry.example.com')).toBe('To name every image of a registry, write registry.example.com/*. ' + IMAGE_RULE)
+    expect(imageProblem('localhost')).toBe('To name every image of a registry, write localhost/*. ' + IMAGE_RULE)
+    expect(imageProblem('localhost/app')).toBe('')
     expect(signedImagesRuleValid({ ...rule(), images: ['registry.example.com/team*'] })).toBe(false)
   })
 })

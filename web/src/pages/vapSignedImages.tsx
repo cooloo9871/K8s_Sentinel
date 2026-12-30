@@ -44,7 +44,7 @@ export function imageProblem(text: string): string {
   if (image === '') return ''
   if (!IMAGE_PATTERN.test(image) || image.length > 512) return IMAGE_RULE
   // A container runtime would read a host alone as an image of Docker Hub.
-  if (!image.includes('/') && /[.:]/.test(image)) return `To name every image of a registry, write ${image}/*. ${IMAGE_RULE}`
+  if (!image.includes('/') && (/[.:]/.test(image) || image === 'localhost')) return `To name every image of a registry, write ${image}/*. ${IMAGE_RULE}`
   return ''
 }
 
