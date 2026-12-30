@@ -76,6 +76,8 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		{"policy.networking.k8s.io", "v1alpha1", "adminnetworkpolicies"}:            "AdminNetworkPolicyList",
 		{"cilium.io", "v2", "ciliumendpoints"}:                                      "CiliumEndpointList",
 		{"apiextensions.k8s.io", "v1", "customresourcedefinitions"}:                 "CustomResourceDefinitionList",
+		{"sentinel.io", "v1", "imagesignaturepolicies"}:                             "ImageSignaturePolicyList",
+		{"sentinel.io", "v1", "imagesignaturepolicybindings"}:                       "ImageSignaturePolicyBindingList",
 	} {
 		lists[schema.GroupVersionResource{Group: gvr[0], Version: gvr[1], Resource: gvr[2]}] = kind
 	}
