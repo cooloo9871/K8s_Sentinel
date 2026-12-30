@@ -19,6 +19,7 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/alert"
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
+	"github.com/cooloo9871/K8s_Sentinel/internal/imagesig"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/registry"
 	"github.com/cooloo9871/K8s_Sentinel/internal/rsyslog"
@@ -43,6 +44,9 @@ type Config struct {
 	Registries      *registry.Store
 	RegistryScans   *registry.Scanner
 	VulnGate        *vulngate.Gate
+	// What is known of which running images are signed. Left out, a tree
+	// has one that asks the registries entered under Registries.
+	ImageSurvey imageSurvey
 	// Active Directory, and where its settings are kept. Left out, a tree has
 	// one that is switched off.
 	Directory         Directory
@@ -66,6 +70,18 @@ func New(cfg Config) http.Handler {
 	// A tree built without a role store has the two built-in roles.
 	if cfg.Roles == nil {
 		cfg.Roles = auth.NewRoleStore("")
+	}
+	if cfg.ImageSurvey == nil {
+		cfg.ImageSurvey = imagesig.NewSurvey(imagesig.New(imagesig.Options{Registries: func() []imagesig.Registry {
+			if cfg.Registries == nil {
+				return nil
+			}
+			return cfg.Registries.ImageSignatureRegistries()
+		}}))
+	}
+	signed := &signedImages{store: cfg.Store, survey: cfg.ImageSurvey}
+	if cfg.Registries != nil {
+		signed.entered = cfg.Registries.ImageSignatureRegistries
 	}
 	if cfg.DirectorySettings == nil {
 		cfg.DirectorySettings = auth.NewDirectoryStore("")
@@ -219,6 +235,22 @@ func New(cfg Config) http.Handler {
 				r.Post("/api/vap-bindings", applyVAPBinding(cfg.Store))
 				r.Put("/api/vap-bindings/{name}", applyVAPBinding(cfg.Store))
 				r.Delete("/api/vap-bindings/{name}", deleteVAPBinding(cfg.Store))
+			})
+			// Signed Images: a rule type of the same page, kept in kinds of
+			// Sentinel's own; see imagesig.go.
+			r.Get("/api/signed-images/policies", bounded(listImagePolicies(cfg.Store, signed)))
+			r.Get("/api/signed-images/policies/{name}", bounded(getImagePolicy(cfg.Store)))
+			r.Get("/api/signed-images/policies/{name}/images", bounded(signed.list))
+			r.Get("/api/signed-images/bindings", bounded(listImageBindings(cfg.Store)))
+			r.Get("/api/signed-images/bindings/{name}", bounded(getImageBinding(cfg.Store)))
+			r.Group(func(r chi.Router) {
+				r.Use(need(auth.AreaAdmission, manage), logGate)
+				r.Post("/api/signed-images/policies", applyImagePolicy(cfg.Store))
+				r.Put("/api/signed-images/policies/{name}", applyImagePolicy(cfg.Store))
+				r.Delete("/api/signed-images/policies/{name}", deleteImagePolicy(cfg.Store))
+				r.Post("/api/signed-images/bindings", applyImageBinding(cfg.Store))
+				r.Put("/api/signed-images/bindings/{name}", applyImageBinding(cfg.Store))
+				r.Delete("/api/signed-images/bindings/{name}", deleteImageBinding(cfg.Store))
 			})
 		})
 

@@ -77,6 +77,13 @@ var auditRoutes = map[string]auditSpec{
 	"PUT /api/vap-bindings/{name}":    {kindBinding, verbChange, "Update admission binding"},
 	"DELETE /api/vap-bindings/{name}": {kindBinding, verbDelete, "Delete admission binding"},
 
+	"POST /api/signed-images/policies":          {kindAdmission, verbCreate, "Create Signed Images policy"},
+	"PUT /api/signed-images/policies/{name}":    {kindAdmission, verbChange, "Update Signed Images policy"},
+	"DELETE /api/signed-images/policies/{name}": {kindAdmission, verbDelete, "Delete Signed Images policy"},
+	"POST /api/signed-images/bindings":          {kindBinding, verbCreate, "Create Signed Images binding"},
+	"PUT /api/signed-images/bindings/{name}":    {kindBinding, verbChange, "Update Signed Images binding"},
+	"DELETE /api/signed-images/bindings/{name}": {kindBinding, verbDelete, "Delete Signed Images binding"},
+
 	"POST /api/quarantine":                     {kindPod, verbQuarantine, "Quarantine pod"},
 	"DELETE /api/quarantine/{namespace}/{pod}": {kindPod, verbRelease, "Release pod"},
 

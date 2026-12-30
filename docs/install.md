@@ -356,6 +356,7 @@ What to know before you start:
 - **The vulnerability databases age.** A scan knows the vulnerabilities published up to the day the databases were saved. Run `save` and `push` again on a schedule to refresh them
 - **A Tetragon or a Trivy Operator already in the cluster is left as it is**, as with the online installers, but for [one setting](#what-trivy-contacts) of a Trivy Operator in `sentinel-system`. For Tetragon, see [Requirements](#requirements) for the gRPC setting Sentinel needs
 - **Upgrading** is the same three steps with the new release's bundle. `install.sh` re-applies Sentinel's manifest, so the note under [Vulnerability scanning](#vulnerability-scanning) about re-applying it holds here too
+- **Signed Images needs nothing added.** No flag, and no image beyond the list: see [Installing and upgrading](signed-images.md#installing-and-upgrading) and [A cluster without a way out](signed-images.md#a-cluster-without-a-way-out)
 - **Uninstalling** uses the `uninstall.sh` in the bundle; see [Uninstall](#uninstall)
 
 ## Vulnerability scanning
@@ -437,6 +438,8 @@ kubectl delete clustersbomreports,clusterconfigauditreports,clusterrbacassessmen
 Leave these alone if you read them with another tool; Sentinel does not use them.
 
 **Re-applying `deploy/sentinel.yaml` puts back what the file says.** If you changed the Deployment or the Service by editing the file (a PersistentVolumeClaim in place of the `emptyDir`, a pinned image tag, a `NodePort`), carry those edits into the new file before applying it, or apply your own copy. Applied as it comes, the data volume goes back to `emptyDir`, which is an empty Sentinel with the `admin` / `admin` account. Changes made with `kubectl set env` or `kubectl patch`, and a `clusterIP` you chose, are kept. An `AUDIT_WEBHOOK_TOKEN` written in the file is dropped from the Deployment: the file now reads the [audit webhook's token](audit-webhook.md#the-token) from the Secret `sentinel-audit-webhook`, which is not touched. Where the variable took its value from that Secret nothing changes. Where it held the value itself, or took it from another Secret, `deploy/install.sh` and the installer Job put that value into the Secret before they apply the file; applying the file yourself, [put it there first](audit-webhook.md#upgrading-from-v0980-or-earlier), or the audit log is refused.
+
+**Upgrading from v0.100.0 or earlier, to a version with Signed Images:** re-apply `deploy/sentinel.yaml`. It defines the two kinds Signed Images policies are kept in, `ImageSignaturePolicy` and `ImageSignaturePolicyBinding`, and lets Sentinel write them. Upgraded by image alone, Sentinel runs as before, and the Signed Images rule on the Admission Policy page says that the file has to be applied; nothing else is affected. Going back to v0.100.0 needs nothing: it does not read the two kinds, and what was made stays in the cluster for the next upgrade. Each way of upgrading is listed under [Installing and upgrading](signed-images.md#installing-and-upgrading).
 
 **Upgrading from v0.98.0 or earlier, where the API server sends its audit log to Sentinel:** the audit webhook now takes nothing without a token. An API server that sends no token is refused from the moment Sentinel is upgraded, **Event Sources** shows the audit log as **Refused**, and Admission Events records nothing of it until the token is in the API server's file. Do the [three steps](audit-webhook.md#upgrading-from-v0980-or-earlier) first, in their order, and nothing is missed. A cluster that already sends a token and upgrades with `kubectl apply -f deploy/sentinel.yaml` reads the same section: a token written in its own copy of the file has to be put into a Secret first.
 
@@ -604,7 +607,7 @@ It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts
 |---|---|
 | `--dry-run` | Lists what would be deleted and deletes nothing |
 | `--keep-tetragon` | Leaves Tetragon alone, for a cluster where it was installed before Sentinel. The NetworkPolicy that limited its gRPC API to Sentinel is still removed, since it would let nobody in |
-| `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs |
+| `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, the Signed Images policies with their two kinds, and the Tetragon and Trivy CRDs |
 | `--yes` | Does not ask |
 
 Without `--purge` the policies stay and go on being enforced: network policies by Cilium or whichever CNI enforces them, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Tetragon is removed from the namespace it is found in; set `TETRAGON_NAMESPACE` to name another. With `--keep-tetragon` and Tetragon in `sentinel-system`, the namespace stays and everything in it that is not Tetragon's is removed. A Trivy Operator outside `sentinel-system` was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
@@ -769,6 +772,7 @@ quarantine label; everything else is read-only.
 | `cilium.io` | `ciliumendpoints` | get |
 | `admissionregistration.k8s.io` | `validatingadmissionpolicies`, `validatingadmissionpolicybindings` | CRUD |
 | `sentinel.io` | `vulnerabilitygates` | get, create, update |
+| `sentinel.io` | `imagesignaturepolicies`, `imagesignaturepolicybindings` | get, list, create, update, delete |
 | `""` (core) | `namespaces` | get, list |
 | `""` (core) | `pods` | get, list, watch, **patch** |
 | `""` (core) | `events` | get, list, watch |
