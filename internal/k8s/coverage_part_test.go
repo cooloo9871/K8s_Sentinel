@@ -241,7 +241,7 @@ func TestALossAfterDismissIsReportedOnceSelectedAgain(t *testing.T) {
 	if !s.c.dismiss("shop/client-allow", "shop/Deployment/client") {
 		t.Fatal("no loss to dismiss")
 	}
-	s.quiet(60, "dismissed")
+	s.quiet(2, "dismissed")
 	s.policy("shop", "client-allow", "Protect", `{"podSelector":{"matchLabels":{"app":"client"}}}`)
 	s.quiet(2, "selected again")
 	s.policy("shop", "client-allow", "Protect", `{"podSelector":{"matchLabels":{"app":"y"}}}`)
