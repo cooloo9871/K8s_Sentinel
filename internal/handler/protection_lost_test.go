@@ -19,6 +19,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/types"
 	dynfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/rest"
@@ -26,6 +27,7 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
+	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
 
 // lostServer is a cluster of two teams' namespaces, each with a StatefulSet
@@ -36,6 +38,7 @@ type lostServer struct {
 	h       http.Handler
 	store   *k8s.Store
 	log     *audit.Store
+	events  *security.Store
 	whole   *http.Cookie // an administrator of the whole cluster
 	limited *http.Cookie // an administrator of team-a
 	viewer  *http.Cookie // somebody who may only look, in the whole cluster
@@ -81,7 +84,7 @@ func newLostServer(t *testing.T) *lostServer {
 		for i := 0; i < 2; i++ {
 			s.pods = append(s.pods, &corev1.Pod{
 				ObjectMeta: metav1.ObjectMeta{
-					Namespace: ns, Name: fmt.Sprintf("web-%d", i), Labels: map[string]string{"app": "web"},
+					Namespace: ns, Name: fmt.Sprintf("web-%d", i), UID: types.UID(fmt.Sprintf("%s-web-%d", ns, i)), Labels: map[string]string{"app": "web"},
 					OwnerReferences: []metav1.OwnerReference{{Kind: "StatefulSet", Name: "web", Controller: &yes}},
 				},
 				Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app"}}},
@@ -128,7 +131,8 @@ func newLostServer(t *testing.T) *lostServer {
 	}
 	s.store = k8s.NewStore(s.dyn, typed, nil, "")
 	s.log = audit.NewStore(filepath.Join(dir, "audit.json"))
-	s.h = New(Config{Users: users, Secret: secret, Store: s.store, Audit: s.log})
+	s.events = security.NewStore(filepath.Join(dir, "events.json"))
+	s.h = New(Config{Users: users, Secret: secret, Store: s.store, Audit: s.log, Security: s.events})
 	s.whole, s.limited, s.viewer = session("root", auth.RoleAdmin, nil), session("alice", auth.RoleAdmin, []string{"team-a"}), session("vera", auth.RoleViewer, nil)
 	s.look(2)
 	return s
@@ -309,7 +313,12 @@ func TestDismissForgetsTheWorkload(t *testing.T) {
 	s.relabel("team-a", "web-v2")
 	s.relabel("team-b", "web-v2")
 	s.look(3)
-	s.reported()
+	for _, e := range s.store.LastSecurityEvents() {
+		s.events.Add(e)
+	}
+	if got := len(s.events.LostRecalled()); got != 4 {
+		t.Fatalf("%d losses in the stored events, want 4", got)
+	}
 	body := func(policyNs, policy, ns string) string {
 		return fmt.Sprintf(`{"policy":%q,"policyNamespace":%q,"kind":"StatefulSet","name":"web","namespace":%q}`, policy, policyNs, ns)
 	}
@@ -342,9 +351,16 @@ func TestDismissForgetsTheWorkload(t *testing.T) {
 	sameStrings(t, "after Dismiss", s.standing(s.whole), []string{
 		"/every-web: StatefulSet team-b/web 2 of 2", "team-b/web-allow: StatefulSet team-b/web 2 of 2",
 	})
-	// Forgotten: not reported again, however long it stays so.
+	// Not reported again, however long it stays so, and the stored events
+	// say that it was dismissed.
 	s.look(6)
 	sameStrings(t, "reported after Dismiss", s.reported(), nil)
+	var recalled []string
+	for _, l := range s.events.LostRecalled() {
+		recalled = append(recalled, l.PolicyNamespace+"/"+l.Policy+": "+l.LostWorkload.String())
+	}
+	sort.Strings(recalled)
+	sameStrings(t, "in the stored events after Dismiss", recalled, []string{"/every-web: StatefulSet team-b/web", "team-b/web-allow: StatefulSet team-b/web"})
 
 	if w := do(s.h, s.limited, http.MethodPost, "/api/protection-lost/dismiss", body("team-a", "web-allow", "team-a")); w.Code != http.StatusNotFound || !strings.Contains(w.Body.String(), "this warning has ended") {
 		t.Errorf("a warning that has ended: %d %s", w.Code, w.Body)
@@ -451,4 +467,41 @@ func TestAPolicyDeletedInSentinelIsNotALoss(t *testing.T) {
 	}
 	s.look(4)
 	sameStrings(t, "reported", s.reported(), []string{"web-allow: team-b StatefulSet/web"})
+}
+
+// An event of several workloads a policy lost at once is shown to an account
+// limited to some namespaces with the workloads of those, and not at all when
+// none is.
+func TestAnEventOfSeveralWorkloadsIsShownByNamespace(t *testing.T) {
+	e := security.Event{Namespace: "", Pod: "3 workloads", PolicyName: "all", Lost: &k8s.LostDetail{
+		Mode: "Protect", NotSelected: 5, Of: 6, Count: 3, Since: "2026-12-30T10:00:00Z",
+		Workloads: []k8s.LostWorkload{
+			{Kind: "Deployment", Name: "api", Namespace: "team-a", NotSelected: 1, Of: 2},
+			{Kind: "Deployment", Name: "web", Namespace: "team-a", NotSelected: 2, Of: 2},
+			{Kind: "StatefulSet", Name: "db", Namespace: "team-b", NotSelected: 2, Of: 2},
+		},
+		Dismissed: []string{"team-a/Deployment/api", "team-b/StatefulSet/db"},
+	}}
+	if got, ok := eventFor(nil, e); !ok || !reflect.DeepEqual(got, e) {
+		t.Errorf("the whole cluster: %+v %v", got, ok)
+	}
+	got, ok := eventFor(scope{"team-a", "team-c"}, e)
+	if !ok || got.Namespace != "team-a" || got.Pod != "2 workloads" || got.Lost.Count != 2 || len(got.Lost.Workloads) != 2 ||
+		got.Lost.NotSelected != 3 || got.Lost.Of != 4 || !reflect.DeepEqual(got.Lost.Dismissed, []string{"team-a/Deployment/api"}) {
+		t.Errorf("team-a: %+v %+v %v", got, got.Lost, ok)
+	}
+	got, ok = eventFor(scope{"team-b"}, e)
+	if !ok || got.Namespace != "team-b" || got.Pod != "StatefulSet/db" || got.Lost.Count != 0 || got.Lost.Workloads != nil ||
+		got.Lost.Kind != "StatefulSet" || got.Lost.Name != "db" || got.Lost.NotSelected != 2 || got.Lost.Of != 2 {
+		t.Errorf("team-b: %+v %+v %v", got, got.Lost, ok)
+	}
+	if _, ok := eventFor(scope{"team-c"}, e); ok {
+		t.Error("shown to an account of another namespace")
+	}
+	if e.Lost.Count != 3 || len(e.Lost.Workloads) != 3 || e.Pod != "3 workloads" {
+		t.Errorf("the stored event was changed: %+v", e.Lost)
+	}
+	if got := eventsFor(scope{"team-b"}, []security.Event{e, {Namespace: "team-a", Pod: "web-0"}, {Namespace: "team-b", Pod: "web-1"}}); len(got) != 2 || got[1].Pod != "web-1" {
+		t.Errorf("a list: %+v", got)
+	}
 }

@@ -364,9 +364,11 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 		if current, err := s.bridgeOf(ctx, namespace, string(orig.GetUID())); err == nil && current != nil {
 			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
 		}
-		if _, err := ri.Update(ctx, target, metav1.UpdateOptions{}); err != nil {
+		written, err := ri.Update(ctx, target, metav1.UpdateOptions{})
+		if err != nil {
 			return false, err
 		}
+		s.wrote(ctx, orig, written)
 		s.bridges.mu.Lock()
 		delete(s.bridges.failed, policyKey(namespace, name))
 		s.bridges.mu.Unlock()
@@ -1024,7 +1026,10 @@ func (s *Store) writeBridged(ctx context.Context, orig, bridge *unstructured.Uns
 	}
 	next := bridged(orig, bridge)
 	marked(next, "written", bridge.GetUID())
-	_, err = ri.Update(ctx, next, metav1.UpdateOptions{})
+	written, err := ri.Update(ctx, next, metav1.UpdateOptions{})
+	if err == nil {
+		s.wrote(ctx, orig, written)
+	}
 	return err
 }
 
@@ -1477,12 +1482,14 @@ func (s *Store) ApplyWithoutBridge(ctx context.Context, name, namespace, by stri
 		b.mu.Unlock()
 		return ErrChangedSince
 	}
-	if _, err := ri.Update(ctx, bridged(orig, f.bridge), metav1.UpdateOptions{}); err != nil {
+	written, err := ri.Update(ctx, bridged(orig, f.bridge), metav1.UpdateOptions{})
+	if err != nil {
 		if k8serrors.IsConflict(err) {
 			return ErrChangedSince
 		}
 		return err
 	}
+	s.wrote(ctx, orig, written)
 	b.mu.Lock()
 	delete(b.failed, key)
 	b.mu.Unlock()

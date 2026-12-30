@@ -85,8 +85,19 @@ func buildSlackText(p WebhookPayload) string {
 		lines = append(lines, fmt.Sprintf("*Policy:* `%s`", p.PolicyName))
 	}
 	if l := p.Lost; l != nil {
-		lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", l.Kind, p.Namespace, l.Name),
-			fmt.Sprintf("*Not selected:* %d of %d pods", l.NotSelected, l.Of))
+		if l.Count > 0 {
+			names := make([]string, 0, len(l.Workloads))
+			for _, w := range l.Workloads {
+				names = append(names, w.String())
+			}
+			if more := l.Count - len(names); more > 0 {
+				names = append(names, fmt.Sprintf("and %d more", more))
+			}
+			lines = append(lines, fmt.Sprintf("*Workloads:* %d: %s", l.Count, strings.Join(names, ", ")))
+		} else {
+			lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", l.Kind, p.Namespace, l.Name))
+		}
+		lines = append(lines, fmt.Sprintf("*Not selected:* %d of %d pods", l.NotSelected, l.Of))
 		if l.PolicyGone {
 			lines = append(lines, "*Policy deleted*")
 		} else if l.Selector != "" {

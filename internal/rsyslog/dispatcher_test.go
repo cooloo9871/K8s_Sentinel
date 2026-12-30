@@ -46,4 +46,12 @@ func TestTheSyslogLineOfProtectionLost(t *testing.T) {
 	if !strings.HasPrefix(got, want) {
 		t.Errorf("line = %q, want it to begin %q", got, want)
 	}
+	got = buildMessage(k8s.TetragonEvent{
+		Type: k8s.EventProtectionLost, Function: k8s.EventProtectionLost, Pod: "22 workloads", PolicyName: "all",
+		Lost: &k8s.LostDetail{Mode: "Protect", NotSelected: 40, Of: 41, Count: 22, PolicyGone: true},
+	}, "critical")
+	want = "severity=CRITICAL type=protection-lost namespace= pod= policy=all mode=Protect not_selected=40 running=41 workloads=22"
+	if !strings.HasPrefix(got, want) {
+		t.Errorf("line = %q, want it to begin %q", got, want)
+	}
 }

@@ -52,3 +52,39 @@ func TestProtectionLostIsKeptAsASecurityEvent(t *testing.T) {
 		}
 	}
 }
+
+// With the memory of what the policies selected gone, the losses that stand
+// are those the stored events tell of: each workload of an event of several,
+// and none that somebody dismissed. That is kept with the events.
+func TestLossesAreRecalledFromTheEvents(t *testing.T) {
+	path := t.TempDir() + "/events.json"
+	s := NewStore(path)
+	now := time.Now().UTC()
+	s.Add(lostEvent("web", "web-allow", "Protect", now.Add(-time.Hour)))
+	s.Add(lostEvent("api", "web-allow", "Protect", now.Add(-time.Minute)))
+	gone := lostEvent("cart", "cart-allow", "Protect", now)
+	gone.Lost.PolicyGone = true
+	s.Add(gone)
+	s.Add(k8s.TetragonEvent{
+		Type: k8s.EventProtectionLost, Function: k8s.EventProtectionLost, Time: now.Format(time.RFC3339Nano), Pod: "2 workloads", PolicyName: "all",
+		Lost: &k8s.LostDetail{Mode: "Protect", Count: 2, Since: now.Format(time.RFC3339), Workloads: []k8s.LostWorkload{
+			{Kind: "StatefulSet", Name: "db", Namespace: "data"}, {Kind: "Deployment", Name: "web", Namespace: "shop"}}},
+	})
+	s.LostDismissed("shop", "web-allow", k8s.LostWorkload{Kind: "Deployment", Name: "api", Namespace: "shop"})
+	s.LostDismissed("", "all", k8s.LostWorkload{Kind: "StatefulSet", Name: "db", Namespace: "data"})
+	s.LostDismissed("", "all", k8s.LostWorkload{Kind: "StatefulSet", Name: "db", Namespace: "data"})
+	s.WaitForFlush()
+	for _, store := range []*Store{s, NewStore(path)} {
+		var got []string
+		for _, l := range store.LostRecalled() {
+			got = append(got, l.PolicyNamespace+"/"+l.Policy+": "+l.LostWorkload.String()+" since "+l.Since)
+		}
+		want := []string{
+			"/all: Deployment shop/web since " + now.Format(time.RFC3339),
+			"shop/web-allow: Deployment shop/web since " + now.Add(-time.Hour).Format(time.RFC3339),
+		}
+		if len(got) != 2 || got[0] != want[0] || got[1] != want[1] {
+			t.Errorf("recalled %q, want %q", got, want)
+		}
+	}
+}

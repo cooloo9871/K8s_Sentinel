@@ -4,6 +4,7 @@ import (
 	"container/list"
 	"context"
 	"log"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -566,4 +567,62 @@ func (s *Store) Run(ctx context.Context, k8sStore *k8s.Store) {
 // otherwise race with the removal of its own temporary directory.
 func (s *Store) WaitForFlush() {
 	s.flushWG.Wait()
+}
+
+// LostRecalled is the losses the stored events tell of and nobody dismissed,
+// the latest first: what Sentinel goes by when its memory of what the
+// policies selected is gone. See k8s.Store.StartCoverage.
+func (s *Store) LostRecalled() []k8s.ProtectionLost {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	var out []k8s.ProtectionLost
+	for _, e := range s.list() {
+		l := e.Lost
+		if l == nil || l.PolicyGone {
+			continue
+		}
+		workloads := l.Workloads
+		if l.Count == 0 {
+			workloads = []k8s.LostWorkload{{Kind: l.Kind, Name: l.Name, Namespace: e.Namespace}}
+		}
+		for _, w := range workloads {
+			if slices.Contains(l.Dismissed, w.Namespace+"/"+w.Kind+"/"+w.Name) {
+				continue
+			}
+			w.Since = l.Since
+			out = append(out, k8s.ProtectionLost{Policy: e.PolicyName, PolicyNamespace: l.PolicyNamespace, LostWorkload: w})
+		}
+	}
+	return out
+}
+
+// LostDismissed notes on the stored events of a loss that somebody dismissed
+// it.
+func (s *Store) LostDismissed(policyNamespace, policy string, w k8s.LostWorkload) {
+	key := w.Namespace + "/" + w.Kind + "/" + w.Name
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	changed := false
+	for _, l := range []*list.List{s.warnings, s.criticals} {
+		for el := l.Front(); el != nil; el = el.Next() {
+			r := el.Value.(*row)
+			d := r.Lost
+			if d == nil || r.PolicyName != policy || d.PolicyNamespace != policyNamespace || slices.Contains(d.Dismissed, key) {
+				continue
+			}
+			if d.Count == 0 && (r.Namespace != w.Namespace || d.Kind != w.Kind || d.Name != w.Name) ||
+				d.Count > 0 && !slices.ContainsFunc(d.Workloads, func(o k8s.LostWorkload) bool {
+					return o.Namespace == w.Namespace && o.Kind == w.Kind && o.Name == w.Name
+				}) {
+				continue
+			}
+			next := *d
+			next.Dismissed = append(slices.Clone(d.Dismissed), key)
+			r.Lost = &next
+			changed = true
+		}
+	}
+	if changed {
+		s.flush()
+	}
 }

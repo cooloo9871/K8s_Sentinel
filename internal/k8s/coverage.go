@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -15,35 +16,44 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
-// A workload that loses its protection: a policy selected its pods, and now
-// pods of it run that the policy is not for. A new version with other labels,
-// a renamed container, a relabelled pod, a policy changed from outside
-// Sentinel. Nothing else in the cluster says so: the pods run, the policy is
-// loaded, and nothing is blocked or recorded any more.
+// A workload that loses its protection: a policy selected pods of it, and now
+// they run, or what took their place runs, and the policy is not for them. A
+// new version with other labels, a renamed container, a relabelled pod, a
+// policy changed from outside Sentinel. Nothing else in the cluster says so:
+// the pods run, the policy is loaded, and nothing is blocked or recorded any
+// more.
 //
-// Sentinel remembers which workloads each policy has selected (coverage.json
-// in the data folder) and looks every time the pods are read. It goes by what
-// is seen running outside the policy, never by a number going to zero: a
-// workload with no pod has lost nothing.
+// A loss is that something which was selected no longer is. It is not that
+// something of the workload is not selected: a policy for the pods with one
+// role, on one node or of one track selects part of a workload as it was
+// written to, and that is never reported. So there are two ways to lose:
+//
+//   - a pod the policy selected is still there and no longer selected;
+//   - a version of a workload the policy selected has no pod the policy is
+//     for, as the pods are made (wherever they run). Not of a workload in
+//     which the policy tells pods of one version apart: there it goes by
+//     something no version carries.
+//
+// Sentinel remembers which workloads each policy has selected, and which of
+// them in part (coverage.json in the data folder), and looks every time the
+// pods are read. It goes by what is seen outside the policy, never by a
+// number going to zero: a workload with no pod has lost nothing.
 
 const (
 	// lossAfter is for how long pods must be seen outside a policy before
 	// that is said. Labels changed in two steps, and a policy deleted and
 	// made again, are over before it.
 	lossAfter = 30 * time.Second
-	// meantFor is for how long at least a change somebody made on purpose
-	// keeps a policy and a workload from being reported: a change made
-	// through a temporary policy is in the cluster only after a while.
-	meantFor = 10 * time.Minute
-	// meantAtMost is when that ends whatever the pods look like.
-	meantAtMost = 24 * time.Hour
 	// existsEvery is how often a workload with no pod, and nothing else in
 	// the reading of the pods to show it is there, is looked up.
 	existsEvery = 10 * time.Minute
 	// existsAtATime is how many such are looked up after one reading.
 	existsAtATime = 20
+	// lostListed is how many workloads one event names.
+	lostListed = 100
 )
 
 // What is remembered at most: for one policy, and in all. A workload past
@@ -53,13 +63,12 @@ var (
 	maxWorkloadsInAll    = 30000
 )
 
-// LostWorkload is a workload a policy no longer selects all the running pods
-// of.
+// LostWorkload is a workload a policy no longer selects pods of.
 type LostWorkload struct {
 	Kind      string `json:"kind"`
 	Name      string `json:"name"`
 	Namespace string `json:"namespace"`
-	// The running pods of it the policy is not for, and all that run.
+	// The pods of it the policy lost, and all there are.
 	NotSelected int `json:"notSelected"`
 	Of          int `json:"of"`
 	// When that was first seen.
@@ -78,8 +87,8 @@ type ProtectionLost struct {
 // security event has. The event's namespace is the workload's, its pod is
 // "Kind/name" of the workload, and its policy the policy.
 type LostDetail struct {
-	Kind            string `json:"kind"`
-	Name            string `json:"name"`
+	Kind            string `json:"kind,omitempty"`
+	Name            string `json:"name,omitempty"`
 	PolicyNamespace string `json:"policyNamespace,omitempty"`
 	// The policy's mode: what was lost is blocking, or the record.
 	Mode        string `json:"mode"`
@@ -95,6 +104,13 @@ type LostDetail struct {
 	// The policy is not in the cluster any more, and nobody deleted it in
 	// Sentinel.
 	PolicyGone bool `json:"policyGone,omitempty"`
+	// A policy that lost several workloads at once says so in one event: how
+	// many, and which (the first lostListed). The event's pod is then
+	// "N workloads", and its namespace theirs when they share one.
+	Count     int            `json:"count,omitempty"`
+	Workloads []LostWorkload `json:"workloads,omitempty"`
+	// "namespace/Kind/name" of those somebody dismissed since.
+	Dismissed []string `json:"dismissed,omitempty"`
 }
 
 // EventProtectionLost is the type, and the function, of the security event.
@@ -107,6 +123,12 @@ type covLoss struct {
 	// As last seen: written with the rest, and not a reason to write.
 	NotSelected int `json:"notSelected"`
 	Of          int `json:"of"`
+	// The pods (UID) the policy selected and no longer does.
+	Pods []string `json:"pods,omitempty"`
+
+	// Taken from a stored event after the memory was lost: which pods is not
+	// known, and those found outside the policy are taken for them.
+	recalled bool
 }
 
 // covOfPolicy is what is remembered of one policy.
@@ -114,19 +136,22 @@ type covOfPolicy struct {
 	// "Protect", "Monitoring" or "Mixed", as last seen: what to say of a
 	// policy that is gone.
 	Mode string `json:"mode,omitempty"`
-	// "namespace/Kind/name" of every workload it has selected.
+	// "namespace/Kind/name" of every workload it has selected, and of those
+	// of them it selects in part: it told pods of one version apart, or
+	// somebody answered that the part it lost was meant to go.
 	Workloads map[string]struct{} `json:"-"`
-	Lost      map[string]*covLoss `json:"lost,omitempty"`
-	// Changes somebody made on purpose: a workload the policy was to stop
-	// selecting, or was dismissed for, and when.
-	Meant map[string]time.Time `json:"meant,omitempty"`
-	// Somebody deleted it in Sentinel, and when.
-	Deleted *time.Time `json:"deleted,omitempty"`
+	Partly    map[string]struct{} `json:"-"`
+	// By workload, as it is now: a pod that left its workload is one itself.
+	Lost map[string]*covLoss `json:"lost,omitempty"`
 
-	// Seen since: pods of a workload outside the policy, and the policy not
-	// in the cluster. Not kept across a restart: seen again, it starts again.
+	// Not kept across a restart, and started again after one: since when
+	// pods of a workload are seen lost, since when the policy is not in the
+	// cluster, the pods (UID) it selected at the last look with those it lost
+	// since, and the generation Sentinel last wrote it as.
 	seen map[string]time.Time
 	gone time.Time
+	sel  map[string]struct{}
+	gen  int64
 }
 
 type covFile struct {
@@ -136,6 +161,7 @@ type covFile struct {
 type covFilePolicy struct {
 	covOfPolicy
 	Workloads []string `json:"workloads,omitempty"`
+	Partly    []string `json:"partly,omitempty"`
 }
 
 // coverage is that memory. The zero value remembers nothing yet and is
@@ -148,6 +174,11 @@ type coverage struct {
 	held int
 	// The file was not there: what Deployments ran before is read once.
 	fresh bool
+	// A look was made since the start.
+	started bool
+	// Policies deleted in Sentinel (their UID), until a look no longer lists
+	// them: one that read the policies just before is not taken in by it.
+	deleted map[string]string
 	// When a workload with no pod was last looked up.
 	looked  map[string]time.Time
 	dirty   bool
@@ -170,8 +201,10 @@ func splitWorkloadKey(key string) (namespace, kind, name string) {
 }
 
 // load reads the file. One that is not there, or cannot be read, leaves the
-// memory to be filled by what is selected now.
-func (c *coverage) load(path string) {
+// memory to be filled by what is selected now, and by the losses the stored
+// events tell of (recalled, the latest first): those stand without being
+// reported again, as far as they are still found.
+func (c *coverage) load(path string, recalled []ProtectionLost) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	c.path = path
@@ -179,12 +212,25 @@ func (c *coverage) load(path string) {
 	c.held = 0
 	c.fresh = true
 	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
 	var f covFile
-	if err := json.Unmarshal(data, &f); err != nil {
-		log.Printf("coverage: %s cannot be read and is started again: %v", path, err)
+	if err == nil {
+		if err = json.Unmarshal(data, &f); err != nil {
+			log.Printf("coverage: %s cannot be read and is started again: %v", path, err)
+		}
+	}
+	if err != nil {
+		for _, l := range recalled {
+			p := c.policy(covKey(l.PolicyNamespace, l.Policy))
+			w := workloadKey(l.Namespace, Workload{Kind: l.Kind, Name: l.Name})
+			if p.Lost[w] != nil || !c.remember(p, w) {
+				continue
+			}
+			since, _ := time.Parse(time.RFC3339, l.Since)
+			if p.Lost == nil {
+				p.Lost = map[string]*covLoss{}
+			}
+			p.Lost[w] = &covLoss{Since: since, Reported: since, recalled: true}
+		}
 		return
 	}
 	c.fresh = false
@@ -201,9 +247,20 @@ func (c *coverage) load(path string) {
 			p.Workloads[w] = struct{}{}
 			c.held++
 		}
-		for w := range p.Lost {
-			if _, ok := p.Workloads[w]; !ok || p.Lost[w] == nil {
+		p.Partly = map[string]struct{}{}
+		for _, w := range fp.Partly {
+			if _, ok := p.Workloads[w]; ok {
+				p.Partly[w] = struct{}{}
+			}
+		}
+		p.sel = map[string]struct{}{}
+		for w, loss := range p.Lost {
+			if loss == nil {
 				delete(p.Lost, w)
+				continue
+			}
+			for _, uid := range loss.Pods {
+				p.sel[uid] = struct{}{}
 			}
 		}
 		c.policies[key] = &p
@@ -221,7 +278,11 @@ func (c *coverage) save() {
 		for w := range p.Workloads {
 			fp.Workloads = append(fp.Workloads, w)
 		}
+		for w := range p.Partly {
+			fp.Partly = append(fp.Partly, w)
+		}
 		sort.Strings(fp.Workloads)
+		sort.Strings(fp.Partly)
 		f.Policies[key] = fp
 	}
 	data, err := json.Marshal(f)
@@ -248,7 +309,7 @@ func (c *coverage) policy(key string) *covOfPolicy {
 	}
 	p := c.policies[key]
 	if p == nil {
-		p = &covOfPolicy{Workloads: map[string]struct{}{}}
+		p = &covOfPolicy{Workloads: map[string]struct{}{}, Partly: map[string]struct{}{}, sel: map[string]struct{}{}}
 		c.policies[key] = p
 		c.dirty = true
 	}
@@ -276,6 +337,7 @@ func (c *coverage) remember(p *covOfPolicy, w string) bool {
 func (c *coverage) forget(p *covOfPolicy, w string) {
 	if _, ok := p.Workloads[w]; ok {
 		delete(p.Workloads, w)
+		delete(p.Partly, w)
 		c.held--
 		c.dirty = true
 	}
@@ -284,6 +346,19 @@ func (c *coverage) forget(p *covOfPolicy, w string) {
 		c.dirty = true
 	}
 	delete(p.seen, w)
+}
+
+// partly says that the policy selects the workload in part, or no longer so.
+func (c *coverage) partly(p *covOfPolicy, w string, is bool) {
+	if _, was := p.Partly[w]; was == is {
+		return
+	}
+	if is {
+		p.Partly[w] = struct{}{}
+	} else {
+		delete(p.Partly, w)
+	}
+	c.dirty = true
 }
 
 func (c *coverage) drop(key string) {
@@ -326,6 +401,20 @@ func (pod *PodInfo) running() bool {
 	return false
 }
 
+// versionLabels are the labels that say which version of its workload a pod
+// is of: of a Deployment, a Rollout, a StatefulSet or DaemonSet, and which
+// run of a CronJob.
+var versionLabels = []string{"pod-template-hash", "rollouts-pod-template-hash", "controller-revision-hash", "batch.kubernetes.io/job-name", "job-name"}
+
+func (pod *PodInfo) version() string {
+	for _, l := range versionLabels {
+		if v, ok := pod.Labels[l]; ok {
+			return v
+		}
+	}
+	return ""
+}
+
 // workloadKeys is workloadKey of every pod, in the order of the pods.
 func (snap *podSnapshot) workloadKeys() []string {
 	snap.keysOnce.Do(func() {
@@ -350,69 +439,65 @@ func (snap *podSnapshot) keysWithin(namespace string) []string {
 	return keys[from : from+len(snap.within(namespace))]
 }
 
-// covTally is the pods of one workload, as one policy sees them.
-type covTally struct {
-	// Pods the policy is for, and the running ones among all and among
-	// those it is not for.
-	covered, running, uncovered int
-	// One of the latter.
-	outside *PodInfo
+// covPodOf is a pod as one policy sees it: selected, and for it as the pod
+// is made, on whatever node.
+type covPodOf struct {
+	pod            *PodInfo
+	selected, made bool
 }
 
-// tally counts the pods of the workloads a policy is for or remembers.
-func (snap *podSnapshot) tally(sel podSelection, nodeLabels map[string]map[string]string, remembered map[string]struct{}) map[string]*covTally {
-	out := map[string]*covTally{}
+// tally is the pods that are not over of the workloads a policy selects
+// pods of, remembers, or lost pods of, by workload.
+func (snap *podSnapshot) tally(sel podSelection, nodeLabels map[string]map[string]string, p *covOfPolicy) map[string][]covPodOf {
+	const selected, made, over = 1, 2, 4
 	pods, keys := snap.within(sel.namespace), snap.keysWithin(sel.namespace)
-	count := func(only map[string]*covTally) {
-		for i := range pods {
-			pod := &pods[i]
-			covered := sel.covers(pod, nodeLabels)
-			t := out[keys[i]]
-			if only != nil {
-				// The second time round: the pods the policy is not for, of
-				// workloads it turned out to be for.
-				if covered || t == nil {
-					continue
-				}
-				if _, was := remembered[keys[i]]; was {
-					continue
-				}
-			} else if !covered {
-				if _, was := remembered[keys[i]]; !was {
-					continue
-				}
-			}
-			if t == nil {
-				t = &covTally{}
-				out[keys[i]] = t
-			}
-			if covered {
-				t.covered++
-			}
-			if pod.running() {
-				t.running++
-				if !covered {
-					t.uncovered++
-					if t.outside == nil {
-						t.outside = pod
-					}
-				}
-			}
+	anyNode := sel
+	anyNode.nodes = nil
+	out := map[string][]covPodOf{}
+	is := make([]uint8, len(pods))
+	for i := range pods {
+		pod := &pods[i]
+		switch {
+		case pod.Over:
+			is[i] = over
+			continue
+		case sel.covers(pod, nodeLabels):
+			is[i] = selected | made
+		case sel.nodes != nil && anyNode.covers(pod, nil):
+			is[i] = made
+		}
+		if _, was := p.sel[pod.UID]; was || is[i]&selected != 0 {
+			out[keys[i]] = nil
 		}
 	}
-	count(nil)
-	for w := range out {
-		if _, was := remembered[w]; !was {
-			count(out)
-			break
+	for i := range pods {
+		if is[i] == over {
+			continue
 		}
+		of, ok := out[keys[i]]
+		if !ok {
+			_, ok = p.Workloads[keys[i]]
+			if _, lost := p.Lost[keys[i]]; !ok && !lost {
+				continue
+			}
+		}
+		out[keys[i]] = append(of, covPodOf{&pods[i], is[i]&selected != 0, is[i]&made != 0})
 	}
 	return out
 }
 
+// covReport is one workload of a loss that is reported.
+type covReport struct {
+	workload        string
+	notSelected, of int
+	since           time.Time
+	// One of the pods outside the policy.
+	outside *PodInfo
+}
+
 // look is one look at the cluster: what each policy selects is remembered,
-// and what a policy remembers and is no longer for, while it runs, is a loss.
-// It returns the events of the losses that are reported now. exists says of a
+// and what it selected and no longer does is a loss. It returns the events
+// of the losses that are reported now, one for each policy. exists says of a
 // workload with no pod whether it is there, and whether that could be told.
 func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord, exists func(workload string) (found, known bool)) []TetragonEvent {
 	c.mu.Lock()
@@ -421,107 +506,46 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 	var events []TetragonEvent
 	here := make(map[string]bool, len(records))
 	asked := 0
+	stale := false
 	for i := range records {
 		r := &records[i]
 		key := covKey(r.Namespace, r.Name)
+		if uid, ok := c.deleted[key]; ok && uid == r.UID {
+			// Read before it was deleted in Sentinel.
+			stale = true
+			continue
+		}
 		here[key] = true
 		p := c.policy(key)
+		if r.Generation < p.gen {
+			// Read before Sentinel last wrote it.
+			continue
+		}
 		if p.Mode != r.Mode {
 			p.Mode, c.dirty = r.Mode, true
 		}
 		p.gone = time.Time{}
-		if p.Deleted != nil && now.Sub(*p.Deleted) > meantAtMost {
-			p.Deleted, c.dirty = nil, true
-		}
-		sel := r.selection
-		nodeLabels, err := snap.nodeLabelsFor(sel)
+		nodeLabels, err := snap.nodeLabelsFor(r.selection)
 		if err != nil {
 			// Nothing is concluded from nodes that could not be read.
 			continue
 		}
-		tallies := snap.tally(sel, nodeLabels, p.Workloads)
-		for w, t := range tallies {
-			if t.covered > 0 {
-				c.remember(p, w)
-			}
-		}
-		for w := range p.Workloads {
-			t := tallies[w]
-			meant, isMeant := p.Meant[w]
-			if t == nil {
-				// No pod of it: nothing runs unprotected. Scaled to nothing
-				// it is still remembered; deleted, it is not. A loss of it
-				// is not shown while nothing runs, and is the same loss when
-				// its pods are back outside the policy: a CronJob is not
-				// reported at each of its runs.
-				if loss := p.Lost[w]; loss != nil {
-					loss.NotSelected, loss.Of = 0, 0
-				}
-				if c.isThere(now, snap, w, exists, &asked) {
-					continue
-				}
-				c.forget(p, w)
-				continue
-			}
-			partly := t.uncovered > 0 && t.covered > 0
-			if isMeant && (now.Sub(meant) > meantAtMost || now.Sub(meant) > meantFor && !partly) {
-				delete(p.Meant, w)
-				isMeant, c.dirty = false, true
-			}
-			if t.running == 0 {
-				// Pods of it, and none running: a Job that is over, pods
-				// that are starting. As with no pod.
-				if loss := p.Lost[w]; loss != nil {
-					loss.NotSelected, loss.Of = 0, 0
-				}
-				continue
-			}
-			if t.uncovered == 0 {
-				delete(p.seen, w)
-				if _, ok := p.Lost[w]; ok {
-					delete(p.Lost, w)
-					c.dirty = true
-				}
-				continue
-			}
-			if isMeant {
-				// As somebody meant it to be, or on its way there.
-				if t.covered == 0 {
-					c.forget(p, w)
-				}
-				continue
-			}
-			if loss := p.Lost[w]; loss != nil {
-				loss.NotSelected, loss.Of = t.uncovered, t.running
-				continue
-			}
-			if p.seen == nil {
-				p.seen = map[string]time.Time{}
-			}
-			since, was := p.seen[w]
-			if !was {
-				p.seen[w] = now
-				continue
-			}
-			if now.Sub(since) < lossAfter {
-				continue
-			}
-			delete(p.seen, w)
-			if p.Lost == nil {
-				p.Lost = map[string]*covLoss{}
-			}
-			p.Lost[w] = &covLoss{Since: since, Reported: now, NotSelected: t.uncovered, Of: t.running}
-			c.dirty = true
-			events = append(events, lostEvent(now, r, w, t, since))
+		if reports := c.lookAt(now, snap, r, p, nodeLabels, exists, &asked); len(reports) > 0 {
+			events = append(events, lostEvent(now, r, reports))
 		}
 	}
-	// Policies that are not there any more.
-	var running map[string]int
+	if !stale {
+		c.deleted = nil
+	}
+	// Policies that are not there any more. One that went while Sentinel was
+	// not looking is only forgotten: an older Sentinel may have deleted it.
+	first := !c.started
+	c.started = true
 	for key, p := range c.policies {
 		if here[key] {
 			continue
 		}
-		if p.Deleted != nil || len(p.Workloads) == 0 {
+		if first || len(p.Workloads) == 0 {
 			c.drop(key)
 			continue
 		}
@@ -532,23 +556,31 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 		if now.Sub(p.gone) < lossAfter {
 			continue
 		}
-		if running == nil {
-			running = map[string]int{}
-			keys := snap.workloadKeys()
-			for i := range snap.pods {
-				if snap.pods[i].running() {
-					running[keys[i]]++
-				}
+		// The pods it selected that still run, by workload.
+		at := map[string]*covReport{}
+		keys := snap.workloadKeys()
+		for i := range snap.pods {
+			pod := &snap.pods[i]
+			if _, was := p.sel[pod.UID]; !was || pod.Over || !pod.running() {
+				continue
 			}
+			r := at[keys[i]]
+			if r == nil {
+				r = &covReport{workload: keys[i], since: p.gone}
+				at[keys[i]] = r
+			}
+			r.notSelected++
+			r.of++
 		}
-		namespace, name, _ := strings.Cut(key, "/")
-		gone := PolicyRecord{Namespace: namespace, Name: name, Mode: p.Mode}
-		for w := range p.Workloads {
-			if n := running[w]; n > 0 {
-				e := lostEvent(now, &gone, w, &covTally{running: n, uncovered: n}, p.gone)
-				e.Lost.PolicyGone = true
-				events = append(events, e)
+		if len(at) > 0 {
+			namespace, name, _ := strings.Cut(key, "/")
+			reports := make([]covReport, 0, len(at))
+			for _, r := range at {
+				reports = append(reports, *r)
 			}
+			e := lostEvent(now, &PolicyRecord{Namespace: namespace, Name: name, Mode: p.Mode}, reports)
+			e.Lost.PolicyGone = true
+			events = append(events, e)
 		}
 		c.drop(key)
 	}
@@ -559,6 +591,155 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 	}
 	sort.Slice(events, func(i, j int) bool { return events[i].Pod+events[i].PolicyName < events[j].Pod+events[j].PolicyName })
 	return events
+}
+
+// lookAt is the look at one policy that is in the cluster.
+func (c *coverage) lookAt(now time.Time, snap *podSnapshot, r *PolicyRecord, p *covOfPolicy, nodeLabels map[string]map[string]string, exists func(string) (bool, bool), asked *int) []covReport {
+	tallies := snap.tally(r.selection, nodeLabels, p)
+	sel := map[string]struct{}{}
+	var reports []covReport
+	// A version of the workload: how many of its pods the policy is for as
+	// they are made, and how many it is not for and never selected.
+	type version struct {
+		name        string
+		made, never int
+	}
+	var versions []version
+	for w, pods := range tallies {
+		loss := p.Lost[w]
+		_, remembered := p.Workloads[w]
+		if len(pods) == 0 {
+			continue
+		}
+		if loss != nil && loss.recalled {
+			loss.recalled = false
+			for _, pod := range pods {
+				if !pod.selected {
+					p.sel[pod.pod.UID] = struct{}{}
+				}
+			}
+		}
+		versions = versions[:0]
+		of := func(pod *PodInfo) *version {
+			name := pod.version()
+			for i := range versions {
+				if versions[i].name == name {
+					return &versions[i]
+				}
+			}
+			versions = append(versions, version{name: name})
+			return &versions[len(versions)-1]
+		}
+		selected, made, never, mixed := 0, 0, 0, false
+		for _, pod := range pods {
+			v := of(pod.pod)
+			if pod.selected {
+				selected++
+				sel[pod.pod.UID] = struct{}{}
+			}
+			if _, was := p.sel[pod.pod.UID]; pod.made {
+				v.made++
+				made++
+			} else if !was {
+				v.never++
+				never++
+			}
+		}
+		whole := made == len(pods)
+		for _, v := range versions {
+			mixed = mixed || v.made > 0 && v.never > 0
+		}
+		switch {
+		case !remembered && selected > 0:
+			// As it is found: what it does not select of it now was never
+			// selected.
+			if remembered = c.remember(p, w); remembered {
+				c.partly(p, w, never > 0)
+			}
+		case remembered && mixed:
+			c.partly(p, w, true)
+		case remembered && whole:
+			c.partly(p, w, false)
+		}
+		_, partly := p.Partly[w]
+		lost, runs := 0, false
+		var uids []string
+		var outside *PodInfo
+		for _, pod := range pods {
+			if pod.selected {
+				continue
+			}
+			// In a workload the policy selects in part, a pod that is no
+			// longer selected may have passed its role to another: only when
+			// none is selected any more is that a loss.
+			_, was := p.sel[pod.pod.UID]
+			was = was && (!partly || selected == 0)
+			if !was && !(remembered && !partly && !pod.made && of(pod.pod).made == 0) {
+				continue
+			}
+			lost++
+			runs = runs || pod.pod.running()
+			if was {
+				// Still there: it stays one the policy selected.
+				sel[pod.pod.UID] = struct{}{}
+				uids = append(uids, pod.pod.UID)
+			}
+			if outside == nil {
+				outside = pod.pod
+			}
+		}
+		switch since, seen := p.seen[w]; {
+		case lost == 0:
+			delete(p.seen, w)
+			if loss != nil {
+				delete(p.Lost, w)
+				c.dirty = true
+			}
+		case loss != nil:
+			loss.NotSelected, loss.Of = lost, len(pods)
+			if !slices.Equal(loss.Pods, uids) {
+				loss.Pods, c.dirty = uids, true
+			}
+		case !seen:
+			if runs {
+				if p.seen == nil {
+					p.seen = map[string]time.Time{}
+				}
+				p.seen[w] = now
+			}
+		case now.Sub(since) >= lossAfter:
+			delete(p.seen, w)
+			if p.Lost == nil {
+				p.Lost = map[string]*covLoss{}
+			}
+			p.Lost[w] = &covLoss{Since: since, Reported: now, NotSelected: lost, Of: len(pods), Pods: uids}
+			c.dirty = true
+			reports = append(reports, covReport{workload: w, notSelected: lost, of: len(pods), since: since, outside: outside})
+		}
+	}
+	// What has no pod that is not over: nothing of it runs unprotected.
+	// Scaled to nothing it is still remembered; deleted, it is not. A loss
+	// of it is not shown meanwhile, and is the same loss when its pods are
+	// back outside the policy: a CronJob is not reported at each of its runs.
+	none := func(w string) {
+		if len(tallies[w]) > 0 {
+			return
+		}
+		if loss := p.Lost[w]; loss != nil {
+			loss.NotSelected, loss.Of = 0, 0
+		}
+		if !c.isThere(now, snap, w, exists, asked) {
+			c.forget(p, w)
+		}
+	}
+	for w := range p.Workloads {
+		none(w)
+	}
+	for w := range p.Lost {
+		none(w)
+	}
+	p.sel = sel
+	return reports
 }
 
 // isThere reports whether a workload with no pod is still in the cluster.
@@ -604,16 +785,45 @@ var controllerLabels = map[string]bool{
 	"controller-uid": true, "job-name": true,
 }
 
-// lostEvent is the security event of a loss.
-func lostEvent(now time.Time, r *PolicyRecord, workload string, t *covTally, since time.Time) TetragonEvent {
-	namespace, kind, name := splitWorkloadKey(workload)
-	d := &LostDetail{
-		Kind: kind, Name: name, PolicyNamespace: r.Namespace, Mode: r.Mode,
-		NotSelected: t.uncovered, Of: t.running,
-		Selector: r.selection.String(),
-		Since:    since.UTC().Format(time.RFC3339),
+// lostEvent is the security event of what one policy lost at one look: a
+// workload, or several.
+func lostEvent(now time.Time, r *PolicyRecord, reports []covReport) TetragonEvent {
+	sort.Slice(reports, func(i, j int) bool { return reports[i].workload < reports[j].workload })
+	d := &LostDetail{PolicyNamespace: r.Namespace, Mode: r.Mode, Selector: r.selection.String()}
+	e := TetragonEvent{
+		Type:       EventProtectionLost,
+		Function:   EventProtectionLost,
+		Time:       now.UTC().Format(time.RFC3339Nano),
+		PolicyName: r.Name,
+		Lost:       d,
 	}
-	if pod := t.outside; pod != nil {
+	since := reports[0].since
+	for i, report := range reports {
+		namespace, kind, name := splitWorkloadKey(report.workload)
+		d.NotSelected += report.notSelected
+		d.Of += report.of
+		if report.since.Before(since) {
+			since = report.since
+		}
+		switch {
+		case i == 0:
+			e.Namespace = namespace
+		case e.Namespace != namespace:
+			e.Namespace = ""
+		}
+		if len(reports) == 1 {
+			d.Kind, d.Name, e.Pod = kind, name, kind+"/"+name
+		} else if i < lostListed {
+			d.Workloads = append(d.Workloads, LostWorkload{Kind: kind, Name: name, Namespace: namespace, NotSelected: report.notSelected, Of: report.of})
+		}
+	}
+	d.Since = since.UTC().Format(time.RFC3339)
+	if len(reports) > 1 {
+		d.Count = len(reports)
+		e.Pod = fmt.Sprintf("%d workloads", len(reports))
+		return e
+	}
+	if pod := reports[0].outside; pod != nil {
 		labels := make([]string, 0, len(pod.Labels))
 		for k, v := range pod.Labels {
 			// What its controller gave it says nothing of why, unless the
@@ -631,15 +841,7 @@ func lostEvent(now time.Time, r *PolicyRecord, workload string, t *covTally, sin
 			}
 		}
 	}
-	return TetragonEvent{
-		Type:       EventProtectionLost,
-		Function:   EventProtectionLost,
-		Time:       now.UTC().Format(time.RFC3339Nano),
-		Namespace:  namespace,
-		Pod:        kind + "/" + name,
-		PolicyName: r.Name,
-		Lost:       d,
-	}
+	return e
 }
 
 // String is the selection as somebody would write it: "app=web, tier in (a,
@@ -694,7 +896,7 @@ func (c *coverage) lost() []ProtectionLost {
 		policyNamespace, policy, _ := strings.Cut(key, "/")
 		for w, loss := range p.Lost {
 			if loss.Of == 0 {
-				// Nothing of it runs now.
+				// Nothing of it is there now.
 				continue
 			}
 			namespace, kind, name := splitWorkloadKey(w)
@@ -714,10 +916,11 @@ func (c *coverage) lost() []ProtectionLost {
 	return out
 }
 
-// dismiss forgets that a policy selected a workload, and says whether a loss
-// of it stood. A policy that still selects some of its pods is not reported
-// for it again while that lasts.
-func (c *coverage) dismiss(now time.Time, policy, workload string) bool {
+// dismiss is the answer that what a policy lost of a workload was meant to
+// go, and says whether a loss of it stood. The policy then selects the
+// workload in part, or not at all, and nothing of that is reported until it
+// has selected all of it again.
+func (c *coverage) dismiss(policy, workload string) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.save()
@@ -725,46 +928,83 @@ func (c *coverage) dismiss(now time.Time, policy, workload string) bool {
 	if p == nil || p.Lost[workload] == nil {
 		return false
 	}
+	loss := p.Lost[workload]
+	for _, uid := range loss.Pods {
+		delete(p.sel, uid)
+	}
+	if _, ok := p.Workloads[workload]; ok && loss.NotSelected < loss.Of {
+		delete(p.Lost, workload)
+		delete(p.seen, workload)
+		c.partly(p, workload, true)
+		c.dirty = true
+		return true
+	}
 	c.forget(p, workload)
-	c.mean(p, workload, now)
 	return true
 }
 
-func (c *coverage) mean(p *covOfPolicy, workload string, now time.Time) {
-	if p.Meant == nil {
-		p.Meant = map[string]time.Time{}
-	}
-	p.Meant[workload] = now
-	delete(p.seen, workload)
-	if _, ok := p.Lost[workload]; ok {
-		delete(p.Lost, workload)
-	}
-	c.dirty = true
-}
-
-// meantToStop is told that somebody changed a policy in Sentinel so that it
-// stops selecting these workloads: that is not reported.
-func (c *coverage) meantToStop(now time.Time, policy string, workloads []string) {
-	if len(workloads) == 0 {
-		return
-	}
+// wrote is told that Sentinel wrote a policy, so that it selects is and no
+// longer was: what it stops selecting by that, somebody meant. gen is the
+// generation it was written as. Without the pods (snap is nil) nothing of
+// the policy is taken as selected before.
+func (c *coverage) wrote(policy string, gen int64, snap *podSnapshot, was, is podSelection, nodesWas, nodesIs map[string]map[string]string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.save()
 	p := c.policy(policy)
-	for _, w := range workloads {
-		c.mean(p, w, now)
+	p.gen = gen
+	if snap == nil {
+		p.sel = map[string]struct{}{}
+		for w := range p.Workloads {
+			c.partly(p, w, true)
+		}
+		return
+	}
+	anyNode := is
+	anyNode.nodes = nil
+	stops, still := map[string]bool{}, map[string]bool{}
+	pods, keys := snap.within(is.namespace), snap.keysWithin(is.namespace)
+	for i := range pods {
+		pod := &pods[i]
+		if pod.Over {
+			continue
+		}
+		if anyNode.covers(pod, nil) {
+			still[keys[i]] = true
+		}
+		if was.covers(pod, nodesWas) && !is.covers(pod, nodesIs) {
+			stops[keys[i]] = true
+			delete(p.sel, pod.UID)
+		}
+	}
+	for w := range stops {
+		if _, ok := p.Lost[w]; ok {
+			delete(p.Lost, w)
+			c.dirty = true
+		}
+		delete(p.seen, w)
+		if _, ok := p.Workloads[w]; !ok {
+			continue
+		}
+		if still[w] {
+			c.partly(p, w, true)
+		} else {
+			c.forget(p, w)
+		}
 	}
 }
 
-// meantToDelete is told that somebody deletes a policy in Sentinel.
-func (c *coverage) meantToDelete(now time.Time, policy string) {
+// deletedInSentinel is told that somebody deleted a policy in Sentinel.
+func (c *coverage) deletedInSentinel(policy, uid string) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	defer c.save()
-	if p := c.policies[policy]; p != nil {
-		p.Deleted, p.Lost, p.seen = &now, nil, nil
-		c.dirty = true
+	c.drop(policy)
+	if uid != "" {
+		if c.deleted == nil {
+			c.deleted = map[string]string{}
+		}
+		c.deleted[policy] = uid
 	}
 }
 
@@ -772,9 +1012,10 @@ func (c *coverage) meantToDelete(now time.Time, policy string) {
 
 // StartCoverage reads what the policies selected from path, and from then on
 // looks at every reading of the pods, until ctx ends. What it finds lost is
-// queued as a security event.
-func (s *Store) StartCoverage(ctx context.Context, path string) {
-	s.coverage.load(path)
+// queued as a security event. recalled is the losses the stored events tell
+// of, the latest first: what is gone by without the file.
+func (s *Store) StartCoverage(ctx context.Context, path string, recalled []ProtectionLost) {
+	s.coverage.load(path, recalled)
 	go func() {
 		for {
 			// With the next reading of the pods, which this asks for when
@@ -916,9 +1157,11 @@ func (s *Store) workloadExists(ctx context.Context, workload string) (found, kno
 	case "ReplicaSet":
 		_, err = s.typed.AppsV1().ReplicaSets(namespace).Get(ctx, name, metav1.GetOptions{ResourceVersion: fromCache.ResourceVersion})
 	case "CronJob":
-		// Sentinel may read Jobs and not CronJobs: one that has no Job now
-		// is taken as gone.
-		return false, true
+		// An install from before Sentinel asked to read CronJobs may not: it
+		// is then taken as there.
+		if _, err = s.typed.BatchV1().CronJobs(namespace).Get(ctx, name, metav1.GetOptions{ResourceVersion: fromCache.ResourceVersion}); apierrors.IsForbidden(err) {
+			return true, true
+		}
 	case "Job":
 		_, err = s.typed.BatchV1().Jobs(namespace).Get(ctx, name, metav1.GetOptions{ResourceVersion: fromCache.ResourceVersion})
 	default:
@@ -973,10 +1216,10 @@ func (s *Store) ProtectionLost() []ProtectionLost {
 	return []ProtectionLost{}
 }
 
-// DismissProtectionLost makes Sentinel forget that the policy selected the
-// workload. It reports whether a loss of it stood.
+// DismissProtectionLost is the answer that what the policy lost of the
+// workload was meant to go. It reports whether a loss of it stood.
 func (s *Store) DismissProtectionLost(policyNamespace, policy string, workload LostWorkload) bool {
-	return s.coverage.dismiss(s.podsClock()(), covKey(policyNamespace, policy),
+	return s.coverage.dismiss(covKey(policyNamespace, policy),
 		workloadKey(workload.Namespace, Workload{Kind: workload.Kind, Name: workload.Name}))
 }
 
@@ -1042,19 +1285,27 @@ func (s *Store) StopsSelecting(ctx context.Context, namespace, name string, spec
 	return out, nil
 }
 
-// MeantToStopSelecting is told that the policy is being changed in Sentinel
-// and stops selecting these workloads.
-func (s *Store) MeantToStopSelecting(namespace, name string, workloads []LostWorkload) {
-	keys := make([]string, len(workloads))
-	for i, w := range workloads {
-		keys[i] = workloadKey(w.Namespace, Workload{Kind: w.Kind, Name: w.Name})
+// wrote is told of every write Sentinel makes of a policy's content, when it
+// is made: at once, or at the end of a change behind a temporary policy.
+// What the policy stops selecting by it is no loss.
+func (s *Store) wrote(ctx context.Context, before, after *unstructured.Unstructured) {
+	was, is := selectionOf(before), selectionOf(after)
+	if was.String() == is.String() {
+		return
 	}
-	s.coverage.meantToStop(s.podsClock()(), covKey(namespace, name), keys)
-}
-
-// MeantToDelete is told that the policy is being deleted in Sentinel.
-func (s *Store) MeantToDelete(namespace, name string) {
-	s.coverage.meantToDelete(s.podsClock()(), covKey(namespace, name))
+	key := covKey(after.GetNamespace(), after.GetName())
+	var nodesWas, nodesIs map[string]map[string]string
+	snap, err := s.pods(ctx)
+	if err == nil {
+		nodesWas, err = snap.nodeLabelsFor(was)
+	}
+	if err == nil {
+		nodesIs, err = snap.nodeLabelsFor(is)
+	}
+	if err != nil {
+		snap = nil
+	}
+	s.coverage.wrote(key, after.GetGeneration(), snap, was, is, nodesWas, nodesIs)
 }
 
 // SpecOf is the spec of a Tracing Policy manifest, as JSON.

@@ -59,4 +59,14 @@ func TestTheMessageOfProtectionLost(t *testing.T) {
 	if got := buildSlackText(p); !strings.Contains(got, "*Policy deleted*") || strings.Contains(got, "*Selector:*") {
 		t.Errorf("of a policy that was deleted:\n%s", got)
 	}
+	// Several workloads at once: counted and named, as far as the event names them.
+	p.Pod, p.Namespace = "3 workloads", ""
+	p.Lost = &k8s.LostDetail{Mode: "Protect", NotSelected: 5, Of: 6, Count: 3, PolicyGone: true, Workloads: []k8s.LostWorkload{
+		{Kind: "StatefulSet", Name: "db", Namespace: "data"}, {Kind: "Deployment", Name: "web", Namespace: "shop"}}}
+	got = buildSlackText(p)
+	for _, want := range []string{"*Workloads:* 3: StatefulSet data/db, Deployment shop/web, and 1 more", "*Not selected:* 5 of 6 pods", "*Policy deleted*"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the message lacks %q:\n%s", want, got)
+		}
+	}
 }

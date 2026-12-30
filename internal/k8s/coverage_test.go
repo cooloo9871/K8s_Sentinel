@@ -30,6 +30,8 @@ type lostScene struct {
 	lookedUp    []string
 	// The cluster does not answer a lookup.
 	silent bool
+	// The labels of the nodes, for a policy kept to some.
+	nodes map[string]map[string]string
 }
 
 func newLostScene(t *testing.T) *lostScene {
@@ -38,7 +40,9 @@ func newLostScene(t *testing.T) *lostScene {
 }
 
 // pod puts a running pod of a workload ("Deployment/web") in a namespace,
-// with the labels "k=v,k=v" and the containers covPod takes.
+// with the labels "k=v,k=v" and the containers covPod takes. Under a name
+// that is there it is the same pod, changed. A Deployment's pod "web-a-1" is
+// of its version "a"; a pod whose containers are all done is over.
 func (s *lostScene) pod(namespace, workload, name, labels string, containers ...string) {
 	set := map[string]string{}
 	for _, kv := range strings.Split(labels, ",") {
@@ -50,11 +54,31 @@ func (s *lostScene) pod(namespace, workload, name, labels string, containers ...
 		containers = []string{"app"}
 	}
 	pod := covPod(namespace, name, set, containers...)
+	pod.Status.Phase = corev1.PodSucceeded
+	for _, c := range containers {
+		if !strings.HasSuffix(c, ":done") {
+			pod.Status.Phase = corev1.PodRunning
+		}
+	}
 	if kind, owner, ok := strings.Cut(workload, "/"); ok && kind != "Pod" {
 		yes := true
 		pod.OwnerReferences = []metav1.OwnerReference{{Kind: kind, Name: owner, Controller: &yes}}
+		if parts := strings.Split(strings.TrimPrefix(name, owner+"-"), "-"); kind == "Deployment" && len(parts) == 2 && set["pod-template-hash"] == "" {
+			pod.Labels["pod-template-hash"] = parts[0]
+		}
 	}
 	s.pods[namespace+"/"+name] = pod
+}
+
+// write is a change of a policy made in Sentinel, at the moment it is
+// written to the cluster.
+func (s *lostScene) write(namespace, name, mode, spec string) {
+	was := s.policies[covKey(namespace, name)]
+	s.policy(namespace, name, mode, spec)
+	is := s.policies[covKey(namespace, name)]
+	is.Generation = was.Generation + 1
+	s.policies[covKey(namespace, name)] = is
+	s.c.wrote(covKey(namespace, name), is.Generation, s.snapshot(), was.selection, is.selection, nil, nil)
 }
 
 func (s *lostScene) policy(namespace, name, mode, spec string) {
@@ -62,7 +86,8 @@ func (s *lostScene) policy(namespace, name, mode, spec string) {
 	if err != nil {
 		s.t.Fatal(err)
 	}
-	s.policies[covKey(namespace, name)] = PolicyRecord{Namespace: namespace, Name: name, Mode: mode, selection: sel}
+	was := s.policies[covKey(namespace, name)]
+	s.policies[covKey(namespace, name)] = PolicyRecord{Namespace: namespace, Name: name, Mode: mode, selection: sel, UID: was.UID, Generation: was.Generation}
 }
 
 func (s *lostScene) snapshot() *podSnapshot {
@@ -72,6 +97,9 @@ func (s *lostScene) snapshot() *podSnapshot {
 	}
 	snap := covSnapshot(pods)
 	snap.tops = s.tops
+	if s.nodes != nil {
+		snap.nodes = func() (map[string]map[string]string, error) { return s.nodes, nil }
+	}
 	return snap
 }
 
@@ -92,6 +120,19 @@ func (s *lostScene) look() []string {
 	for _, e := range events {
 		if !e.IsSecurityEvent() || e.Lost == nil {
 			s.t.Fatalf("not a Protection lost event: %+v", e)
+		}
+		if e.Lost.Count > 0 {
+			// "critical /all: 2 workloads in shop 3 of 3: Deployment shop/api 1 of 1, Deployment shop/web 2 of 2"
+			var names []string
+			for _, w := range e.Lost.Workloads {
+				names = append(names, fmt.Sprintf("%s %d of %d", w, w.NotSelected, w.Of))
+			}
+			if e.Pod != fmt.Sprintf("%d workloads", e.Lost.Count) || e.Lost.Kind != "" || e.Lost.Name != "" {
+				s.t.Fatalf("an event of several workloads: %+v %+v", e, *e.Lost)
+			}
+			out = append(out, fmt.Sprintf("%s %s/%s: %d workloads in %q %d of %d: %s", e.Severity(), e.Lost.PolicyNamespace, e.PolicyName,
+				e.Lost.Count, e.Namespace, e.Lost.NotSelected, e.Lost.Of, strings.Join(names, ", ")))
+			continue
 		}
 		out = append(out, fmt.Sprintf("%s %s/%s: %s %s/%s %d of %d", e.Severity(), e.Lost.PolicyNamespace, e.PolicyName,
 			e.Lost.Kind, e.Namespace, e.Lost.Name, e.Lost.NotSelected, e.Lost.Of))
@@ -297,7 +338,7 @@ func TestCronJobBetweenRuns(t *testing.T) {
 // word: made again under the same name with other labels, it was never this
 // policy's.
 func TestDeletedWorkloadIsForgotten(t *testing.T) {
-	for _, kind := range []string{"Deployment", "StatefulSet", "DaemonSet", "Job", "Pod", "Rollout"} {
+	for _, kind := range []string{"Deployment", "StatefulSet", "DaemonSet", "CronJob", "Job", "Pod", "Rollout"} {
 		s := newLostScene(t)
 		s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"web"}}}`)
 		s.pod("shop", kind+"/web", "web", "tier=web")
@@ -344,9 +385,9 @@ func TestNeverSelectedIsNoLoss(t *testing.T) {
 func TestProtectionLostByARenamedContainer(t *testing.T) {
 	s := newLostScene(t)
 	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"web"}},"containerSelector":{"matchExpressions":[{"key":"name","operator":"In","values":["app"]}]}}`)
-	s.pod("shop", "Deployment/web", "web-1", "tier=web", "app")
+	s.pod("shop", "Deployment/web", "web-a-1", "tier=web", "app")
 	s.quiet(2, "selected")
-	s.pod("shop", "Deployment/web", "web-2", "tier=web", "server")
+	s.pod("shop", "Deployment/web", "web-b-1", "tier=web", "server")
 	s.quiet(2, "renamed, not yet half a minute")
 	want(t, "renamed", s.look(), "critical shop/web-allow: Deployment shop/web 1 of 2")
 }
@@ -393,14 +434,14 @@ func TestProtectionLostThoughAnotherPolicySelects(t *testing.T) {
 }
 
 // A change made in Sentinel was asked about first, and is not reported:
-// neither at once, nor while a temporary policy still holds the old content
-// in the cluster, nor while the old pods of a rollout that follows are there.
+// neither while a temporary policy still holds the old content in the
+// cluster, for however long, nor when it is written, nor while the old pods
+// of a rollout that follows are there.
 func TestNoProtectionLostForAChangeMadeInSentinel(t *testing.T) {
 	s := webShop(t)
-	s.c.meantToStop(s.now, "shop/web-allow", []string{"shop/Deployment/web"})
 	// Through a temporary policy: the policy itself changes a while later.
-	s.quiet(3, "the change is not in the cluster yet")
-	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"frontend"}}}`)
+	s.quiet(50, "the change is not in the cluster yet")
+	s.write("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"frontend"}}}`)
 	s.quiet(4, "the change is in the cluster")
 	want(t, "forgotten", s.remembers("shop/web-allow"))
 	// The rollout the change was made for: new pods are selected, old ones run on.
@@ -418,19 +459,19 @@ func TestNoProtectionLostForAChangeMadeInSentinel(t *testing.T) {
 	want(t, "a later loss", s.look(), "critical shop/web-allow: Deployment shop/web 1 of 2")
 }
 
-// A change that was meant and never arrived does not keep a real loss from
-// being reported for ever.
-func TestAChangeThatWasMeantStopsCountingAfterAWhile(t *testing.T) {
+// A change that was asked for and never written excuses nothing: the same
+// change made from outside is a loss.
+func TestAChangeThatWasNotWrittenExcusesNothing(t *testing.T) {
 	s := webShop(t)
-	s.c.meantToStop(s.now, "shop/web-allow", []string{"shop/Deployment/web"})
-	s.quiet(45, "the change did not arrive") // eleven minutes
-	s.pod("shop", "Deployment/web", "web-b-1", "tier=frontend")
+	s.quiet(45, "the change did not arrive")
+	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"frontend"}}}`)
 	s.quiet(2, "not yet half a minute")
-	want(t, "a real loss later", s.look(), "critical shop/web-allow: Deployment shop/web 1 of 4")
+	want(t, "changed outside", s.look(), "critical shop/web-allow: Deployment shop/web 3 of 3")
 }
 
 // A policy deleted in Sentinel is not reported. One deleted from outside is,
-// for each workload of it that runs, unless it is back within half a minute.
+// once, with the workloads of it that run, unless it is back within half a
+// minute.
 func TestProtectionLostByADeletedPolicy(t *testing.T) {
 	s := webShop(t)
 	s.policy("shop", "web-log", "Monitoring", `{"podSelector":{"matchLabels":{"tier":"web"}}}`)
@@ -438,7 +479,7 @@ func TestProtectionLostByADeletedPolicy(t *testing.T) {
 	s.pod("data", "StatefulSet/db", "db-0", "tier=web")
 	s.quiet(1, "selected")
 
-	s.c.meantToDelete(s.now, "shop/web-allow")
+	s.c.deletedInSentinel("shop/web-allow", "")
 	delete(s.policies, "shop/web-allow")
 	s.quiet(5, "deleted in Sentinel")
 
@@ -454,15 +495,15 @@ func TestProtectionLostByADeletedPolicy(t *testing.T) {
 	s.quiet(2, "deleted outside, not yet half a minute")
 	got := s.look()
 	want(t, "deleted outside", got,
-		"critical /all-web: Deployment shop/web 3 of 3", "warning shop/web-log: Deployment shop/web 3 of 3",
-		"critical /all-web: StatefulSet data/db 1 of 1")
+		`critical /all-web: 2 workloads in "" 4 of 4: StatefulSet data/db 1 of 1, Deployment shop/web 3 of 3`,
+		"warning shop/web-log: Deployment shop/web 3 of 3")
 	s.quiet(5, "reported once")
 	if len(s.c.policies) != 0 {
 		t.Errorf("still remembered: %v", s.c.policies)
 	}
 }
 
-// Dismiss makes Sentinel forget that the policy selected the workload: the
+// Dismiss is the answer that the part the policy lost was meant to go: the
 // warning is gone and does not come back while things stay as they are.
 func TestDismissForgetsTheWorkload(t *testing.T) {
 	s := webShop(t)
@@ -470,10 +511,10 @@ func TestDismissForgetsTheWorkload(t *testing.T) {
 	s.look()
 	s.look()
 	want(t, "reported", s.look(), "critical shop/web-allow: Deployment shop/web 1 of 4")
-	if s.c.dismiss(s.now, "shop/web-allow", "shop/Deployment/api") || s.c.dismiss(s.now, "shop/other", "shop/Deployment/web") {
+	if s.c.dismiss("shop/web-allow", "shop/Deployment/api") || s.c.dismiss("shop/other", "shop/Deployment/web") {
 		t.Error("dismissed what was not lost")
 	}
-	if !s.c.dismiss(s.now, "shop/web-allow", "shop/Deployment/web") {
+	if !s.c.dismiss("shop/web-allow", "shop/Deployment/web") {
 		t.Fatal("not dismissed")
 	}
 	want(t, "dismissed", s.standing())
@@ -491,7 +532,7 @@ func TestDismissForgetsTheWorkload(t *testing.T) {
 func TestTheMemoryIsKeptAcrossARestart(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "coverage.json")
 	s := newLostScene(t)
-	s.c.load(path)
+	s.c.load(path, nil)
 	if !s.c.fresh {
 		t.Error("a file that is not there is not a memory")
 	}
@@ -512,7 +553,7 @@ func TestTheMemoryIsKeptAcrossARestart(t *testing.T) {
 
 	// Away: the web pods are replaced by ones with other labels.
 	restarted := &coverage{}
-	restarted.load(path)
+	restarted.load(path, nil)
 	if restarted.fresh {
 		t.Error("the file was not read")
 	}
@@ -532,7 +573,7 @@ func TestTheMemoryIsKeptAcrossARestart(t *testing.T) {
 		t.Fatal(err)
 	}
 	broken := &coverage{}
-	broken.load(path)
+	broken.load(path, nil)
 	if !broken.fresh || len(broken.policies) != 0 {
 		t.Errorf("a broken file: fresh %v, %v", broken.fresh, broken.policies)
 	}
@@ -563,7 +604,7 @@ func TestTheMemoryHasALimit(t *testing.T) {
 		t.Errorf("%d workloads remembered in all (counted %d), want 5", total, s.c.held)
 	}
 	// Room comes back when a policy goes.
-	s.c.meantToDelete(s.now, "shop/a")
+	s.c.deletedInSentinel("shop/a", "")
 	delete(s.policies, "shop/a")
 	s.quiet(2, "a policy deleted")
 	if s.c.held > 5 || s.c.held < 3 {
@@ -663,7 +704,7 @@ func TestNoLookWithoutPodsOrPolicies(t *testing.T) {
 	s, stub := covStore(t, pods, covPolicy("shop", "web-allow", map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"tier": "web"}}}))
 	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	s.podsNow = func() time.Time { return now }
-	s.coverage.load(filepath.Join(t.TempDir(), "coverage.json"))
+	s.coverage.load(filepath.Join(t.TempDir(), "coverage.json"), nil)
 	look := func() {
 		now = now.Add(podSnapshotTTL)
 		s.lookAtCoverage(context.Background())
@@ -761,7 +802,7 @@ func TestAFirstStartFindsTheVersionBefore(t *testing.T) {
 	)
 	now := time.Date(2026, 12, 30, 10, 0, 0, 0, time.UTC)
 	s.podsNow = func() time.Time { return now }
-	s.coverage.load(filepath.Join(t.TempDir(), "coverage.json"))
+	s.coverage.load(filepath.Join(t.TempDir(), "coverage.json"), nil)
 	var got []string
 	for i := 0; i < 6; i++ {
 		now = now.Add(podSnapshotTTL)

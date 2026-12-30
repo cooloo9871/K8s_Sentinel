@@ -257,6 +257,11 @@ func buildMessage(evt k8s.TetragonEvent, severity string) string {
 	// A workload the policy no longer selects: pod= is "Kind/name" of it.
 	if l := evt.Lost; l != nil {
 		parts = append(parts, fmt.Sprintf("mode=%s", l.Mode), fmt.Sprintf("not_selected=%d", l.NotSelected), fmt.Sprintf("running=%d", l.Of))
+		// Several at once: pod= names none, and workloads= says how many.
+		if l.Count > 0 {
+			parts[3] = "pod="
+			parts = append(parts, fmt.Sprintf("workloads=%d", l.Count))
+		}
 	}
 	if evt.Binary != "" {
 		parts = append(parts, fmt.Sprintf("binary=%s", evt.Binary))

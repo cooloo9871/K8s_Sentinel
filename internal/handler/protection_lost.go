@@ -8,11 +8,11 @@ import (
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/go-chi/chi/v5/middleware"
 	"sigs.k8s.io/yaml"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
+	"github.com/cooloo9871/K8s_Sentinel/internal/security"
 )
 
 // Workloads a Tracing Policy selected and no longer selects all the running
@@ -28,7 +28,7 @@ func listProtectionLost(store *k8s.Store) http.HandlerFunc {
 
 // dismissProtectionLost makes Sentinel forget that a policy selected a
 // workload: the answer to a warning about a move that was meant.
-func dismissProtectionLost(store *k8s.Store) http.HandlerFunc {
+func dismissProtectionLost(store *k8s.Store, events *security.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		var req struct {
 			Policy          string `json:"policy"`
@@ -52,6 +52,7 @@ func dismissProtectionLost(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusNotFound, "this warning has ended")
 			return
 		}
+		events.LostDismissed(req.PolicyNamespace, req.Policy, workload)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "dismissed"})
 	}
 }
@@ -108,56 +109,40 @@ func stopsSelecting(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
-// meantInSentinel stands before the routes that change a Tracing Policy. A
-// workload a policy stops selecting because somebody saved the policy that
-// way in Sentinel, or deleted it, is not reported as lost: they were asked.
-// The entry of such a save says which workloads.
-func meantInSentinel(store *k8s.Store) func(http.Handler) http.Handler {
+// saysWhatStops stands before the save of a Tracing Policy: the entry of one
+// that makes the policy stop selecting workloads says which. That it was
+// meant is recorded where the policy is written: see k8s.Store.
+func saysWhatStops(store *k8s.Store) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			route := chi.RouteContext(r.Context()).RoutePattern()
-			name, namespace := chi.URLParam(r, "name"), r.URL.Query().Get("namespace")
-			var stops []k8s.LostWorkload
-			switch r.Method + " " + route {
-			case "PUT /api/policies/{name}":
-				body, err := io.ReadAll(r.Body)
-				if err != nil {
-					writeError(w, http.StatusBadRequest, "bad request")
-					return
-				}
-				r.Body = io.NopCloser(bytes.NewReader(body))
-				var req createPolicyRequest
-				if json.Unmarshal(body, &req) == nil {
-					if _, pinned := r.URL.Query()["namespace"]; !pinned {
-						namespace = policyNamespace(req)
-					}
-					// Only of a save the account may make: see updatePolicy.
-					if spec, ok := specOfRequest(req); ok && scopeOf(r).allows(namespace) && scopeOf(r).allows(policyNamespace(req)) {
-						stops, _ = store.StopsSelecting(r.Context(), namespace, name, spec)
-					}
-				}
-				if len(stops) > 0 {
-					names := make([]string, len(stops))
-					for i, s := range stops {
-						names[i] = s.String()
-					}
-					auditOf(r).as(verbChange, "Update tracing policy. No longer selects: "+strings.Join(names, ", "))
-				}
-			case "DELETE /api/policies/{name}":
-			default:
+			if r.Method+" "+chi.RouteContext(r.Context()).RoutePattern() != "PUT /api/policies/{name}" {
 				next.ServeHTTP(w, r)
 				return
 			}
-			ww := middleware.NewWrapResponseWriter(w, r.ProtoMajor)
-			next.ServeHTTP(ww, r)
-			if status := ww.Status(); status != 0 && status >= 300 {
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				writeError(w, http.StatusBadRequest, "bad request")
 				return
 			}
-			if r.Method == http.MethodDelete {
-				store.MeantToDelete(namespace, name)
-				return
+			r.Body = io.NopCloser(bytes.NewReader(body))
+			name, namespace := chi.URLParam(r, "name"), r.URL.Query().Get("namespace")
+			var req createPolicyRequest
+			if json.Unmarshal(body, &req) == nil {
+				if _, pinned := r.URL.Query()["namespace"]; !pinned {
+					namespace = policyNamespace(req)
+				}
+				// Only of a save the account may make: see updatePolicy.
+				if spec, ok := specOfRequest(req); ok && scopeOf(r).allows(namespace) && scopeOf(r).allows(policyNamespace(req)) {
+					if stops, _ := store.StopsSelecting(r.Context(), namespace, name, spec); len(stops) > 0 {
+						names := make([]string, len(stops))
+						for i, s := range stops {
+							names[i] = s.String()
+						}
+						auditOf(r).as(verbChange, "Update tracing policy. No longer selects: "+strings.Join(names, ", "))
+					}
+				}
 			}
-			store.MeantToStopSelecting(namespace, name, stops)
+			next.ServeHTTP(w, r)
 		})
 	}
 }

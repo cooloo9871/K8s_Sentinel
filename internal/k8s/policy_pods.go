@@ -228,9 +228,12 @@ func (p podSelection) selects(pod *PodInfo, nodeLabels map[string]map[string]str
 type PodInfo struct {
 	Namespace string
 	Name      string
-	Node      string
-	Labels    map[string]string
-	Created   time.Time
+	UID       string
+	// It ran to its end, well or not: nothing of it will run again.
+	Over    bool
+	Node    string
+	Labels  map[string]string
+	Created time.Time
 	// The Deployment, StatefulSet, DaemonSet, CronJob or Job it belongs to,
 	// and the pod itself (Kind "Pod") when nothing owns it.
 	Workload Workload
@@ -277,6 +280,8 @@ func (snap *podSnapshot) add(pods []corev1.Pod, owners map[string]metav1.OwnerRe
 		info := PodInfo{
 			Namespace: pod.Namespace,
 			Name:      pod.Name,
+			UID:       string(pod.UID),
+			Over:      pod.Status.Phase == corev1.PodSucceeded || pod.Status.Phase == corev1.PodFailed,
 			Node:      pod.Spec.NodeName,
 			Labels:    pod.Labels,
 			Created:   pod.CreationTimestamp.Time,

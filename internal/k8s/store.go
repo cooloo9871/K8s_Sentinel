@@ -1010,6 +1010,9 @@ func (s *Store) Delete(ctx context.Context, name, namespace string) (held string
 	if err := ri.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
 		return "", fmt.Errorf("delete policy %q: %w", name, err)
 	}
+	if orig != nil {
+		s.coverage.deletedInSentinel(covKey(namespace, name), string(orig.GetUID()))
+	}
 	if now, err := ri.Get(ctx, name, metav1.GetOptions{}); err == nil && orig != nil && now.GetUID() == orig.GetUID() {
 		if held = heldBy(now); held == "" {
 			held = "it is still there"
