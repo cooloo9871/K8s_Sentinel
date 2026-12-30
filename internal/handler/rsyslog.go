@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -98,7 +97,7 @@ func createRsyslog(store *rsyslog.Store, forward *rsyslog.AuditForwarder) http.H
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		cfg.ID = fmt.Sprintf("rsyslog-%d", time.Now().UnixMilli())
+		cfg.ID = newID("rsyslog")
 		auditOf(r).target("", cfg.Name)
 		if !mayForwardAudit(w, r, cfg) {
 			return

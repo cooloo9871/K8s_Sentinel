@@ -4,7 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net/http"
 	"time"
 
@@ -66,7 +65,7 @@ func createRegistry(store *registry.Store, scans *registry.Scanner) http.Handler
 		if !ok {
 			return
 		}
-		c.ID = fmt.Sprintf("registry-%d", time.Now().UnixMilli())
+		c.ID = newID("registry")
 		if err := c.Validate(); err != nil {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return

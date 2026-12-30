@@ -6,7 +6,6 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
-	"time"
 
 	"github.com/go-chi/chi/v5"
 
@@ -95,7 +94,7 @@ func createAlert(store *alert.Store) http.HandlerFunc {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		rule.ID = fmt.Sprintf("alert-%d", time.Now().UnixMilli())
+		rule.ID = newID("alert")
 		auditOf(r).target("", rule.Name)
 		auditOf(r).on(rule.ID)
 		if err := store.Create(rule); err != nil {
