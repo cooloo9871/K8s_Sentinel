@@ -747,13 +747,21 @@ export interface QuarantinedPod {
   at?: string
   // Whether Cilium has applied it yet. Absent where the server cannot tell.
   state?: 'isolating' | 'isolated' | 'stalled'
+  // Whether it was taken out of its Deployment. Absent for a pod that is no
+  // Deployment's.
+  kept?: boolean
+  deployment?: string
 }
 
 export const quarantineApi = {
   list: (): Promise<QuarantinedPod[]> =>
     api.get('/quarantine').then((r) => r.data),
-  add: (namespace: string, pod: string): Promise<void> =>
-    api.post('/quarantine', { namespace, pod }),
+  keepable: (namespace: string, pod: string): Promise<boolean> =>
+    api.get(`/quarantine/${namespace}/${pod}`).then((r) => r.data.keepable === true),
+  add: (namespace: string, pod: string, keep: boolean): Promise<void> =>
+    api.post('/quarantine', { namespace, pod, keep }),
+  keep: (namespace: string, pod: string): Promise<void> =>
+    api.post(`/quarantine/${namespace}/${pod}/keep`),
   release: (namespace: string, pod: string): Promise<void> =>
     api.delete(`/quarantine/${namespace}/${pod}`),
 }

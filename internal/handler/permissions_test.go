@@ -107,9 +107,11 @@ var routePerms = map[string][]perm{
 	"PUT /api/vap-bindings/{name}":    admitM,
 	"DELETE /api/vap-bindings/{name}": admitM,
 
-	"GET /api/quarantine":                      quarV,
-	"POST /api/quarantine":                     quarM,
-	"DELETE /api/quarantine/{namespace}/{pod}": quarM,
+	"GET /api/quarantine":                         quarV,
+	"GET /api/quarantine/{namespace}/{pod}":       quarV,
+	"POST /api/quarantine":                        quarM,
+	"DELETE /api/quarantine/{namespace}/{pod}":    quarM,
+	"POST /api/quarantine/{namespace}/{pod}/keep": quarM,
 
 	"GET /api/events/stream":           eventsV,
 	"GET /api/admission-events":        eventsV,

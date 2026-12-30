@@ -77,8 +77,9 @@ var auditRoutes = map[string]auditSpec{
 	"PUT /api/vap-bindings/{name}":    {kindBinding, verbChange, "Update admission binding"},
 	"DELETE /api/vap-bindings/{name}": {kindBinding, verbDelete, "Delete admission binding"},
 
-	"POST /api/quarantine":                     {kindPod, verbQuarantine, "Quarantine pod"},
-	"DELETE /api/quarantine/{namespace}/{pod}": {kindPod, verbRelease, "Release pod"},
+	"POST /api/quarantine":                        {kindPod, verbQuarantine, "Quarantine pod"},
+	"DELETE /api/quarantine/{namespace}/{pod}":    {kindPod, verbRelease, "Release pod"},
+	"POST /api/quarantine/{namespace}/{pod}/keep": {kindPod, verbChange, "Keep quarantined pod"},
 
 	"POST /api/registries":           {kindRegistry, verbCreate, "Add registry"},
 	"PUT /api/registries/{id}":       {kindRegistry, verbChange, "Update registry"},
@@ -161,6 +162,7 @@ var auditKinds = map[string]audit.Schema{
 	// k8s.Quarantined
 	kindPod: {
 		"label": {Class: plain}, "quarantinedBy": {Class: plain}, "quarantinedAt": {Class: plain}, "policy": {Class: plain},
+		"podTemplateHash": {Class: plain}, "kept": {Class: plain}, "keptFrom": {Class: plain},
 	},
 	kindSession: userFields,
 	kindUser:    userFields,

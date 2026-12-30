@@ -171,7 +171,7 @@ Deployment hands back a replacement and the evidence goes with it.
 
 - **Quarantine** from a Security Event, in the expanded detail — it contains the one pod that event names
 - **Quarantine this pod** on the Network Topology, in the detail panel of a pod you clicked — for a pod seen connecting out, or being reached from outside, before any event names it
-- **Policies → Quarantine** lists what is contained, with who asked and when, and releases it
+- **Policies → Quarantine** lists what is contained, with who asked and when, whether it is kept, and releases it
 - On **Network Topology** a contained pod carries a red border and a lock
 
 One label and one standing policy, not a policy per pod:
@@ -292,6 +292,35 @@ are refused, so test from one of those.
 
 A pod that is deleted and recreated comes back without the label, and so without
 the quarantine: the new pod is not the one that was contained.
+
+#### Keep through rollouts
+
+A rollout, a rollback or a scale-down deletes a quarantined pod like any other, and
+the evidence with it. For a Deployment's pod the quarantine dialog has **Keep through
+rollouts**, ticked. With it, the same request that quarantines the pod sets its
+`pod-template-hash` label to `quarantined`:
+
+```
+pod-template-hash: 7c9d8f6b5  →  quarantined
+sentinel.io/kept-from: web/7c9d8f6b5      # annotation: the Deployment and the hash it had
+```
+
+- The ReplicaSet no longer counts the pod, so no rollout, rollback or scale-down deletes it, and deleting the Deployment leaves it
+- The Deployment starts **one replacement** at once and is back at its full count. The replacement is a new pod and is **not quarantined**
+- Every other label stays, so the quarantine policy, every Tracing Policy and every Network Policy that selected the pod still does
+- The **Kept** column of the Quarantine list says `Yes`, `No`, or `—` for a pod that is no Deployment's. **Keep** on a row does it later, for a pod quarantined without it or by an earlier version
+- **Release** lifts the quarantine and nothing else. The pod stays outside its Deployment until someone deletes it: put back, its ReplicaSet would have one pod too many and delete one at once, possibly a healthy one. Sentinel deletes no pod and has no permission to
+
+Only a Deployment's pod can be kept. A StatefulSet would never replace the member taken out of it; for a DaemonSet or a Job the label to change is often the one a Tracing Policy selects by; a bare pod is deleted by nothing. For those there is no checkbox, and the API refuses `keep` with the reason.
+
+A kept pod is found with `kubectl get pods -A -l pod-template-hash=quarantined`, quarantined or released. For as long as it lives:
+
+- A Service that selects the Deployment's labels still lists it, as it lists any quarantined pod, and connections to it fail
+- A PodDisruptionBudget or an autoscaler that selects by those labels still counts it. Its probes still pass, so a budget counts it as available: with `minAvailable: 2`, two replicas and one kept pod, a drain may evict one serving pod
+- If the replacement cannot start (quota, no room on a node), the Deployment runs one short and says so in its own status
+- `kubectl drain` refuses a node with a kept pod, which has no owner, unless `--force` is given, and then the pod is gone. A lost node, an eviction or a crash of its container ends it too
+
+`POST /api/quarantine` takes `"keep": true`. Without the field nothing is kept, as before. A pod that is already being deleted cannot be kept, and is refused.
 
 > **Manual only.** Automatic quarantine on a policy violation is deliberately not
 > here. The Tracing Policy form defaults to whitelist mode, where anything *not*

@@ -863,6 +863,15 @@ egressDeny:
 readiness fails → liveness fails → the container restarts → the Deployment hands back
 a **fresh, uncontained pod**, and the containment goes with the evidence.
 
+**Keep through rollouts** is one more label in the same patch: `pod-template-hash`
+is set to `quarantined`, so the pod's ReplicaSet lets go of it and no rollout or
+scale-down deletes it. The Deployment starts a replacement; every other label stays,
+so the policies that selected the pod still do. It is offered for a Deployment's pod
+only (`keptFrom` in `internal/k8s/quarantine.go` says why). The patch carries the
+`resourceVersion` the pod was read at, so a pod that began to be deleted in between
+is refused and not reported as kept. Release leaves a kept pod outside its
+Deployment, and Sentinel never deletes one.
+
 Triggering is **manual only** (the button on Security Events). Automation is
 deliberately not built: the policy builder defaults to whitelist mode — everything
 *outside* the list fires — so one mis-scoped policy could quarantine an entire
