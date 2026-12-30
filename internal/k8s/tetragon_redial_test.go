@@ -292,6 +292,10 @@ func TestAPeriodEndsWhenItsNodeIsGone(t *testing.T) {
 // dialled when it runs, once, and each node has its own period.
 func TestEveryAgentReplacedAtOnce(t *testing.T) {
 	const nodes = 100
+	// The fake cluster's watch holds 100 changes and panics ("channel full") at
+	// the next one, where a real one makes the sender wait. This test sends 200
+	// faster than a busy machine reads them: room for all of them.
+	set(t, &watch.DefaultChanSize, 4*nodes)
 	port := agentPort(t)
 	var objs []runtime.Object
 	olds := make([]*standInAgent, nodes)
