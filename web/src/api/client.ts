@@ -305,6 +305,29 @@ export interface VAPBindingRecord {
   namespaces?: string[]
 }
 
+// Signed Images: a rule type of the Admission Policy page kept in kinds of
+// Sentinel's own. A key is listed by its name and fingerprint.
+export interface SignedPolicyRecord {
+  name: string
+  images: string[]
+  keys: { name: string; fingerprint: string }[]
+  createdBy: string
+  createdAt: string
+  rawYaml: string
+  namespaces?: string[]
+}
+
+export interface SignedBindingRecord {
+  name: string
+  policyName: string
+  createdBy: string
+  createdAt: string
+  rawYaml: string
+  namespaces?: string[]
+  // Why the binding is for no namespace: its selector cannot be read.
+  problem?: string
+}
+
 export interface AdmissionEvent {
   id: string
   time: string
@@ -333,6 +356,25 @@ export const admissionApi = {
 }
 
 
+
+export const signedImagesApi = {
+  listPolicies: (): Promise<SignedPolicyRecord[]> =>
+    api.get('/signed-images/policies').then((r) => r.data),
+  applyPolicy: (rawYaml: string): Promise<void> =>
+    api.post('/signed-images/policies', { rawYaml }),
+  updatePolicy: (name: string, rawYaml: string): Promise<void> =>
+    api.put(`/signed-images/policies/${name}`, { rawYaml }),
+  deletePolicy: (name: string): Promise<void> =>
+    api.delete(`/signed-images/policies/${name}`),
+  listBindings: (): Promise<SignedBindingRecord[]> =>
+    api.get('/signed-images/bindings').then((r) => r.data),
+  applyBinding: (rawYaml: string): Promise<void> =>
+    api.post('/signed-images/bindings', { rawYaml }),
+  updateBinding: (name: string, rawYaml: string): Promise<void> =>
+    api.put(`/signed-images/bindings/${name}`, { rawYaml }),
+  deleteBinding: (name: string): Promise<void> =>
+    api.delete(`/signed-images/bindings/${name}`),
+}
 
 export const vapApi = {
   listPolicies: (): Promise<VAPRecord[]> =>

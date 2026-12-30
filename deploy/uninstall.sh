@@ -92,7 +92,7 @@ echo "  - K8s Sentinel and the namespace $SENTINEL_NS, with its settings, accoun
 echo "  - Trivy Operator and its Trivy server"
 $KEEP_TETRAGON || echo "  - Tetragon in $TETRAGON_NS"
 if $PURGE; then
-  echo "  - the policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs"
+  echo "  - the policies made or edited in Sentinel, every Signed Images policy, every vulnerability report, and the Tetragon, Trivy and Sentinel CRDs"
 else
   echo "Policies, vulnerability reports and CRDs are kept (--purge removes them)."
 fi
@@ -206,7 +206,7 @@ del serviceaccount -n kube-system sentinel-installer
 # ── Reports and CRDs (--purge) ────────────────────────────────────────────────
 if $PURGE; then
   echo "[crds] removing reports and CRDs"
-  crds="$(kubectl get crd -o name 2>/dev/null | grep -E '/vulnerabilitygates\.sentinel\.io$' || true)"
+  crds="$(kubectl get crd -o name 2>/dev/null | grep -E '/(vulnerabilitygates|imagesignaturepolicies|imagesignaturepolicybindings)\.sentinel\.io$' || true)"
   # Only of what was removed above: the reports and policies of a Trivy
   # Operator or a Tetragon that is still running are not Sentinel's to delete.
   if $TRIVY_REMOVED; then
