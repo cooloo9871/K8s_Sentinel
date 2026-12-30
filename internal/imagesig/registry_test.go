@@ -67,6 +67,10 @@ func TestARegistryThatIsNotEnteredIsOnlyReachedAtAPublicAddress(t *testing.T) {
 			t.Errorf("%s: %+v", name, got)
 		}
 	}
+	// The reason names the registry as it is written, not as a sentence begins.
+	if got := c.Check(bg, "kubernetes.default.svc/app", "", []Key{teamA.Key}); !strings.HasPrefix(got.Reason, "kubernetes.default.svc is not a public address") {
+		t.Errorf("reason %q", got.Reason)
+	}
 
 	// A name that leads inside is stopped where the connection is made,
 	// whatever the name was. (The test's hook lets every name through.)
