@@ -1,42 +1,41 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
-import type { QuarantinedPod } from '../api/client'
+import type { KeepResult, QuarantinedPod } from '../api/client'
 
 const pods: QuarantinedPod[] = [
   { namespace: 'shop', pod: 'web-7c9d8f6b5-x2kqp', node: 'w1', by: 'alice', at: '2026-12-29T06:03:02Z', kept: true, deployment: 'web' },
   { namespace: 'shop', pod: 'api-5b7c9d4f6-8hjrt', node: 'm1', by: 'bob', at: '2026-12-28T14:17:40Z', kept: false, deployment: 'api' },
   { namespace: 'data', pod: 'db-0', node: 'w2', by: 'admin', at: '2026-12-21T01:51:10Z' },
 ]
-const keep = vi.fn(async () => {})
 const release = vi.fn(async () => {})
-const add = vi.fn(async () => {})
+const add = vi.fn(async (): Promise<KeepResult | undefined> => undefined)
+// What the server says of the pod, and whether it has said it yet.
 let keepable = true
+let answered = true
 let manage = true
 
 vi.mock('../api/client', async importOriginal => ({
   ...await importOriginal<typeof import('../api/client')>(),
   quarantineApi: {
     list: async () => pods,
-    keepable: async () => keepable,
+    keepable: () => answered ? Promise.resolve(keepable) : new Promise(() => {}),
     add: (...a: unknown[]) => add(...a as []),
-    keep: (...a: unknown[]) => keep(...a as []),
     release: (...a: unknown[]) => release(...a as []),
   },
 }))
 vi.mock('../layout/AuthContext', () => ({
   useAuth: () => ({ user: { username: 'alice' }, can: (_: string, level: string) => manage || level === 'view' }),
 }))
-vi.mock('../layout/AppToaster', () => {
-  const toast = { success: vi.fn(), error: vi.fn() }
-  return { useToast: () => toast }
-})
+const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
+vi.mock('../layout/AppToaster', () => ({ useToast: () => toast }))
 
 import { QuarantinePage } from './QuarantinePage'
 import { QuarantineAction } from '../components/QuarantineAction'
 
 beforeEach(() => {
-  keep.mockClear(); release.mockClear(); add.mockClear()
+  release.mockClear(); add.mockReset(); toast.success.mockClear(); toast.error.mockClear()
   keepable = true
+  answered = true
   manage = true
 })
 
@@ -55,7 +54,7 @@ describe('the Quarantine list', () => {
     expect(within(never).queryByRole('button', { name: 'Keep' })).toBeNull()
 
     fireEvent.click(within(not).getByRole('button', { name: 'Keep' }))
-    await waitFor(() => expect(keep).toHaveBeenCalledWith('shop', 'api-5b7c9d4f6-8hjrt'))
+    await waitFor(() => expect(add).toHaveBeenCalledWith('shop', 'api-5b7c9d4f6-8hjrt', true))
   })
 
   it('says before releasing a kept pod that it stays outside its Deployment', async () => {
@@ -81,7 +80,7 @@ describe('the quarantine dialog', () => {
     render(<QuarantineAction namespace="shop" pod="web-7c9d8f6b5-x2kqp" quarantined={false} onChanged={() => {}} />)
     fireEvent.click(screen.getByRole('button', { name: 'Quarantine this pod' }))
     const dialog = await screen.findByRole('alertdialog')
-    await waitFor(() => expect(within(dialog).getByRole('button', { name: 'Quarantine' })).toBeEnabled())
+    if (answered && keepable) await within(dialog).findByRole('checkbox')
     return dialog
   }
 
@@ -104,5 +103,35 @@ describe('the quarantine dialog', () => {
     expect(within(dialog).queryByRole('checkbox')).toBeNull()
     fireEvent.click(within(dialog).getByRole('button', { name: 'Quarantine' }))
     await waitFor(() => expect(add).toHaveBeenCalledWith('shop', 'web-7c9d8f6b5-x2kqp', false))
+  })
+
+  it('quarantines at once, before the server has said whether the pod can be kept', async () => {
+    answered = false
+    add.mockResolvedValue({ kept: true })
+    const dialog = await open()
+    const button = within(dialog).getByRole('button', { name: 'Quarantine' })
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+    await waitFor(() => expect(add).toHaveBeenCalledWith('shop', 'web-7c9d8f6b5-x2kqp', true))
+    await waitFor(() => expect(toast.success).toHaveBeenCalled())
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('says so when the pod is quarantined and could not be kept', async () => {
+    add.mockResolvedValue({ kept: false, notKept: 'it kept changing while Sentinel tried' })
+    const dialog = await open()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Quarantine' }))
+    await waitFor(() => expect(toast.error).toHaveBeenCalledWith(
+      'web-7c9d8f6b5-x2kqp is not kept through rollouts: it kept changing while Sentinel tried.'))
+    expect(toast.success).toHaveBeenCalled()
+  })
+
+  it('says nothing of keep for a pod that was never one to keep', async () => {
+    answered = false
+    add.mockResolvedValue({ kept: false, notKept: "it is not a Deployment's", notApplicable: true })
+    const dialog = await open()
+    fireEvent.click(within(dialog).getByRole('button', { name: 'Quarantine' }))
+    await waitFor(() => expect(toast.success).toHaveBeenCalled())
+    expect(toast.error).not.toHaveBeenCalled()
   })
 })

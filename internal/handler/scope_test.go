@@ -110,7 +110,6 @@ func TestNamespacedRoutesRefuseOtherNamespaces(t *testing.T) {
 		{http.MethodPost, "/api/quarantine", `{"namespace":"team-b","pod":"p"}`},
 		{http.MethodDelete, "/api/quarantine/team-b/p", ""},
 		{http.MethodGet, "/api/quarantine/team-b/p", ""},
-		{http.MethodPost, "/api/quarantine/team-b/p/keep", ""},
 	} {
 		if w := do(h, c, r.method, r.path, r.body); w.Code != http.StatusForbidden {
 			t.Errorf("%s %s %s = %d, want 403", r.method, r.path, r.body, w.Code)

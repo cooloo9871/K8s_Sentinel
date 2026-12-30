@@ -52,7 +52,7 @@ export function QuarantinePage() {
   const keep = async (p: QuarantinedPod) => {
     setBusy(p.namespace + '/' + p.pod)
     try {
-      await quarantineApi.keep(p.namespace, p.pod)
+      await quarantineApi.add(p.namespace, p.pod, true)
       toast.success(`${p.pod} kept`)
       load()
     } catch (err) {

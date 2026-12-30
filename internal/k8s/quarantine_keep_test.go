@@ -93,10 +93,11 @@ func TestQuarantineWithKeepTakesThePodOutOfItsReplicaSet(t *testing.T) {
 	}
 }
 
-// One request, so there is no half-way state: a pod that is quarantined and
-// not kept, or kept and not quarantined. And only if the pod is still what
-// was looked at: a rollout may have begun to delete it in between.
-func TestQuarantineWithKeepIsOnePatchOfThePodThatWasRead(t *testing.T) {
+// Isolation comes first. The first change of the pod is the one v0.99.0 made,
+// to the letter: no resourceVersion, no pod-template-hash, and nothing read
+// about its ReplicaSet beforehand that could hold it up. Keeping is a second
+// change, of the pod as the first left it.
+func TestQuarantineComesBeforeKeep(t *testing.T) {
 	s := keepStore(t, deploymentPod())
 	typed := s.typed.(*k8sfake.Clientset)
 	typed.ClearActions()
@@ -104,39 +105,114 @@ func TestQuarantineWithKeepIsOnePatchOfThePodThatWasRead(t *testing.T) {
 	if _, _, err := s.Quarantine(context.Background(), "shop", "web-7c9d8f6b5-x2kqp", "alice", true); err != nil {
 		t.Fatalf("Quarantine: %v", err)
 	}
-	var patches []string
+	var did []string
 	for _, a := range typed.Actions() {
-		if p, ok := a.(k8stesting.PatchAction); ok {
-			patches = append(patches, string(p.GetPatch()))
+		switch {
+		case a.Matches("patch", "pods"):
+			did = append(did, "patch "+string(a.(k8stesting.PatchAction).GetPatch()))
+		case a.Matches("get", "replicasets"):
+			did = append(did, "read the ReplicaSet")
 		}
 	}
-	if len(patches) != 1 {
-		t.Fatalf("%d patches, want 1: %v", len(patches), patches)
+	if len(did) != 3 || did[1] != "read the ReplicaSet" {
+		t.Fatalf("did: %q, want the quarantine, then the ReplicaSet read, then the keep", did)
 	}
-	for _, want := range []string{`"sentinel.io/quarantine":"true"`, `"pod-template-hash":"quarantined"`, `"resourceVersion":"41"`} {
-		if !strings.Contains(patches[0], want) {
-			t.Errorf("the patch has no %s: %s", want, patches[0])
+	if first := did[0]; !strings.Contains(first, `"sentinel.io/quarantine":"true"`) || strings.Contains(first, "resourceVersion") || strings.Contains(first, "pod-template-hash") {
+		t.Errorf("the first patch is not v0.99.0's: %s", first)
+	}
+	if second := did[2]; !strings.Contains(second, `"pod-template-hash":"quarantined"`) || !strings.Contains(second, `"resourceVersion"`) || strings.Contains(second, "sentinel.io/quarantine\"") {
+		t.Errorf("the keep: %s", second)
+	}
+}
+
+// whileKeepFails has every change of a pod that depends on its
+// resourceVersion refused, as for a pod that keeps changing itself.
+func whileKeepFails(s *Store) {
+	s.typed.(*k8sfake.Clientset).PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.Contains(string(a.(k8stesting.PatchAction).GetPatch()), "resourceVersion") {
+			return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "pods"}, a.(k8stesting.PatchAction).GetName(), nil)
+		}
+		return false, nil, nil
+	})
+}
+
+// The review of pull request 27, must-fix 1. Whatever keeps the pod from
+// being kept, it is quarantined as it always was, and the answer says that it
+// was not kept and why.
+func TestAPodThatCannotBeKeptIsQuarantinedAllTheSame(t *testing.T) {
+	gone := metav1.Now()
+	dying := deploymentPod()
+	dying.Name, dying.DeletionTimestamp, dying.Finalizers = "web-7c9d8f6b5-dying", &gone, []string{"test/hold"}
+	busy := deploymentPod()
+	busy.Name = "web-7c9d8f6b5-busy"
+	unread := deploymentPod()
+	unread.Name, unread.OwnerReferences = "web-7c9d8f6b5-unread", controllerRef("ReplicaSet", "nobody-may-read")
+	s := keepStore(t,
+		keepTestPod("db-0", "StatefulSet", "db", map[string]string{"app": "db", "controller-revision-hash": "db-5d8"}),
+		keepTestPod("agent-k9x2p", "DaemonSet", "agent", map[string]string{"app": "agent", "controller-revision-hash": "7f9"}),
+		keepTestPod("backup-28-zz", "Job", "backup-28", map[string]string{"job-name": "backup-28"}),
+		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bare", Namespace: "shop"}},
+		keepTestPod("lone-rs-abcde", "ReplicaSet", "lone-rs", map[string]string{"app": "lone", podTemplateHashLabel: "abc"}),
+		dying, busy, unread,
+	)
+	lone := &appsv1.ReplicaSet{
+		ObjectMeta: metav1.ObjectMeta{Name: "lone-rs", Namespace: "shop"},
+		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "lone"}}},
+	}
+	if _, err := s.typed.AppsV1().ReplicaSets("shop").Create(context.Background(), lone, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for name, why := range map[string]string{
+		"db-0": NotADeployments, "agent-k9x2p": NotADeployments, "backup-28-zz": NotADeployments,
+		"bare": NotADeployments, "lone-rs-abcde": NotADeployments,
+		"web-7c9d8f6b5-dying":  "it is already being deleted",
+		"web-7c9d8f6b5-busy":   "it kept changing while Sentinel tried",
+		"web-7c9d8f6b5-unread": "its ReplicaSet could not be read",
+	} {
+		if name == "web-7c9d8f6b5-busy" {
+			whileKeepFails(s)
+		}
+		before := podNow(t, s, name)
+		_, now, err := s.Quarantine(context.Background(), "shop", name, "alice", true)
+		if err != nil {
+			t.Errorf("%s: %v: a pod that cannot be kept is left on the network", name, err)
+			continue
+		}
+		after := podNow(t, s, name)
+		if after.Labels[QuarantineLabel] != "true" || after.Annotations[quarantineByAnnotation] != "alice" {
+			t.Errorf("%s: not quarantined: %v", name, after.Labels)
+		}
+		if after.Labels[podTemplateHashLabel] != before.Labels[podTemplateHashLabel] || after.Annotations[keptFromAnnotation] != "" {
+			t.Errorf("%s: half kept: %v %v", name, after.Labels, after.Annotations)
+		}
+		if now.Kept != "no" || now.NotKept != why || now.Label == "" {
+			t.Errorf("%s: answer %+v, want not kept because %q", name, now, why)
+		}
+		if s.Keepable(context.Background(), "shop", name) && name != "web-7c9d8f6b5-busy" {
+			t.Errorf("%s: keep is offered", name)
 		}
 	}
 }
 
-// The pod changed between the read and the patch, as its status does all the
-// time: read again and decide again.
-func TestQuarantineWithKeepReadsAgainWhenThePodChanged(t *testing.T) {
+// A change of the pod by someone else between the read and the keep is not
+// the end of it.
+func TestKeepReadsAgainWhenThePodChanged(t *testing.T) {
 	s := keepStore(t, deploymentPod())
-	typed := s.typed.(*k8sfake.Clientset)
 	refused := 0
-	typed.PrependReactor("patch", "pods", func(k8stesting.Action) (bool, runtime.Object, error) {
-		if refused++; refused == 1 {
-			return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "pods"}, "web-7c9d8f6b5-x2kqp", nil)
+	s.typed.(*k8sfake.Clientset).PrependReactor("patch", "pods", func(a k8stesting.Action) (bool, runtime.Object, error) {
+		if strings.Contains(string(a.(k8stesting.PatchAction).GetPatch()), "resourceVersion") {
+			if refused++; refused <= 2 {
+				return true, nil, k8serrors.NewConflict(schema.GroupResource{Resource: "pods"}, "web-7c9d8f6b5-x2kqp", nil)
+			}
 		}
 		return false, nil, nil
 	})
-	if _, _, err := s.Quarantine(context.Background(), "shop", "web-7c9d8f6b5-x2kqp", "alice", true); err != nil {
-		t.Fatalf("Quarantine: %v", err)
+	_, now, err := s.Quarantine(context.Background(), "shop", "web-7c9d8f6b5-x2kqp", "alice", true)
+	if err != nil || now.Kept != "yes" {
+		t.Fatalf("Quarantine: %v, %+v", err, now)
 	}
 	if p := podNow(t, s, "web-7c9d8f6b5-x2kqp"); p.Labels[podTemplateHashLabel] != KeptHash || p.Labels[QuarantineLabel] != "true" {
-		t.Errorf("labels after a conflict: %v", p.Labels)
+		t.Errorf("labels after two conflicts: %v", p.Labels)
 	}
 }
 
@@ -156,57 +232,6 @@ func TestQuarantineWithoutKeepLeavesThePodInItsReplicaSet(t *testing.T) {
 	}
 }
 
-// Decision 9. A StatefulSet would never replace the member; for a DaemonSet
-// or a Job the label to change is often the one the Tracing Policy selects.
-// A bare pod has nothing to be kept from, and a ReplicaSet that is nobody's
-// does not select by the hash.
-func TestKeepIsForADeploymentsPodOnly(t *testing.T) {
-	gone := metav1.Now()
-	dying := deploymentPod()
-	dying.Name, dying.DeletionTimestamp, dying.Finalizers = "web-7c9d8f6b5-dying", &gone, []string{"test/hold"}
-	orphan := keepTestPod("lone-rs-abcde", "ReplicaSet", "lone-rs", map[string]string{"app": "lone", podTemplateHashLabel: "abc"})
-	s := keepStore(t,
-		keepTestPod("db-0", "StatefulSet", "db", map[string]string{"app": "db", "controller-revision-hash": "db-5d8"}),
-		keepTestPod("agent-k9x2p", "DaemonSet", "agent", map[string]string{"app": "agent", "controller-revision-hash": "7f9"}),
-		keepTestPod("backup-28-zz", "Job", "backup-28", map[string]string{"job-name": "backup-28"}),
-		&corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "bare", Namespace: "shop"}},
-		orphan, dying,
-	)
-	lone := &appsv1.ReplicaSet{
-		ObjectMeta: metav1.ObjectMeta{Name: "lone-rs", Namespace: "shop"},
-		Spec:       appsv1.ReplicaSetSpec{Selector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "lone"}}},
-	}
-	if _, err := s.typed.AppsV1().ReplicaSets("shop").Create(context.Background(), lone, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	for name, why := range map[string]string{
-		"db-0": "not a Deployment's", "agent-k9x2p": "not a Deployment's", "backup-28-zz": "not a Deployment's",
-		"bare": "not a Deployment's", "lone-rs-abcde": "not a Deployment's",
-		"web-7c9d8f6b5-dying": "already being deleted",
-	} {
-		if s.Keepable(context.Background(), "shop", name) {
-			t.Errorf("%s: keep is offered", name)
-		}
-		before := podNow(t, s, name)
-		_, _, err := s.Quarantine(context.Background(), "shop", name, "alice", true)
-		if err == nil || !strings.Contains(err.Error(), why) {
-			t.Errorf("%s: err = %v, want one saying %q", name, err, why)
-		}
-		// Refused whole: nothing changed.
-		after := podNow(t, s, name)
-		if after.Labels[QuarantineLabel] != "" || after.Labels[podTemplateHashLabel] != before.Labels[podTemplateHashLabel] {
-			t.Errorf("%s: refused, and labelled all the same: %v", name, after.Labels)
-		}
-		// Without keep it is quarantined as it always was.
-		if name == "web-7c9d8f6b5-dying" {
-			continue
-		}
-		if _, _, err := s.Quarantine(context.Background(), "shop", name, "alice", false); err != nil {
-			t.Errorf("%s without keep: %v", name, err)
-		}
-	}
-}
-
 func TestKeepIsOfferedForADeploymentsPod(t *testing.T) {
 	s := keepStore(t, deploymentPod())
 	if !s.Keepable(context.Background(), "shop", "web-7c9d8f6b5-x2kqp") {
@@ -217,40 +242,51 @@ func TestKeepIsOfferedForADeploymentsPod(t *testing.T) {
 	}
 }
 
-// Keep, later: a pod quarantined without it, by v0.99 or with the box
-// unticked.
+// Keep, later, is the same request again: for a pod quarantined without
+// keep, by v0.99 or with the box unticked. It is not a second quarantine:
+// who quarantined the pod and when stay as they were.
 func TestKeepAQuarantinedPodLater(t *testing.T) {
 	s := keepStore(t, deploymentPod())
 	ctx := context.Background()
-	if _, _, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp"); err == nil || !strings.Contains(err.Error(), "not quarantined") {
-		t.Fatalf("keep of a pod that is not quarantined: %v", err)
-	}
-	if p := podNow(t, s, "web-7c9d8f6b5-x2kqp"); p.Labels[podTemplateHashLabel] != "7c9d8f6b5" {
-		t.Fatalf("a pod that is not quarantined was taken out of its Deployment: %v", p.Labels)
-	}
 	if _, _, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "bob", false); err != nil {
 		t.Fatal(err)
 	}
-	was, now, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp")
+	quarantined := podNow(t, s, "web-7c9d8f6b5-x2kqp")
+	quarantined.Annotations[quarantineAtAnnotation] = "2026-12-28T14:17:40Z"
+	if _, err := s.typed.CoreV1().Pods("shop").Update(ctx, quarantined, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	typed := s.typed.(*k8sfake.Clientset)
+	typed.ClearActions()
+	was, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "alice", true)
 	if err != nil {
-		t.Fatalf("Keep: %v", err)
+		t.Fatalf("keep, later: %v", err)
 	}
 	p := podNow(t, s, "web-7c9d8f6b5-x2kqp")
 	if p.Labels[podTemplateHashLabel] != KeptHash || p.Annotations[keptFromAnnotation] != "web/7c9d8f6b5" {
-		t.Errorf("after Keep: %v %v", p.Labels, p.Annotations)
+		t.Errorf("after: %v %v", p.Labels, p.Annotations)
 	}
-	if p.Annotations[quarantineByAnnotation] != "bob" {
-		t.Errorf("who quarantined it = %q: Keep is not a second quarantine", p.Annotations[quarantineByAnnotation])
+	if p.Annotations[quarantineByAnnotation] != "bob" || p.Annotations[quarantineAtAnnotation] != "2026-12-28T14:17:40Z" {
+		t.Errorf("quarantined by %q at %q: keeping is not a second quarantine", p.Annotations[quarantineByAnnotation], p.Annotations[quarantineAtAnnotation])
 	}
-	if was.Kept != "" || now.Kept != "yes" || was.TemplateHash != "7c9d8f6b5" || now.TemplateHash != KeptHash {
+	if was.Label == "" || was.Kept != "" || now.Kept != "yes" || was.TemplateHash != "7c9d8f6b5" || now.TemplateHash != KeptHash {
 		t.Errorf("was %+v, now %+v", was, now)
 	}
-	// Twice is once.
-	if _, _, err := s.Keep(ctx, "shop", "web-7c9d8f6b5-x2kqp"); err != nil {
-		t.Errorf("Keep of a kept pod: %v", err)
+	patches := 0
+	for _, a := range typed.Actions() {
+		if a.Matches("patch", "pods") {
+			patches++
+		}
 	}
-	if got := podNow(t, s, "web-7c9d8f6b5-x2kqp").Annotations[keptFromAnnotation]; got != "web/7c9d8f6b5" {
-		t.Errorf("kept-from after a second Keep = %q", got)
+	if patches != 1 {
+		t.Errorf("%d patches of a pod that was quarantined already, want the keep alone", patches)
+	}
+	// Twice is once.
+	if _, now, err := s.Quarantine(ctx, "shop", "web-7c9d8f6b5-x2kqp", "carol", true); err != nil || now.Kept != "yes" {
+		t.Errorf("keep of a kept pod: %v %+v", err, now)
+	}
+	if got := podNow(t, s, "web-7c9d8f6b5-x2kqp").Annotations; got[keptFromAnnotation] != "web/7c9d8f6b5" || got[quarantineByAnnotation] != "bob" {
+		t.Errorf("after a second keep: %v", got)
 	}
 }
 
@@ -312,11 +348,32 @@ func TestListSaysWhatIsKept(t *testing.T) {
 		}
 		got[p.Pod] = kept + " " + p.Deployment
 	}
+	// Review, 4: a pod that is being deleted cannot be kept, so the list does
+	// not offer to.
+	doomed := podNow(t, s, "web-7c9d8f6b5-8hjrt").DeepCopy()
+	gone := metav1.Now()
+	doomed.Name, doomed.ResourceVersion, doomed.DeletionTimestamp, doomed.Finalizers = "web-7c9d8f6b5-doomed", "", &gone, []string{"test/hold"}
+	if _, err := s.typed.CoreV1().Pods("shop").Create(ctx, doomed, metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	list, err = s.ListQuarantined(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got = map[string]string{}
+	for _, p := range list {
+		kept := "none"
+		if p.Kept != nil {
+			kept = map[bool]string{true: "yes", false: "no"}[*p.Kept]
+		}
+		got[p.Pod] = kept + " " + p.Deployment
+	}
 	for name, want := range map[string]string{
-		"web-7c9d8f6b5-x2kqp": "yes web",
-		"web-7c9d8f6b5-8hjrt": "no web",
-		"web-7c9d8f6b5-hand":  "yes ",
-		"db-0":                "none ",
+		"web-7c9d8f6b5-doomed": "none ",
+		"web-7c9d8f6b5-x2kqp":  "yes web",
+		"web-7c9d8f6b5-8hjrt":  "no web",
+		"web-7c9d8f6b5-hand":   "yes ",
+		"db-0":                 "none ",
 	} {
 		if got[name] != want {
 			t.Errorf("%s: %q, want %q", name, got[name], want)

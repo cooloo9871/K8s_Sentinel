@@ -38,6 +38,11 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 		}
 		auditOf(r).target(body.Namespace, body.Pod)
 		was, now, err := store.Quarantine(r.Context(), body.Namespace, body.Pod, claimsFromCtx(r).Username, body.Keep)
+		// Keep, of a pod that was quarantined already, is all that was asked.
+		later := body.Keep && was.Label != ""
+		if later {
+			auditOf(r).as(verbChange, "Keep quarantined pod")
+		}
 		if err != nil {
 			if now.Policy != "" {
 				auditOf(r).was(was)
@@ -48,10 +53,30 @@ func quarantinePod(store *k8s.Store) http.HandlerFunc {
 			writeError(w, http.StatusBadRequest, err.Error())
 			return
 		}
+		if later && now.NotKept != "" {
+			writeError(w, http.StatusBadRequest, "not kept: "+now.NotKept)
+			return
+		}
 		auditOf(r).was(was)
 		auditOf(r).now(now)
-		w.WriteHeader(http.StatusNoContent)
+		if !body.Keep {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		// The pod is quarantined. Whether it is kept as well is the answer.
+		writeJSON(w, http.StatusOK, keepResult{
+			Kept: now.NotKept == "", NotKept: now.NotKept, NotApplicable: now.NotKept == k8s.NotADeployments,
+		})
 	}
+}
+
+// keepResult is what a quarantine with keep answers. NotApplicable is the one
+// reason that is no failure: the pod is no Deployment's, so nothing rolls it
+// out.
+type keepResult struct {
+	Kept          bool   `json:"kept"`
+	NotKept       string `json:"notKept,omitempty"`
+	NotApplicable bool   `json:"notApplicable,omitempty"`
 }
 
 func releasePod(store *k8s.Store) http.HandlerFunc {
@@ -73,7 +98,8 @@ func releasePod(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
-// keepable answers the quarantine dialog: is keep offered for this pod.
+// keepable answers the quarantine dialog: is keep offered for this pod. It
+// reads one pod and one ReplicaSet, and waits for no list: see bounded.
 func keepable(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		ns, pod := chi.URLParam(r, "namespace"), chi.URLParam(r, "pod")
@@ -81,25 +107,5 @@ func keepable(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]bool{"keepable": store.Keepable(r.Context(), ns, pod)})
-	}
-}
-
-// keepPod takes a pod that is already quarantined out of its Deployment.
-func keepPod(store *k8s.Store) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		ns, pod := chi.URLParam(r, "namespace"), chi.URLParam(r, "pod")
-		if refuseOutside(w, r, ns) {
-			return
-		}
-		auditOf(r).target(ns, pod)
-		was, now, err := store.Keep(r.Context(), ns, pod)
-		if err != nil {
-			auditOf(r).cause(err)
-			writeError(w, http.StatusBadRequest, err.Error())
-			return
-		}
-		auditOf(r).was(was)
-		auditOf(r).now(now)
-		w.WriteHeader(http.StatusNoContent)
 	}
 }

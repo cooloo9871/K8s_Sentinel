@@ -297,7 +297,7 @@ the quarantine: the new pod is not the one that was contained.
 
 A rollout, a rollback or a scale-down deletes a quarantined pod like any other, and
 the evidence with it. For a Deployment's pod the quarantine dialog has **Keep through
-rollouts**, ticked. With it, the same request that quarantines the pod sets its
+rollouts**, ticked. With it, the request that quarantines the pod then sets its
 `pod-template-hash` label to `quarantined`:
 
 ```
@@ -311,7 +311,9 @@ sentinel.io/kept-from: web/7c9d8f6b5      # annotation: the Deployment and the h
 - The **Kept** column of the Quarantine list says `Yes`, `No`, or `—` for a pod that is no Deployment's. **Keep** on a row does it later, for a pod quarantined without it or by an earlier version
 - **Release** lifts the quarantine and nothing else. The pod stays outside its Deployment until someone deletes it: put back, its ReplicaSet would have one pod too many and delete one at once, possibly a healthy one. Sentinel deletes no pod and has no permission to
 
-Only a Deployment's pod can be kept. A StatefulSet would never replace the member taken out of it; for a DaemonSet or a Job the label to change is often the one a Tracing Policy selects by; a bare pod is deleted by nothing. For those there is no checkbox, and the API refuses `keep` with the reason.
+Only a Deployment's pod can be kept. A StatefulSet would never replace the member taken out of it; for a DaemonSet or a Job the label to change is often the one a Tracing Policy selects by; a bare pod is deleted by nothing. For those there is no checkbox.
+
+The pod is quarantined first, and whatever happens to keeping, it stays quarantined. If it could not be kept (it is no Deployment's, it is already being deleted, it kept changing, the cluster refused), the console says so and the Audit Log entry carries `kept: no` and the reason.
 
 A kept pod is found with `kubectl get pods -A -l pod-template-hash=quarantined`, quarantined or released. For as long as it lives:
 
@@ -320,7 +322,7 @@ A kept pod is found with `kubectl get pods -A -l pod-template-hash=quarantined`,
 - If the replacement cannot start (quota, no room on a node), the Deployment runs one short and says so in its own status
 - `kubectl drain` refuses a node with a kept pod, which has no owner, unless `--force` is given, and then the pod is gone. A lost node, an eviction or a crash of its container ends it too
 
-`POST /api/quarantine` takes `"keep": true`. Without the field nothing is kept, as before. A pod that is already being deleted cannot be kept, and is refused.
+`POST /api/quarantine` takes `"keep": true`. Without the field nothing is kept and the answer is `204`, as before. With it the answer is `200` and `{"kept": true}`, or `{"kept": false, "notKept": "<why>"}` for a pod that is quarantined and not kept. For a pod that is quarantined already the request only keeps it, and answers `400` with the reason when it cannot.
 
 > **Manual only.** Automatic quarantine on a policy violation is deliberately not
 > here. The Tracing Policy form defaults to whitelist mode, where anything *not*

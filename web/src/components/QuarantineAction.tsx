@@ -23,7 +23,8 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
   const [busy, setBusy] = useState(false)
   const [asking, setAsking] = useState(false)
   // Keep is for a Deployment's pod only, which the server says when the
-  // dialog opens. Until it has, there is nothing to confirm.
+  // dialog opens. Quarantine does not wait for that: asked before the answer,
+  // the server keeps the pod if it can be.
   const [keepable, setKeepable] = useState<boolean | null>(null)
   const [keep, setKeep] = useState(true)
   const toast = useToast()
@@ -54,8 +55,12 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
   const run = async () => {
     setBusy(true)
     try {
-      await quarantineApi.add(namespace, pod, keepable === true && keep)
+      const result = await quarantineApi.add(namespace, pod, keepable !== false && keep)
       toast.success(`${pod} quarantined. Network access stops shortly; the container keeps running.`)
+      // Said when keep was offered, or would have been.
+      if (result && !result.kept && (keepable === true || !result.notApplicable)) {
+        toast.error(`${pod} is not kept through rollouts: ${result.notKept}.`)
+      }
       onChanged()
     } catch (err) {
       toast.error(err instanceof Error ? err.message : `Could not quarantine ${pod}`)
@@ -95,7 +100,7 @@ export function QuarantineAction({ namespace, pod, quarantined, onChanged }: {
         </AlertDialogHeader>
         <AlertDialogFooter>
           <AlertDialogCancel>Cancel</AlertDialogCancel>
-          <AlertDialogAction variant="destructive" disabled={keepable === null} onClick={run}>Quarantine</AlertDialogAction>
+          <AlertDialogAction variant="destructive" onClick={run}>Quarantine</AlertDialogAction>
         </AlertDialogFooter>
       </AlertDialogContent>
     </AlertDialog>

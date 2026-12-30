@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -47,6 +48,15 @@ func keepScene(t *testing.T, s *auditServer, pods ...string) {
 			t.Fatal(err)
 		}
 	}
+}
+
+func (s *auditServer) podAnnotations(name string) map[string]string {
+	s.t.Helper()
+	p, err := s.typed.CoreV1().Pods("shop").Get(context.Background(), name, metav1.GetOptions{})
+	if err != nil {
+		s.t.Fatal(err)
+	}
+	return p.Annotations
 }
 
 func (s *auditServer) podLabels(name string) map[string]string {
@@ -101,7 +111,8 @@ func TestAQuarantineWithoutTheFieldKeepsNothing(t *testing.T) {
 	}
 }
 
-// Keep, later, is its own entry. The list says what is kept and what can be.
+// Keep, later, is the same request for a pod that is quarantined already,
+// and its own entry. The list says what is kept and what can be.
 func TestKeepLaterIsItsOwnEntry(t *testing.T) {
 	s := newAuditServer(t)
 	keepScene(t, s, "web-1", "web-2")
@@ -128,7 +139,11 @@ func TestKeepLaterIsItsOwnEntry(t *testing.T) {
 	if got := listed(); got["web-1"] != "in web" || got["db-0"] != "none" {
 		t.Errorf("before: %v", got)
 	}
-	e := s.do(http.MethodPost, "/api/quarantine/shop/web-1/keep", nil)
+	at := s.podAnnotations("web-1")["sentinel.io/quarantined-at"]
+	w, e := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "web-1", "keep": true})
+	if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != `{"kept":true}` || e == nil {
+		t.Fatalf("keep later: %d %s, entry %+v", w.Code, w.Body, e)
+	}
 	s.want(e, kindPod, verbChange, "shop", "web-1",
 		"kept: ∅ → yes",
 		"podTemplateHash: 7c9d8f6b5 → quarantined",
@@ -136,25 +151,107 @@ func TestKeepLaterIsItsOwnEntry(t *testing.T) {
 	if e.Action != "Keep quarantined pod" {
 		t.Errorf("action = %q", e.Action)
 	}
+	for _, c := range changes(e) {
+		if strings.HasPrefix(c, "quarantined") || strings.HasPrefix(c, "label") {
+			t.Errorf("keep later changed the quarantine: %s", c)
+		}
+	}
+	if got := s.podAnnotations("web-1")["sentinel.io/quarantined-at"]; got != at || at == "" {
+		t.Errorf("quarantined at %q, was %q", got, at)
+	}
 	if got := listed(); got["web-1"] != "kept from web" {
 		t.Errorf("after: %v", got)
 	}
 
-	// Refused, with the reason, and nothing changed: a pod that is no
-	// Deployment's, and one that is not quarantined.
-	for pod, why := range map[string]string{"db-0": "not a Deployment's", "web-2": "not quarantined"} {
-		w, e := s.as("root", http.MethodPost, "/api/quarantine/shop/"+pod+"/keep", nil)
-		if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), why) || e == nil || len(e.Changes) != 0 {
-			t.Errorf("keep of %s: %d %s, entry %+v", pod, w.Code, w.Body, e)
+	// Refused, with the reason, and nothing changed: a quarantined pod that
+	// is no Deployment's.
+	w, e = s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "db-0", "keep": true})
+	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "not kept: it is not a Deployment's") ||
+		e == nil || len(e.Changes) != 0 || e.Action != "Keep quarantined pod" || !strings.Contains(e.Reason, "not a Deployment's") {
+		t.Errorf("keep of db-0: %d %s, entry %+v", w.Code, w.Body, e)
+	}
+
+	// There is the one request and no other route.
+	if w, _ := s.as("root", http.MethodPost, "/api/quarantine/shop/web-2/keep", nil); w.Code != http.StatusNotFound && w.Code != http.StatusMethodNotAllowed {
+		t.Errorf("a route of its own: %d %s", w.Code, w.Body)
+	}
+	if got := s.podLabels("web-2"); got["pod-template-hash"] != "7c9d8f6b5" || got["sentinel.io/quarantine"] != "" {
+		t.Errorf("web-2: %v", got)
+	}
+}
+
+// Isolation comes first. A pod that cannot be kept is quarantined as it was
+// before there was keep; the answer and the Audit Log say it is not kept, and
+// why.
+func TestAPodThatCannotBeKeptIsQuarantinedAndSaysSo(t *testing.T) {
+	s := newAuditServer(t)
+	keepScene(t, s, "web-1")
+	dying, err := s.typed.CoreV1().Pods("shop").Get(context.Background(), "web-1", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := metav1.Now()
+	dying.DeletionTimestamp = &now
+	dying.Finalizers = []string{"example.test/hold"}
+	if _, err := s.typed.CoreV1().Pods("shop").Update(context.Background(), dying, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for pod, want := range map[string]string{
+		"db-0":  `{"kept":false,"notKept":"it is not a Deployment's","notApplicable":true}`,
+		"web-1": `{"kept":false,"notKept":"it is already being deleted"}`,
+	} {
+		w, e := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": pod, "keep": true})
+		if w.Code != http.StatusOK || strings.TrimSpace(w.Body.String()) != want || e == nil {
+			t.Fatalf("%s: %d %s, entry %+v", pod, w.Code, w.Body, e)
+		}
+		var said struct{ NotKept string }
+		_ = json.Unmarshal(w.Body.Bytes(), &said)
+		s.want(e, kindPod, verbQuarantine, "shop", pod,
+			"label: ∅ → sentinel.io/quarantine=true",
+			"kept: ∅ → no",
+			"notKept: ∅ → "+said.NotKept)
+		if e.Action != "Quarantine pod" {
+			t.Errorf("%s: action = %q", pod, e.Action)
+		}
+		if got := s.podLabels(pod); got["sentinel.io/quarantine"] != "true" || got["pod-template-hash"] == "quarantined" {
+			t.Errorf("%s: %v", pod, got)
 		}
 	}
-	if got := s.podLabels("web-2"); got["pod-template-hash"] != "7c9d8f6b5" {
-		t.Errorf("a pod that is not quarantined was taken out of its Deployment: %v", got)
+}
+
+// Without keep the answer is what it was: nothing.
+func TestAQuarantineWithoutKeepAnswersAsBefore(t *testing.T) {
+	s := newAuditServer(t)
+	keepScene(t, s, "web-1")
+	w, _ := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "web-1", "keep": false})
+	if w.Code != http.StatusNoContent || w.Body.Len() != 0 {
+		t.Errorf("%d %s", w.Code, w.Body)
 	}
-	// Keep asked for a pod that cannot be kept: not quarantined either.
-	w, _ := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "db-0", "keep": true})
-	if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), "not a Deployment's") {
-		t.Errorf("quarantine with keep of a StatefulSet's pod: %d %s", w.Code, w.Body)
+}
+
+// The dialog's question waits for no list: the account's one list at a time
+// may take as long as it takes, and the dialog is answered.
+func TestTheDialogsQuestionWaitsForNoList(t *testing.T) {
+	s := newAuditServer(t)
+	keepScene(t, s, "web-1")
+	lists.mu.Lock()
+	lists.busy["root"] = true
+	lists.mu.Unlock()
+	t.Cleanup(func() {
+		lists.mu.Lock()
+		delete(lists.busy, "root")
+		lists.changed.Broadcast()
+		lists.mu.Unlock()
+	})
+	answered := make(chan string, 1)
+	go func() { answered <- s.get("/api/quarantine/shop/web-1") }()
+	select {
+	case got := <-answered:
+		if strings.TrimSpace(got) != `{"keepable":true}` {
+			t.Errorf("answer: %s", got)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("the dialog waits behind the account's list")
 	}
 }
 
@@ -178,9 +275,6 @@ func TestKeepNeedsWhatQuarantineNeeds(t *testing.T) {
 	}
 	s.do(http.MethodPost, "/api/quarantine", map[string]string{"namespace": "shop", "pod": "web-1"})
 	for _, account := range []string{"viewer", "other-ns"} {
-		if w, _ := s.as(account, http.MethodPost, "/api/quarantine/shop/web-1/keep", nil); w.Code != http.StatusForbidden {
-			t.Errorf("%s keeps a pod: %d %s", account, w.Code, w.Body)
-		}
 		if w, _ := s.as(account, http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "web-1", "keep": true}); w.Code != http.StatusForbidden {
 			t.Errorf("%s quarantines with keep: %d %s", account, w.Code, w.Body)
 		}
@@ -194,15 +288,27 @@ func TestKeepNeedsWhatQuarantineNeeds(t *testing.T) {
 // go are never refused. With keep it is the same request, so it is not either.
 func TestQuarantineWithKeepIsAllowedOnAFullVolume(t *testing.T) {
 	s := newAuditServer(t)
-	keepScene(t, s, "web-1")
+	keepScene(t, s, "web-1", "web-2")
 	s.space.Free = 1 << 20
-	if w, _ := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": "web-1", "keep": true}); w.Code != http.StatusNoContent {
-		t.Fatalf("quarantine with keep on a full volume: %d %s", w.Code, w.Body)
+	keep := func(pod string) {
+		t.Helper()
+		if w, _ := s.as("root", http.MethodPost, "/api/quarantine", map[string]any{"namespace": "shop", "pod": pod, "keep": true}); w.Code != http.StatusOK {
+			t.Fatalf("quarantine with keep on a full volume: %d %s", w.Code, w.Body)
+		}
 	}
+	keep("web-1")
 	if got := s.podLabels("web-1"); got["pod-template-hash"] != "quarantined" || got["sentinel.io/quarantine"] != "true" {
 		t.Errorf("labels: %v", got)
 	}
 	if w, _ := s.as("root", http.MethodDelete, "/api/quarantine/shop/web-1", nil); w.Code != http.StatusNoContent {
 		t.Errorf("release of a kept pod on a full volume: %d %s", w.Code, w.Body)
+	}
+	// Keep, later, is that same request.
+	if w, _ := s.as("root", http.MethodPost, "/api/quarantine", map[string]string{"namespace": "shop", "pod": "web-2"}); w.Code != http.StatusNoContent {
+		t.Fatalf("quarantine on a full volume: %d %s", w.Code, w.Body)
+	}
+	keep("web-2")
+	if got := s.podLabels("web-2"); got["pod-template-hash"] != "quarantined" {
+		t.Errorf("labels: %v", got)
 	}
 }

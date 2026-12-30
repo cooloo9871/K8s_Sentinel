@@ -524,6 +524,8 @@ type auditRec struct {
 	// A test is about to reach out: see reachesOut.
 	outbound bool
 	partly   bool
+	// What the request turned out to do, when not what its route says: see as.
+	verb, action string
 	// The resourceVersion the cluster gave the thing: see wasManifest.
 	version string
 	// room sets room aside for the entry of an administrator's taking an
@@ -636,6 +638,10 @@ func (a *auditRec) reachesOut() { a.outbound = true }
 // something by then: was and now are that, and the entry lists it.
 func (a *auditRec) didPartOf() { a.partly = true }
 
+// as is what a handler says when the request did something else than its
+// route is named for: keep asked of a pod that was quarantined already.
+func (a *auditRec) as(verb, action string) { a.verb, a.action = verb, action }
+
 // names says the fields of was and now are names somebody chose (a policy's),
 // not fields: none of them is read as a credential's.
 func (a *auditRec) names() { a.schema = audit.Schema{"*": {Class: audit.Plain}} }
@@ -647,6 +653,9 @@ func auditEntry(r *http.Request, pattern string, body []byte, rec *statusRecorde
 		// A route without a curated label still records something legible rather
 		// than nothing, so a new write route is never silently unlabelled.
 		spec = auditSpec{action: r.Method + " " + pattern}
+	}
+	if detail.action != "" {
+		spec.verb, spec.action = detail.verb, detail.action
 	}
 	e := audit.Entry{
 		User:   usernameFromCtx(r),

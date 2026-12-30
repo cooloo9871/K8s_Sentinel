@@ -753,15 +753,22 @@ export interface QuarantinedPod {
   deployment?: string
 }
 
+export interface KeepResult {
+  kept: boolean
+  notKept?: string
+  // The pod is no Deployment's: there was nothing to keep it from.
+  notApplicable?: boolean
+}
+
 export const quarantineApi = {
   list: (): Promise<QuarantinedPod[]> =>
     api.get('/quarantine').then((r) => r.data),
   keepable: (namespace: string, pod: string): Promise<boolean> =>
     api.get(`/quarantine/${namespace}/${pod}`).then((r) => r.data.keepable === true),
-  add: (namespace: string, pod: string, keep: boolean): Promise<void> =>
-    api.post('/quarantine', { namespace, pod, keep }),
-  keep: (namespace: string, pod: string): Promise<void> =>
-    api.post(`/quarantine/${namespace}/${pod}/keep`),
+  // The pod is quarantined when this resolves. With keep it also says whether
+  // the pod is kept; for a pod quarantined already, keep is all it does.
+  add: (namespace: string, pod: string, keep: boolean): Promise<KeepResult | undefined> =>
+    api.post('/quarantine', { namespace, pod, keep }).then((r) => r.data || undefined),
   release: (namespace: string, pod: string): Promise<void> =>
     api.delete(`/quarantine/${namespace}/${pod}`),
 }

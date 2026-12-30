@@ -863,14 +863,23 @@ egressDeny:
 readiness fails → liveness fails → the container restarts → the Deployment hands back
 a **fresh, uncontained pod**, and the containment goes with the evidence.
 
-**Keep through rollouts** is one more label in the same patch: `pod-template-hash`
-is set to `quarantined`, so the pod's ReplicaSet lets go of it and no rollout or
-scale-down deletes it. The Deployment starts a replacement; every other label stays,
-so the policies that selected the pod still do. It is offered for a Deployment's pod
-only (`keptFrom` in `internal/k8s/quarantine.go` says why). The patch carries the
-`resourceVersion` the pod was read at, so a pod that began to be deleted in between
-is refused and not reported as kept. Release leaves a kept pod outside its
-Deployment, and Sentinel never deletes one.
+**Keep through rollouts** is a second patch, sent after the pod is quarantined:
+`pod-template-hash` is set to `quarantined`, so the pod's ReplicaSet lets go of it
+and no rollout or scale-down deletes it. The Deployment starts a replacement; every
+other label stays, so the policies that selected the pod still do. It is for a
+Deployment's pod only (`keptFrom` in `internal/k8s/quarantine.go` says why).
+
+Isolation comes first. The first patch is the one every quarantine was before there
+was keep, with no condition on it. Only the second carries the `resourceVersion` the
+pod was read at, so a pod that began to be deleted in between is not reported as
+kept; on a conflict it is read and tried again a few times. Whatever stops the
+second, the pod is quarantined: the answer and the Audit Log entry say `kept: no`
+and why (`notKept`). Kept and not quarantined never occurs. Asked for a pod that is
+quarantined already, keep is the whole request and is recorded as `Keep quarantined
+pod`. The dialog's question whether to offer the box (`GET
+/api/quarantine/{namespace}/{pod}`) reads one pod and one ReplicaSet and waits behind
+no list; the Quarantine button does not wait for its answer. Release leaves a kept
+pod outside its Deployment, and Sentinel never deletes one.
 
 Triggering is **manual only** (the button on Security Events). Automation is
 deliberately not built: the policy builder defaults to whitelist mode — everything
