@@ -202,7 +202,14 @@ func limitImageBinding(ctx context.Context, store *k8s.Store, sc scope, obj *uns
 	return nil
 }
 
-func listImagePolicies(store *k8s.Store) http.HandlerFunc {
+// listedImagePolicy is a policy in the list, with what was last found of its
+// images when someone has looked.
+type listedImagePolicy struct {
+	k8s.ImageSignaturePolicyRecord
+	Found *imageCounts `json:"found,omitempty"`
+}
+
+func listImagePolicies(store *k8s.Store, signed *signedImages) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		records, err := store.ListImageSignaturePolicies(r.Context())
 		if err != nil {
@@ -218,7 +225,13 @@ func listImagePolicies(store *k8s.Store) http.HandlerFunc {
 			}
 			records = kept
 		}
-		writeJSON(w, http.StatusOK, records)
+		listed := make([]listedImagePolicy, len(records))
+		// Without the Pods the list is still the list.
+		running, _ := signed.runningImages(r)
+		for i, rec := range records {
+			listed[i] = listedImagePolicy{ImageSignaturePolicyRecord: rec, Found: signed.found(r, rec, running)}
+		}
+		writeJSON(w, http.StatusOK, listed)
 	}
 }
 

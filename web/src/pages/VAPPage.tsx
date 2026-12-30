@@ -51,7 +51,7 @@ import {
 } from './vapMoreRules'
 import {
   type SignedImagesRule, SIGNED_POLICY_KIND, SIGNED_BINDING_KIND,
-  emptySignedImagesRule, signedImagesRuleValid, isSignedImagesManifest, privateKeyInManifest, keysSummary,
+  emptySignedImagesRule, signedImagesRuleValid, isSignedImagesManifest, privateKeyInManifest, keysSummary, foundBadges,
   generateSignedPolicyYaml, generateSignedBindingYaml, tryParseSignedPolicy, tryParseSignedBinding,
   SignedImagesFields,
 } from './vapSignedImages'
@@ -2703,6 +2703,10 @@ export function VAPPage() {
                           {p.name}
                           {p.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
                           <Badge variant="outline" className="ml-2 text-[10px]">Not enforced</Badge>
+                          {foundBadges(p.signed.found).map(b => (
+                            <Badge key={b.text} variant={b.signed ? 'destructive' : 'outline'}
+                              className={b.signed ? 'ml-2 text-[10px]' : 'ml-2 border-amber-300 bg-amber-50 text-[10px] text-amber-800'}>{b.text}</Badge>
+                          ))}
                         </TableCell>
                         <TableCell className="text-muted-foreground">—</TableCell>
                         <TableCell className="text-muted-foreground">
@@ -2713,6 +2717,7 @@ export function VAPPage() {
                         <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
                         <TableCell className="text-right">
                           <div className="flex justify-end gap-2">
+                            <Button variant="outline" size="sm" onClick={() => navigate(`/policies/admission/${p.name}/images`)}>Images</Button>
                             <Button variant="outline" size="sm" onClick={() => navigate(`/policies/admission/${p.name}/edit?kind=signed-images`)}>{isAdmin ? 'Edit' : 'View YAML'}</Button>
                             {isAdmin && <Button variant="destructive" size="sm" onClick={() => setDeleteTarget({ kind: 'policy', name: p.name, signed: true })}>Delete</Button>}
                           </div>

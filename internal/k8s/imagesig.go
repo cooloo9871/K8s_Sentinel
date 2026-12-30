@@ -67,6 +67,8 @@ type ImageSignaturePolicyRecord struct {
 	// As for an admission policy: the namespaces it is for when an account
 	// limited to namespaces made it. See vap_scope.go.
 	Namespaces []string `json:"namespaces"`
+	// PublicKeys are the keys that can be read, for checking with.
+	PublicKeys []imagesig.Key `json:"-"`
 }
 
 type ImageSignatureBindingRecord struct {
@@ -256,8 +258,11 @@ func toImageSignaturePolicyRecord(item unstructured.Unstructured) ImageSignature
 		text, _ := key["publicKey"].(string)
 		// One written past Sentinel that is not a key has no fingerprint, which
 		// the list shows as it is.
-		fp, _ := PublicKeyFingerprint(text)
-		rec.Keys = append(rec.Keys, ImageSignatureKey{Name: name, Fingerprint: fp})
+		pub, err := imagesig.ParseKey(name, text)
+		if err == nil {
+			rec.PublicKeys = append(rec.PublicKeys, pub)
+		}
+		rec.Keys = append(rec.Keys, ImageSignatureKey{Name: name, Fingerprint: pub.Fingerprint})
 	}
 	return rec
 }

@@ -57,6 +57,16 @@ export function privateKeyInManifest(rawYaml: string): string {
   return isSignedImagesManifest(rawYaml) && rawYaml.includes('PRIVATE KEY') ? PRIVATE_KEY_PASTED : ''
 }
 
+// What the list says of a policy's images: how many were found not signed, and
+// how many could not be checked, the last time someone opened them. The two
+// are never added together, and a policy nobody has looked at says nothing.
+export function foundBadges(found?: { notSigned: number; notChecked: number }): { text: string; signed: boolean }[] {
+  const out: { text: string; signed: boolean }[] = []
+  if (found?.notSigned) out.push({ text: `${found.notSigned} not signed`, signed: true })
+  if (found?.notChecked) out.push({ text: `${found.notChecked} not checked`, signed: false })
+  return out
+}
+
 // The keys of a policy as its row in the list says them. One written past
 // Sentinel that is not a public key has no fingerprint, and is counted apart.
 export function keysSummary(keys: { fingerprint: string }[]): { count: string; unusable: string } {

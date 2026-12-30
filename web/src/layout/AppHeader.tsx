@@ -27,6 +27,7 @@ const ROUTE_LABELS: Record<string, string> = {
   new: 'New',
   'from-traffic': 'From Traffic',
   edit: 'Edit',
+  images: 'Images',
   templates: 'Templates',
   discovery: 'Behavior Discovery',
   admission: 'Admission Policy',

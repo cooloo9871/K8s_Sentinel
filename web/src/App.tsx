@@ -25,6 +25,7 @@ import { AlertsPage } from './pages/AlertsPage'
 
 import { AdmissionEventsPage } from './pages/AdmissionEventsPage'
 import { VAPPage } from './pages/VAPPage'
+import { SignedImagesPage } from './pages/SignedImagesPage'
 import { QuarantinePage } from './pages/QuarantinePage'
 import { CNPPage } from './pages/CNPPage'
 import { TrafficPolicyPage } from './pages/TrafficPolicyPage'
@@ -111,6 +112,7 @@ function AppRoutes() {
           <Route path="/policies/admission" element={page('admission', <VAPPage />)} />
           <Route path="/policies/admission/new" element={page('admission', <VAPPage />)} />
           <Route path="/policies/admission/:name/edit" element={page('admission', <VAPPage />)} />
+          <Route path="/policies/admission/:name/images" element={page('admission', <SignedImagesPage />)} />
           <Route path="/policies/admission/bindings/new" element={page('admission', <VAPPage />)} />
           <Route path="/policies/admission/bindings/:name/edit" element={page('admission', <VAPPage />)} />
           <Route path="/policies/network" element={page('network', <CNPPage />)} />

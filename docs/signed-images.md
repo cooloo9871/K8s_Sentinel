@@ -8,6 +8,65 @@ a registry.
 **Nothing is admitted or refused by it in this version.** The check only
 tells.
 
+## The Images page
+
+**Policies → Admission Policy → Images**, on the line of a Signed Images
+policy. It lists every image that runs in the namespaces the policy is for
+(all of them, or those of the limited account that made it), one line for
+each workload and image, with what the check found:
+
+| | |
+|---|---|
+| **Signed**, and the key's name | A signature by that key is in the registry |
+| **Not signed** | The registry has the image and no signature by one of the policy's keys. Under the image: why, when it is more than there being none |
+| **Not checked** | It is not known. Under the image: the reason, and for a registry that has to be entered, a link to enter it |
+| **Checking** | The registry is being asked; the page reads the answer when it comes |
+| **Not covered** | None of the policy's images names it. It is neither signed nor unsigned to this policy |
+
+The page works without a binding: a policy can be written, looked at, and
+bound to nothing.
+
+**The digest** is the one the node reports for the running container. Where
+the node reports none of the image's own repository (the Pod has not started,
+the image was loaded into the node, or pulled through a mirror), the answer
+is about what the tag points to now, which is not necessarily what runs, and
+the line says **by tag**. A multi-platform image whose tag has moved since
+the Pod started reads not signed even if it was signed when it started: the
+signed image is no longer reachable by the tag.
+
+**Checked** is when the registry was last asked about the image.
+
+**A registry is asked only when someone opens this page**, and then no more
+often than this for an image, however often the page is opened:
+
+| | Asked again when the page is opened after | With Check Again, after |
+|---|---|---|
+| Signed | 24 hours | 24 hours |
+| Not signed | 1 hour | 30 seconds |
+| Not checked | 10 minutes | 30 seconds |
+
+So Check Again is for what someone has just done something about: signed an
+image, entered a registry, added a CA. It cannot be used to ask a registry
+more often than once in 30 seconds about an image, and not at all about one
+that is signed. A cluster with N images named by a policy costs their
+registries about 5 N requests the first time the page is opened after
+Sentinel starts (see below), spread out at no more than 10 a second to one
+registry.
+
+**The list of policies** shows what was found the last time (**3 not
+signed**, **1 not checked**) and asks no registry. After Sentinel restarts it
+shows nothing for a policy until its Images page is opened.
+
+**What of a policy cannot be read is said at the top of the page.** A policy
+written with `kubectl` before the rules for patterns, or past them, may hold
+an image pattern Sentinel does not read: it names no image. A key that is not
+a public key signs none; with no key that can be read every image is **not
+checked**, never **not signed**.
+
+**An account limited to namespaces** sees the images of its own namespaces,
+for its own policies, and a registry is asked about nothing else for it. It
+cannot enter a registry: the reason is shown, the link is not.
+
 ## What "signed" means
 
 That the image's registry holds a signature, made with `cosign sign --key`,

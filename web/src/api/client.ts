@@ -315,6 +315,46 @@ export interface SignedPolicyRecord {
   createdAt: string
   rawYaml: string
   namespaces?: string[]
+  // What was found of its images the last time someone opened them.
+  found?: SignedImageCounts
+}
+
+export interface SignedImageCounts {
+  images: number
+  signed: number
+  notSigned: number
+  notChecked: number
+  checking: number
+  notCovered: number
+}
+
+export type SignedImageResult = 'signed' | 'not-signed' | 'not-checked' | 'checking' | 'not-covered'
+
+export interface SignedImageRow {
+  result: SignedImageResult
+  image: string
+  digest: string
+  // The node reported no digest: the answer is about what the tag points to now.
+  byTag?: boolean
+  namespace: string
+  kind: string
+  name: string
+  key?: string
+  reason?: string
+  // The registry to enter under Registries, when the reason asks for that.
+  registry?: string
+  checkedAt?: string
+}
+
+export interface SignedImagesPageData {
+  problems: string[]
+  counts: SignedImageCounts
+  namespaces: string[]
+  asking: number
+  total: number
+  page: number
+  pageSize: number
+  rows: SignedImageRow[]
 }
 
 export interface SignedBindingRecord {
@@ -366,6 +406,8 @@ export const signedImagesApi = {
     api.put(`/signed-images/policies/${name}`, { rawYaml }),
   deletePolicy: (name: string): Promise<void> =>
     api.delete(`/signed-images/policies/${name}`),
+  images: (name: string, params: Record<string, string>): Promise<SignedImagesPageData> =>
+    api.get(`/signed-images/policies/${name}/images`, { params }).then((r) => r.data),
   listBindings: (): Promise<SignedBindingRecord[]> =>
     api.get('/signed-images/bindings').then((r) => r.data),
   applyBinding: (rawYaml: string): Promise<void> =>

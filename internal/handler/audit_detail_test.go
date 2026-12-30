@@ -23,6 +23,7 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/alert"
 	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/auth"
+	"github.com/cooloo9871/K8s_Sentinel/internal/imagesig"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/registry"
 	"github.com/cooloo9871/K8s_Sentinel/internal/rsyslog"
@@ -46,6 +47,7 @@ type auditServer struct {
 	registry string // the URL of a registry that answers
 	hook     string // the URL of a webhook that answers
 	secret   []byte
+	images   *fakeSurvey // what is known of which images are signed
 }
 
 func newAuditServer(t *testing.T) *auditServer {
@@ -101,6 +103,7 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		t: t, dyn: dyn, typed: typed, dir: dir, space: space,
 		users: users, registry: answers.URL, hook: answers.URL + "/services/T0/B0/",
 		secret: []byte("0123456789abcdef0123456789abcdef"),
+		images: &fakeSurvey{answers: map[string]imagesig.Result{}, looked: map[string]bool{}},
 	}
 	s.log = audit.NewStoreWith(at("audit.json"), audit.Options{
 		Old: DescribeOldAuditEntry, Reserve: 64 << 10, Space: func(string) (audit.Space, error) { return *space, nil },
@@ -120,8 +123,10 @@ func newAuditServerIn(t *testing.T, dir string) *auditServer {
 		Registries: registries, RegistryScans: registry.NewScanner(registries, at("scans"), func(context.Context, registry.Config, string) ([]registry.Finding, error) {
 			return nil, nil
 		}),
-		VulnGate:  &vulngate.Gate{},
-		Directory: &fakeDirectory{accounts: map[string]auth.DirectoryUser{"dana": {Username: "dana"}}}, DirectorySettings: auth.NewDirectoryStore(at("directory.json")),
+		VulnGate: &vulngate.Gate{},
+		// No test asks a registry of the Internet about an image.
+		ImageSurvey: s.images,
+		Directory:   &fakeDirectory{accounts: map[string]auth.DirectoryUser{"dana": {Username: "dana"}}}, DirectorySettings: auth.NewDirectoryStore(at("directory.json")),
 	})
 	return s
 }

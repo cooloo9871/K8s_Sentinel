@@ -4,7 +4,7 @@ import {
   emptySignedImagesRule, signedImagesRuleValid, publicKeyProblem,
   generateSignedPolicyYaml, generateSignedBindingYaml,
   tryParseSignedPolicy, tryParseSignedBinding, isSignedImagesManifest,
-  IMAGE_RULE, imageProblem, privateKeyInManifest, keysSummary,
+  IMAGE_RULE, imageProblem, foundBadges, privateKeyInManifest, keysSummary,
 } from './vapSignedImages'
 
 // Made for this test and used nowhere: the public half of a throwaway P-256 key.
@@ -165,5 +165,19 @@ describe('the list', () => {
   it('counts apart the keys that are not public keys', () => {
     expect(keysSummary([{ fingerprint: 'SHA256:aa' }])).toEqual({ count: '1 key', unusable: '' })
     expect(keysSummary([{ fingerprint: 'SHA256:aa' }, { fingerprint: '' }, { fingerprint: '' }])).toEqual({ count: '3 keys', unusable: '2 not a public key' })
+  })
+})
+
+describe('what the list says of a policy\'s images', () => {
+  it('says nothing of a policy nobody has looked at, or with nothing to say', () => {
+    expect(foundBadges(undefined)).toEqual([])
+    expect(foundBadges({ notSigned: 0, notChecked: 0 })).toEqual([])
+  })
+  it('keeps not signed and not checked apart', () => {
+    expect(foundBadges({ notSigned: 3, notChecked: 1 })).toEqual([
+      { text: '3 not signed', signed: true },
+      { text: '1 not checked', signed: false },
+    ])
+    expect(foundBadges({ notSigned: 0, notChecked: 2 })).toEqual([{ text: '2 not checked', signed: false }])
   })
 })
