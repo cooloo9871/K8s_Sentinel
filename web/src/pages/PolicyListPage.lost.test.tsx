@@ -1,10 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { act, cleanup, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { MemoryRouter } from 'react-router-dom'
 import type { PolicyRecord } from '../api/types'
 
 // The server: the list, and the numbers an open list asks for by itself.
-const server = vi.hoisted(() => ({ list: [] as unknown[], counts: [] as unknown, listReads: 0 }))
+const server = vi.hoisted(() => ({ list: [] as unknown[], counts: [] as unknown, listReads: 0, dismissed: [] as unknown[], refuse: '' }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -16,8 +16,17 @@ vi.mock('../api/client', async (actual) => ({
       return { age: 0, counts: structuredClone(server.counts) }
     },
   },
+  protectionApi: {
+    dismiss: async (l: unknown) => {
+      if (server.refuse) throw new Error(server.refuse)
+      server.dismissed.push(l)
+    },
+  },
 }))
-vi.mock('../layout/AuthContext', () => ({ useAuth: () => ({ can: () => true, limited: false }) }))
+const auth = vi.hoisted(() => ({ manage: true }))
+vi.mock('../layout/AuthContext', () => ({
+  useAuth: () => ({ can: (_area: string, level: string) => level === 'view' || auth.manage, limited: false }),
+}))
 vi.mock('../layout/AppToaster', () => ({ useToast: () => toast }))
 
 import { PolicyListPage } from './PolicyListPage'
@@ -42,7 +51,11 @@ beforeEach(() => {
   server.list = []
   server.counts = []
   server.listReads = 0
+  server.dismissed = []
+  server.refuse = ''
+  auth.manage = true
   toast.error.mockClear()
+  toast.success.mockClear()
 })
 afterEach(() => {
   cleanup()
@@ -97,6 +110,55 @@ describe('a policy that no longer selects a workload it selected', () => {
     expect(mark('web-allow')).toBeUndefined()
     expect(number('web-allow').className).not.toContain('text-destructive')
     expect(server.listReads).toBe(1)
+  })
+})
+
+describe('the mark of what a policy no longer selects', () => {
+  const dismiss = (name: string) => [...row(name).children[0].querySelectorAll('button')].find(b => b.textContent === 'Dismiss')
+
+  it('is not cut short where the list is narrow: it goes on in the next line', async () => {
+    server.list = [policy({ pods: 0, lost: [{ ...web, name: 'a-workload-with-quite-a-long-name-for-a-narrow-list' }] })]
+    await open()
+    const m = mark('web-allow')!
+    expect(m.className).toContain('whitespace-normal')
+    expect(m.className).toContain('h-auto')
+    expect(m.innerHTML).not.toContain('truncate')
+  })
+
+  it('has Dismiss beside it, which dismisses every workload of the mark and takes the mark away', async () => {
+    server.list = [
+      policy({ name: 'every-web', namespace: undefined, scope: 'cluster', pods: 9, lost: [web, { ...web, name: 'db', kind: 'StatefulSet', namespace: 'data' }] }),
+      policy({ name: 'api-allow', pods: 4 }),
+    ]
+    await open()
+    expect(dismiss('api-allow')).toBeUndefined()
+    fireEvent.click(dismiss('every-web')!)
+    await pass(0)
+    expect(server.dismissed).toEqual([
+      { policy: 'every-web', policyNamespace: undefined, kind: 'Deployment', name: 'web', namespace: 'shop' },
+      { policy: 'every-web', policyNamespace: undefined, kind: 'StatefulSet', name: 'db', namespace: 'data' },
+    ])
+    expect(toast.success).toHaveBeenCalledWith('Warning dismissed')
+    expect(mark('every-web')).toBeUndefined()
+    expect(dismiss('every-web')).toBeUndefined()
+  })
+
+  it('says why when Dismiss is refused, and stays', async () => {
+    server.list = [policy({ pods: 0, lost: [web] })]
+    server.refuse = 'this warning has ended'
+    await open()
+    fireEvent.click(dismiss('web-allow')!)
+    await pass(0)
+    expect(toast.error).toHaveBeenCalledWith('this warning has ended')
+    expect(mark('web-allow')).toBeDefined()
+  })
+
+  it('has no Dismiss for an account that may not manage Tracing Policies', async () => {
+    auth.manage = false
+    server.list = [policy({ pods: 0, lost: [web] })]
+    await open()
+    expect(mark('web-allow')).toBeDefined()
+    expect(dismiss('web-allow')).toBeUndefined()
   })
 })
 

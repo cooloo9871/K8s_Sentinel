@@ -15,7 +15,7 @@ import { protectionApi } from '../api/client'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
-import type { ProtectionLost } from '../api/types'
+import type { LostWorkload, ProtectionLost } from '../api/types'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { formatTWTime } from '../utils/time'
 import { exportCSV } from '../utils/exportEvents'
@@ -50,18 +50,31 @@ const workloadOf = (e: DisplayEvent) => {
 // and when it began, since the same workload may be lost again later.
 const lossKey = (policyNamespace: string | undefined, policy: string | undefined, namespace: string, kind: string, name: string, since: string | undefined) =>
   [policyNamespace ?? '', policy ?? '', namespace, kind, name, since ?? ''].join('\u0000')
-const lossOf = (e: DisplayEvent) => {
-  const w = workloadOf(e)
-  return lossKey(e.lost?.policyNamespace, e.policyName, e.namespace, w.kind, w.name, e.lost?.since)
-}
 const podsNotSelected = (l: { notSelected: number; of: number }) =>
   l.notSelected === l.of ? `${l.of} pod${l.of === 1 ? '' : 's'}` : `${l.notSelected} of ${l.of} pods`
+// The workloads an event tells of, one or several, each with the loss that
+// still stands of it.
+const lossesOf = (e: DisplayEvent, standing: Map<string, ProtectionLost>) => {
+  const l = e.lost
+  const workloads: LostWorkload[] = l?.count
+    ? l.workloads ?? []
+    : [{ ...workloadOf(e), namespace: e.namespace, notSelected: l?.notSelected ?? 0, of: l?.of ?? 0, since: l?.since }]
+  return workloads.map(w => ({ ...w, standing: standing.get(lossKey(l?.policyNamespace, e.policyName, w.namespace, w.kind, w.name, w.since)) }))
+}
+type Loss = ReturnType<typeof lossesOf>[number]
+// How many pods an event's row says: as they are now, of what still stands.
+const podsOf = (e: DisplayEvent, losses: Loss[]) => {
+  if (!e.lost) return '—'
+  if (!losses.some(w => w.standing)) return podsNotSelected(e.lost)
+  const now = losses.map(w => w.standing ?? w)
+  return podsNotSelected({ notSelected: now.reduce((n, w) => n + w.notSelected, 0), of: now.reduce((n, w) => n + w.of, 0) })
+}
 
-// The detail of a Protection lost event. standing is the loss as it is now,
-// when it has not ended: its numbers, and Dismiss.
-function LostDetailRow({ e, standing, onDismissed }: {
+// The detail of a Protection lost event. Each of its workloads has the loss
+// as it is now, when it has not ended: its numbers, and Dismiss.
+function LostDetailRow({ e, losses, onDismissed }: {
   e: DisplayEvent
-  standing?: ProtectionLost
+  losses: Loss[]
   onDismissed: () => void
 }) {
   const navigate = useNavigate()
@@ -70,12 +83,20 @@ function LostDetailRow({ e, standing, onDismissed }: {
   const [busy, setBusy] = useState(false)
   const w = workloadOf(e)
   const l = e.lost
-  const items: { label: string; value: string }[] = [{ label: 'Workload', value: `${w.kind} ${w.name}` }]
+  const standing = losses[0]?.standing
+  const items: { label: string; value: string }[] = []
+  if (l?.count) {
+    const names = losses.map(w => `${w.kind} ${w.namespace}/${w.name}, ${podsNotSelected(w.standing ?? w)}`)
+    if (l.count > losses.length) names.push(`and ${l.count - losses.length} more`)
+    items.push({ label: 'Workloads', value: names.join('\n') })
+  } else {
+    items.push({ label: 'Workload', value: `${w.kind} ${w.name}` })
+  }
   if (e.policyName) {
     items.push({ label: 'Policy', value: l ? `${e.policyName} (${l.policyGone ? 'deleted' : l.mode})` : e.policyName })
   }
   if (l) {
-    items.push({ label: 'Not selected', value: `${(standing ?? l).notSelected} of ${(standing ?? l).of} pods` })
+    if (!l.count) items.push({ label: 'Not selected', value: `${(standing ?? l).notSelected} of ${(standing ?? l).of} pods` })
     if (l.selector) items.push({ label: 'Selector', value: l.selector })
     if (l.podLabels) items.push({ label: 'Pod labels', value: l.podLabels })
     if (l.containers?.length) items.push({ label: 'Pod containers', value: l.containers.join(', ') })
@@ -84,11 +105,11 @@ function LostDetailRow({ e, standing, onDismissed }: {
     items.push({ label: 'Time', value: formatTWTime(e.time) })
   }
   const mine = (namespace: string | undefined) => !user?.namespaces?.length || (!!namespace && user.namespaces.includes(namespace))
+  const mayDismiss = can('tracing', 'manage') ? losses.flatMap(w => w.standing && mine(w.namespace) ? [w.standing] : []) : []
   const dismiss = async () => {
-    if (!standing) return
     setBusy(true)
     try {
-      await protectionApi.dismiss(standing)
+      for (const one of mayDismiss) await protectionApi.dismiss(one)
       toast.success('Warning dismissed')
       onDismissed()
     } catch (err) {
@@ -98,7 +119,7 @@ function LostDetailRow({ e, standing, onDismissed }: {
     }
   }
   const canEdit = !!l && !l.policyGone && can('tracing', 'view') && mine(l.policyNamespace)
-  const canDismiss = !!standing && can('tracing', 'manage') && mine(e.namespace)
+  const canDismiss = mayDismiss.length > 0
   return (
     <TableRow className="bg-muted/30 hover:bg-muted/30">
       <TableCell colSpan={7} className="py-3 pl-10 pr-6">
@@ -488,7 +509,8 @@ export function SecurityEventsPage() {
                   const e = row.event
                   const key = eventKey(e)
                   if (isLost(e)) {
-                    const now = standing.get(lossOf(e))
+                    const losses = lossesOf(e, standing)
+                    const name = e.lost?.count ? `${e.lost.count} workloads` : workloadOf(e).name
                     return (
                       <React.Fragment key={key}>
                         <TableRow
@@ -506,11 +528,11 @@ export function SecurityEventsPage() {
                           <TableCell className="overflow-hidden">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <RuleTypeBadge fn={e.function ?? ''} />
-                              <span className="font-mono text-sm font-medium truncate" title={workloadOf(e).name}>{workloadOf(e).name}</span>
+                              <span className="font-mono text-sm font-medium truncate" title={name}>{name}</span>
                             </div>
                           </TableCell>
                           <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
-                          <TableCell className="text-sm">{now ?? e.lost ? podsNotSelected((now ?? e.lost)!) : '—'}</TableCell>
+                          <TableCell className="text-sm">{podsOf(e, losses)}</TableCell>
                           <TableCell className="max-w-[180px]">
                             {e.policyName
                               ? <Badge variant="outline" className="font-mono text-xs max-w-full truncate block" title={e.policyName}>{e.policyName}</Badge>
@@ -520,7 +542,7 @@ export function SecurityEventsPage() {
                             <RelativeTime iso={e.time} />
                           </TableCell>
                         </TableRow>
-                        {expanded.has(key) && <LostDetailRow e={e} standing={now} onDismissed={readStanding} />}
+                        {expanded.has(key) && <LostDetailRow e={e} losses={losses} onDismissed={readStanding} />}
                       </React.Fragment>
                     )
                   }

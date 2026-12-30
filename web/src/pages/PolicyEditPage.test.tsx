@@ -16,6 +16,8 @@ spec: {}
 vi.mock('../api/client', async (actual) => ({
   ...await actual<typeof import('../api/client')>(),
   namespaceApi: { list: async () => ['shop'] },
+  // What a save would stop selecting is asked first: nothing, here.
+  protectionApi: { check: async () => [] },
   policyApi: {
     get: async () => ({
       name: 'watch-shells', namespace: 'shop', scope: 'namespaced', mode: 'Monitoring',

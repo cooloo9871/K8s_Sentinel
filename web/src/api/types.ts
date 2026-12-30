@@ -77,8 +77,8 @@ export interface ProtectionLost extends LostWorkload {
 
 /** What a Protection lost event says beyond what every security event has. */
 export interface LostDetail {
-  kind: string
-  name: string
+  kind?: string
+  name?: string
   policyNamespace?: string
   mode: string
   notSelected: number
@@ -88,6 +88,9 @@ export interface LostDetail {
   containers?: string[]
   since: string
   policyGone?: boolean
+  /** Of a policy that lost several workloads at once: how many, and the first of them. */
+  count?: number
+  workloads?: LostWorkload[]
 }
 
 export interface TetragonEvent {

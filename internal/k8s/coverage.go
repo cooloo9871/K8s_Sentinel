@@ -814,7 +814,8 @@ func lostEvent(now time.Time, r *PolicyRecord, reports []covReport) TetragonEven
 		if len(reports) == 1 {
 			d.Kind, d.Name, e.Pod = kind, name, kind+"/"+name
 		} else if i < lostListed {
-			d.Workloads = append(d.Workloads, LostWorkload{Kind: kind, Name: name, Namespace: namespace, NotSelected: report.notSelected, Of: report.of})
+			d.Workloads = append(d.Workloads, LostWorkload{Kind: kind, Name: name, Namespace: namespace, NotSelected: report.notSelected, Of: report.of,
+				Since: report.since.UTC().Format(time.RFC3339)})
 		}
 	}
 	d.Since = since.UTC().Format(time.RFC3339)

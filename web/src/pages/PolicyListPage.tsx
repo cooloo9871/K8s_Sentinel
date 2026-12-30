@@ -20,7 +20,7 @@ import {
 } from '@/components/ui/alert-dialog'
 import { Label } from '@/components/ui/label'
 import { NamespaceSelect } from '../components/NamespaceSelect'
-import { policyApi, modeApi, namespaceApi } from '../api/client'
+import { policyApi, modeApi, namespaceApi, protectionApi } from '../api/client'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import type { PolicyRecord } from '../api/types'
@@ -57,6 +57,22 @@ export function PolicyListPage() {
   const { limited, can } = useAuth()
   const isAdmin = can('tracing', 'manage')
   const toast = useToast()
+  // The answer that what a policy no longer selects was meant to go.
+  const [dismissing, setDismissing] = useState('')
+  const dismissLost = async (p: PolicyRecord) => {
+    setDismissing(rowKey(p))
+    try {
+      for (const l of p.lost ?? []) {
+        await protectionApi.dismiss({ policy: p.name, policyNamespace: p.namespace, kind: l.kind, name: l.name, namespace: l.namespace })
+      }
+      toast.success('Warning dismissed')
+      setPolicies(prev => prev.map(q => rowKey(q) === rowKey(p) ? { ...q, lost: undefined } : q))
+    } catch (err) {
+      toast.error(err instanceof Error && err.message ? err.message : 'Failed to dismiss')
+    } finally {
+      setDismissing('')
+    }
+  }
   const hasLoaded = useRef(false)
   const [policies, setPolicies] = useState<PolicyRecord[]>([])
   const [loading, setLoading] = useState(!hasLoaded.current)
@@ -381,15 +397,18 @@ export function PolicyListPage() {
                           <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
                         )}
                         {!!p.lost?.length && (
-                          <Badge
-                            variant={p.mode === 'Monitoring' ? 'default' : 'destructive'}
-                            className={`mt-1 max-w-full ${p.mode === 'Monitoring' ? 'bg-amber-500/15 text-amber-700' : ''}`}
-                            title={lostNames(p).join(', ')}
-                          >
-                            <span className="truncate">
+                          <div className="mt-1 flex flex-wrap items-center gap-1.5">
+                            <Badge
+                              variant={p.mode === 'Monitoring' ? 'default' : 'destructive'}
+                              className={`h-auto max-w-full whitespace-normal break-all text-left ${p.mode === 'Monitoring' ? 'bg-amber-500/15 text-amber-700' : ''}`}
+                              title={lostNames(p).join(', ')}
+                            >
                               No longer selects {p.lost.length === 1 ? lostNames(p)[0] : `${p.lost.length} workloads`}
-                            </span>
-                          </Badge>
+                            </Badge>
+                            {isAdmin && (
+                              <Button variant="outline" size="xs" disabled={dismissing === rowKey(p)} onClick={() => dismissLost(p)}>Dismiss</Button>
+                            )}
+                          </div>
                         )}
                       </TableCell>
                       <TableCell>
