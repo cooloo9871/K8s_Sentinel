@@ -573,7 +573,13 @@ func (c *coverage) isThere(now time.Time, snap *podSnapshot, w string, exists fu
 	}
 	c.looked[w] = now
 	found, known := exists(w)
-	if known && !found {
+	if !known {
+		// The cluster is not answering: no more is asked in this look, which
+		// the list of policies waits for.
+		*asked = existsAtATime
+		return true
+	}
+	if !found {
 		delete(c.looked, w)
 		return false
 	}
@@ -810,6 +816,9 @@ func (s *Store) lookAtCoverage(ctx context.Context) {
 		c.fresh = false
 		c.mu.Unlock()
 	}
+	// All the lookups of one look have five seconds between them.
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
 	for _, e := range c.look(s.podsClock()(), snap, records, func(w string) (bool, bool) { return s.workloadExists(ctx, w) }) {
 		s.QueueSecurityEvent(e)
 	}
@@ -869,8 +878,6 @@ func (s *Store) workloadExists(ctx context.Context, workload string) (found, kno
 		return false, false
 	}
 	namespace, kind, name := splitWorkloadKey(workload)
-	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
-	defer cancel()
 	var err error
 	switch kind {
 	case "Deployment":

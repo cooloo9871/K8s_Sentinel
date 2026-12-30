@@ -28,6 +28,8 @@ type lostScene struct {
 	// that are in the cluster when looked up.
 	tops, there map[string]bool
 	lookedUp    []string
+	// The cluster does not answer a lookup.
+	silent bool
 }
 
 func newLostScene(t *testing.T) *lostScene {
@@ -84,7 +86,7 @@ func (s *lostScene) look() []string {
 	}
 	events := s.c.look(s.now, s.snapshot(), records, func(w string) (bool, bool) {
 		s.lookedUp = append(s.lookedUp, w)
-		return s.there[w], true
+		return s.there[w], !s.silent
 	})
 	out := []string{}
 	for _, e := range events {
@@ -592,6 +594,27 @@ func TestProtectionLostOfAClusterWidePolicy(t *testing.T) {
 	s.look()
 	s.look()
 	want(t, "in data", s.look(), "warning /all-web: Deployment data/web 1 of 1")
+}
+
+// A cluster that does not say whether a workload is there: nothing is
+// forgotten, and no second workload is asked about in that look, which the
+// list of policies waits for.
+func TestALookupThatIsNotAnsweredForgetsNothing(t *testing.T) {
+	s := newLostScene(t)
+	s.policy("shop", "web-allow", "Protect", `{"podSelector":{"matchLabels":{"tier":"web"}}}`)
+	for _, w := range []string{"web", "api", "cart"} {
+		s.pod("shop", "StatefulSet/"+w, w+"-0", "tier=web")
+	}
+	s.quiet(2, "selected")
+	s.pods = map[string]corev1.Pod{}
+	s.silent = true
+	s.quiet(1, "no pod")
+	if len(s.lookedUp) != 1 {
+		t.Errorf("looked up %v, want one and then no more", s.lookedUp)
+	}
+	if got := s.remembers("shop/web-allow"); len(got) != 3 {
+		t.Errorf("remembers %v, want all three", got)
+	}
 }
 
 // ── With a cluster to read ──────────────────────────────────────────────────
