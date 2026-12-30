@@ -559,7 +559,7 @@ A ValidatingAdmissionPolicy cannot look anything up while it decides. Sentinel t
 - **Quarantine this pod** on an expanded row — see [Quarantine](#quarantine). Every event from a contained pod shows a lock and offers no second button
 - **Pause / Resume** freezes the view while buffering new events with an unread count
 - **Export CSV**
-- Default retention: 500 warnings, 300 criticals, 7-day TTL (adjustable in Settings)
+- Default retention: 500 warnings, 300 criticals, 7-day TTL (adjustable in Settings). **Protection lost** events are counted apart from both, the newest 200 kept for the same days, so that a policy deleted over many namespaces pushes out nothing that was recorded
 - **An event that was received is stored.** Events wait for the list in the order they came, and storing one costs the same whatever the list holds. What waits is at most 16 MiB, tens of thousands of events. Beyond that the oldest waiting Warnings are given up to make room, and a Critical only when nothing but Criticals is waiting
 - **When events were lost the page says so**, in one line beside the counts: `Lost since 2026/12/29 10:02:39: 1,922 critical, 12 warning`. It is counted since Sentinel started and is not there when nothing was lost. The server log has one line for a burst of losses, not one for each event. An account limited to some namespaces is told what was lost in those, as it is shown the events of those, and nothing of the rest of the cluster
 - **A text without a limit of its own is kept cut.** A binary, its arguments, its parent and a file path are kept up to 4096 bytes each, the other texts up to 1024. A longer one ends in `… [truncated]`

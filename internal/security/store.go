@@ -14,6 +14,8 @@ import (
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 )
 
+// maxOwnEvents is how many events of Sentinel's own are kept: see Store.own.
+const maxOwnEvents = 200
 const dedupWindowSecs = 30 // dedup window is fixed by design
 
 // Event is a persisted, deduplicated Tetragon kprobe event.
@@ -84,16 +86,26 @@ func collapseEphemeralPort(addr string) string {
 // connection; comparing it verbatim would make every retry a new event.
 func Fingerprint(e k8s.TetragonEvent) string {
 	return strings.Join([]string{
-		e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc),
 	}, "|")
+}
+
+// policyOf is the policy an event names, as what tells the event from
+// another: a policy of the whole cluster and one of a namespace may share a
+// name, and a Protection lost event says which of the two it is of.
+func policyOf(name string, lost *k8s.LostDetail) string {
+	if lost != nil && lost.PolicyNamespace != "" {
+		return lost.PolicyNamespace + "/" + name
+	}
+	return name
 }
 
 // storedFingerprint is Fingerprint for an event already in the store. Kept next
 // to it so the two shapes cannot describe identity differently.
 func storedFingerprint(e Event) string {
 	return strings.Join([]string{
-		e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+		e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc),
 	}, "|")
 }
@@ -105,12 +117,12 @@ type identity struct {
 }
 
 func identityOf(e k8s.TetragonEvent) identity {
-	return identity{e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
 }
 
 func storedIdentity(e Event) identity {
-	return identity{e.Namespace, e.Pod, e.Binary, e.Function, e.PolicyName, e.Action,
+	return identity{e.Namespace, e.Pod, e.Binary, e.Function, policyOf(e.PolicyName, e.Lost), e.Action,
 		e.FilePath, e.FileOp, e.NetDest, collapseEphemeralPort(e.NetSrc)}
 }
 
@@ -140,19 +152,24 @@ type row struct {
 
 // Store holds Tetragon kprobe events with file persistence and SSE fanout.
 //
-// The list is kept as two, one of each severity, each newest first, with every
-// row numbered in the order it reached the top: the list shown is the two
-// merged by that number. A new event is then put at the head of one of them,
+// The list is kept as three, one of each severity and one of Sentinel's own
+// events, each newest first, with every row numbered in the order it reached
+// the top: the list shown is the three merged by that number. A new event is then put at the head of one of them,
 // the oldest of a severity is the tail of its own, and a repeat is found by its
 // fingerprint, so that storing an event costs the same whatever the lists
 // hold. Kept as one slice, each event was compared with every stored one and
 // the slice was built again for it.
 type Store struct {
 	mu                  sync.RWMutex
-	warnings, criticals *list.List          // of *row
-	byFP                map[identity][]*row // the rows of one fingerprint
-	seq                 uint64
-	subs                map[chan Event]struct{}
+	warnings, criticals *list.List // of *row
+	// What Sentinel says itself of a policy (Protection lost), of either
+	// severity. A policy of the whole cluster that is deleted raises one in
+	// every namespace at once: they are counted apart, with a limit of their
+	// own, so that they push out nothing that was recorded in the cluster.
+	own  *list.List
+	byFP map[identity][]*row // the rows of one fingerprint
+	seq  uint64
+	subs map[chan Event]struct{}
 	// Subscribers that want only the events that opened a new row. The SSE feed
 	// needs every update so the count ticks; alerting and syslog want one
 	// notification per distinct event, which is what the list shows.
@@ -173,6 +190,7 @@ func NewStore(path string) *Store {
 	s := &Store{
 		warnings:  list.New(),
 		criticals: list.New(),
+		own:       list.New(),
 		byFP:      make(map[identity][]*row),
 		subs:      make(map[chan Event]struct{}),
 		firstSubs: make(map[chan k8s.TetragonEvent]chan struct{}),
@@ -215,7 +233,7 @@ func (s *Store) load() {
 		}
 		// The file is the list, newest first: the first of each severity are
 		// the ones kept.
-		if l, most := s.listOf(e.Severity); l != nil && l.Len() < most {
+		if l, most := s.listOf(e.Severity, e.Lost != nil); l != nil && l.Len() < most {
 			eventfile.ShortenAll(maxTextBytes, &e.Binary, &e.Arguments, &e.ParentBin, &e.FilePath)
 			s.insert(l.PushBack, &row{Event: e, at: t, seq: s.seq - uint64(i)})
 		}
@@ -229,9 +247,12 @@ func parseTime(s string) (time.Time, error) {
 	return time.Parse(time.RFC3339, s)
 }
 
-// listOf is the list a severity's events are in, and how many it may hold.
-// An event of neither severity is in no list.
-func (s *Store) listOf(severity string) (*list.List, int) {
+// listOf is the list a severity's events are in, or the one of Sentinel's
+// own, and how many it may hold. An event of neither severity is in no list.
+func (s *Store) listOf(severity string, own bool) (*list.List, int) {
+	if own && (severity == "critical" || severity == "warning") {
+		return s.own, maxOwnEvents
+	}
 	switch severity {
 	case "critical":
 		return s.criticals, s.cfg.MaxCriticals
@@ -269,10 +290,13 @@ func (s *Store) remove(l *list.List, r *row) {
 // capBySeverity enforces per-severity maximums, keeping newest events.
 func (s *Store) capBySeverity() {
 	for _, severity := range []string{"warning", "critical"} {
-		l, most := s.listOf(severity)
+		l, most := s.listOf(severity, false)
 		for l.Len() > most {
 			s.remove(l, l.Back().Value.(*row))
 		}
+	}
+	for s.own.Len() > maxOwnEvents {
+		s.remove(s.own, s.own.Back().Value.(*row))
 	}
 }
 
@@ -281,7 +305,7 @@ func (s *Store) capBySeverity() {
 // has aged out is, and costs nothing when there is none.
 func (s *Store) expire(all bool) {
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	for _, l := range []*list.List{s.warnings, s.criticals} {
+	for _, l := range []*list.List{s.warnings, s.criticals, s.own} {
 		for el := l.Back(); el != nil; {
 			r, prev := el.Value.(*row), el.Prev()
 			if !r.at.After(cutoff) {
@@ -410,7 +434,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		// Moved to the top where it is.
 		s.seq++
 		hit.seq = s.seq
-		l, _ := s.listOf(hit.Severity)
+		l, _ := s.listOf(hit.Severity, hit.Lost != nil)
 		l.MoveToFront(hit.el)
 		updated := hit.Event
 		s.flush()
@@ -423,7 +447,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	if raw.Lost != nil {
 		// One look raises one for each namespace, all of one time, and
 		// workloads of two namespaces may be named alike.
-		id = raw.Time + "-" + raw.Namespace + "/" + raw.Pod + "--" + raw.PolicyName
+		id = raw.Time + "-" + raw.Namespace + "/" + raw.Pod + "--" + policyOf(raw.PolicyName, raw.Lost)
 	}
 	newEvt := Event{
 		ID:         id,
@@ -454,7 +478,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	// notifying about a row that does not exist is precisely the divergence
 	// the first-sighting feed exists to prevent.
 	cutoff := time.Now().UTC().AddDate(0, 0, -s.cfg.TTLDays)
-	l, slots := s.listOf(severity)
+	l, slots := s.listOf(severity, raw.Lost != nil)
 	recorded := t.After(cutoff) && slots > 0
 	if recorded {
 		s.seq++
@@ -472,21 +496,24 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 	}
 }
 
-// list is the events as shown, newest first: the two lists merged. The caller
+// list is the events as shown, newest first: the lists merged. The caller
 // holds s.mu.
 func (s *Store) list() []Event {
-	out := make([]Event, 0, s.warnings.Len()+s.criticals.Len())
-	w, c := s.warnings.Front(), s.criticals.Front()
-	for w != nil || c != nil {
-		if c == nil || (w != nil && w.Value.(*row).seq > c.Value.(*row).seq) {
-			out = append(out, w.Value.(*row).Event)
-			w = w.Next()
-		} else {
-			out = append(out, c.Value.(*row).Event)
-			c = c.Next()
+	at := []*list.Element{s.warnings.Front(), s.criticals.Front(), s.own.Front()}
+	out := make([]Event, 0, s.warnings.Len()+s.criticals.Len()+s.own.Len())
+	for {
+		next := -1
+		for i, el := range at {
+			if el != nil && (next < 0 || el.Value.(*row).seq > at[next].Value.(*row).seq) {
+				next = i
+			}
 		}
+		if next < 0 {
+			return out
+		}
+		out = append(out, at[next].Value.(*row).Event)
+		at[next] = at[next].Next()
 	}
-	return out
 }
 
 func (s *Store) List() []Event {
@@ -609,7 +636,7 @@ func (s *Store) LostDismissed(policyNamespace, policy string, w k8s.LostWorkload
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	changed := false
-	for _, l := range []*list.List{s.warnings, s.criticals} {
+	for _, l := range []*list.List{s.warnings, s.criticals, s.own} {
 		for el := l.Front(); el != nil; el = el.Next() {
 			r := el.Value.(*row)
 			d := r.Lost

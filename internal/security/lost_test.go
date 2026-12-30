@@ -1,6 +1,7 @@
 package security
 
 import (
+	"strconv"
 	"testing"
 	"time"
 
@@ -108,5 +109,66 @@ func TestLostEventsOfOneLookAreToldApart(t *testing.T) {
 	}
 	if len(s.List()) != 4 || len(ids) != 4 {
 		t.Errorf("%d events with %d ids, want 4 and 4", len(s.List()), len(ids))
+	}
+}
+
+// A policy of the whole cluster that is deleted outside raises an event in
+// each namespace at once. Those are Sentinel's own word about a policy, and
+// take no place of what was recorded in the cluster: a deleted policy does
+// not push the evidence out. They have a limit of their own.
+func TestLostEventsPushNoRecordedEventOut(t *testing.T) {
+	for _, mode := range []string{"Protect", "Monitoring"} {
+		s := NewStore(t.TempDir() + "/events.json")
+		old := time.Now().UTC().Add(-time.Hour)
+		action := map[string]string{"Protect": "kill", "Monitoring": "monitor"}[mode]
+		for i := 0; i < 250; i++ {
+			s.Add(k8s.TetragonEvent{Type: "kprobe", Function: "security_bprm_creds_from_file", Action: action, Time: old.Add(time.Duration(i) * time.Second).Format(time.RFC3339Nano),
+				Namespace: "shop", Pod: "web-" + strconv.Itoa(i), Binary: "/bin/sh", PolicyName: "web-allow"})
+		}
+		now := time.Now().UTC()
+		for i := 0; i < 400; i++ {
+			e := lostEvent("web", "all", mode, now)
+			e.Namespace, e.Pod, e.Lost.Count, e.Lost.PolicyNamespace = "team-"+strconv.Itoa(i), "2 workloads", 2, ""
+			s.Add(e)
+		}
+		s.WaitForFlush()
+		for _, store := range []*Store{s, NewStore(s.path)} {
+			recorded, lost := 0, 0
+			list := store.List()
+			for _, e := range list {
+				if e.Lost == nil {
+					recorded++
+				} else {
+					lost++
+				}
+			}
+			if recorded != 250 || lost != maxOwnEvents {
+				t.Errorf("%s: %d recorded events left of 250, %d Protection lost events kept, want %d", mode, recorded, lost, maxOwnEvents)
+			}
+			// The newest are kept, and stand first.
+			if list[0].Namespace != "team-399" || list[0].Lost == nil {
+				t.Errorf("%s: the first is %s %s", mode, list[0].Namespace, list[0].Pod)
+			}
+		}
+	}
+}
+
+// A policy of the whole cluster and one of a namespace may share a name: when
+// both lose the same workload at one look, those are two events.
+func TestTwoPoliciesOfOneNameAreTwoEvents(t *testing.T) {
+	s := NewStore(t.TempDir() + "/events.json")
+	now := time.Now().UTC()
+	a := lostEvent("web", "web-allow", "Protect", now)
+	b := lostEvent("web", "web-allow", "Protect", now)
+	b.Lost.PolicyNamespace = ""
+	s.Add(a)
+	s.Add(b)
+	s.WaitForFlush()
+	list := s.List()
+	if len(list) != 2 || list[0].ID == list[1].ID || list[0].Count != 1 || list[1].Count != 1 {
+		t.Fatalf("events = %+v", list)
+	}
+	if Fingerprint(a) == Fingerprint(b) {
+		t.Error("an alert rule takes the second for a repeat of the first")
 	}
 }
