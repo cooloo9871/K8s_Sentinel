@@ -114,9 +114,16 @@ var agentRelistEvery = 30 * time.Second
 
 // redialAfter is how long each dial of an agent waits for the one before it. A
 // stream that ends is dialled again at once: an agent that restarted in place
-// is sending events from the moment it listens. One that keeps failing is
-// dialled every ten seconds, as it always was.
-var redialAfter = []time.Duration{0, 500 * time.Millisecond, time.Second, 2 * time.Second, 5 * time.Second, 10 * time.Second}
+// is sending events from the moment it listens. A second apart for the eight
+// seconds or so an agent takes to load its programs before it listens, since
+// nothing says when it does: its pod is running all the while and has no
+// readiness probe. One that keeps failing is dialled every ten seconds, as it
+// always was.
+var redialAfter = []time.Duration{
+	0, 500 * time.Millisecond,
+	time.Second, time.Second, time.Second, time.Second, time.Second, time.Second, time.Second, time.Second,
+	2 * time.Second, 5 * time.Second, 10 * time.Second,
+}
 
 // agentStream is the stream kept open to one agent.
 type agentStream struct {

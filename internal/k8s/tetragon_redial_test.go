@@ -231,9 +231,9 @@ func TestAnAgentThatKeepsDroppingIsNotDialledInAStorm(t *testing.T) {
 	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
 
 	time.Sleep(2500 * time.Millisecond)
-	// At 0, 0.5 and 1.5 s; the next is at 3.5 s.
+	// At 0, 0.5, 1.5 and 2.5 s.
 	if n := len(agent.streams()); n < 2 || n > 4 {
-		t.Errorf("dialled %d times in 2.5 s, want 3", n)
+		t.Errorf("dialled %d times in 2.5 s, want 3 or 4", n)
 	}
 	periods := s.UnrecordedPeriods()
 	if len(periods) != 1 || periods[0].To != nil {
@@ -337,5 +337,20 @@ func TestEveryAgentReplacedAtOnce(t *testing.T) {
 		if n != 1 {
 			t.Errorf("%s has %d periods, want one", node, n)
 		}
+	}
+}
+
+// An agent takes seconds to load its programs before it listens, and its pod
+// has no readiness probe to say when it does: the dials stay a second apart
+// for as long as an agent takes to start.
+func TestAnAgentThatIsSlowToListenIsFoundWithinASecond(t *testing.T) {
+	port := agentPort(t)
+	streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
+	time.Sleep(4200 * time.Millisecond)
+	listening := time.Now()
+	agent := startStandIn(t, "127.0.0.1", port)
+	opened := agent.waitStreams(t, 1, 6*time.Second)
+	if took := opened.Sub(listening); took > 1100*time.Millisecond {
+		t.Errorf("dialled %s after the agent listened, want within a second", took)
 	}
 }

@@ -453,8 +453,10 @@ that restarts in place sends events from the moment it listens.
 `StreamTetragonEvents` (`internal/k8s/tetragon.go`) watches the agents' pods and
 dials one as soon as it is Running with an address; the agents are still
 listed every 30 seconds, for a watch that is refused or has broken. A stream
-that ends is dialled again at once, then after 0.5, 1, 2, 5 and 10 seconds and
-every 10 seconds from then on; the schedule starts over only after a stream
+that ends is dialled again at once, then after 0.5 seconds, eight times a
+second apart, then after 2, 5 and 10 seconds and every 10 seconds from then
+on: an agent takes seconds to load its programs before it listens, and its pod,
+which has no readiness probe, says nothing when it does. The schedule starts over only after a stream
 that stayed open 10 seconds, so an agent that takes the stream and drops it is
 not dialled in a loop, and a change to the agent's pod dials at once. Until
 v0.99 an agent was dialled 10 seconds after its stream ended and a new pod was
