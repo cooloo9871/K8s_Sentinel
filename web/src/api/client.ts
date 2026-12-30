@@ -97,6 +97,7 @@ export const policyApi = {
   // noticed until the preview was pointed at it.
   preview: (form: PolicyFormInput, action: string): Promise<string> =>
     api.post('/policies/preview', { form, action }).then((r) => r.data.yaml),
+
 }
 
 export const modeApi = {
@@ -122,8 +123,10 @@ export interface SelectorPreviewResult {
 
 export const selectorApi = {
   // Which pods a label selector would govern right now; namespace "" means all.
-  preview: (namespace: string, matchLabels: Record<string, string>): Promise<SelectorPreviewResult> =>
-    api.post('/selector-preview', { namespace, matchLabels }).then((r) => r.data),
+  // With tracing, the pods a Tracing Policy with these labels and containers
+  // would select, worked out by the server as the list's Pods column is.
+  preview: (namespace: string, matchLabels: Record<string, string>, tracing?: { containers: string[] }): Promise<SelectorPreviewResult> =>
+    api.post('/selector-preview', { namespace, matchLabels, tracing }).then((r) => r.data),
 }
 
 export type TemplateCategory = 'tracing' | 'network' | 'admission'

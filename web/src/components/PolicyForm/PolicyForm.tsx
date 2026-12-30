@@ -232,6 +232,7 @@ export function PolicyForm({ namespaces, action, value, onChange, onPreviewError
               <SelectorPreview
                 namespace={value.namespace ?? ''}
                 matchLabels={completePairs(localLabels)}
+                tracing={{ containers }}
                 onContainers={setPodContainers}
               />
               <div>

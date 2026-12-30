@@ -146,6 +146,21 @@ export function PolicyListPage() {
     }
   }, [])
 
+  // Pods come and go by themselves. The list is not read on a timer, so the
+  // numbers of them are read again when the page is come back to.
+  useEffect(() => {
+    const back = async () => {
+      if (document.hidden) return
+      // Not a read of the list's own turn: an answer that any other read
+      // was started after is dropped, and theirs is not.
+      const read = reads.current
+      const list = await policyApi.list().catch(() => undefined)
+      if (list && !left.current && read === reads.current) setPolicies(list)
+    }
+    document.addEventListener('visibilitychange', back)
+    return () => document.removeEventListener('visibilitychange', back)
+  }, [])
+
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
 
   const handleStopEnforcing = async () => {
@@ -251,6 +266,7 @@ export function PolicyListPage() {
                   <TableHead>Scope</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Namespace</TableHead>
+                  <TableHead className="text-right">Pods</TableHead>
                   <TableHead>Created By</TableHead>
                   <TableHead>Created Time</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
@@ -259,7 +275,7 @@ export function PolicyListPage() {
               <TableBody>
                 {filtered.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
+                    <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">
                       No policies found
                     </TableCell>
                   </TableRow>
@@ -317,6 +333,9 @@ export function PolicyListPage() {
                       </TableCell>
                       <TableCell className="text-muted-foreground">
                         {p.namespace ?? '-'}
+                      </TableCell>
+                      <TableCell className={`text-right tabular-nums ${p.pods === 0 ? 'text-muted-foreground' : ''}`}>
+                        {p.pods}
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
                       <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>

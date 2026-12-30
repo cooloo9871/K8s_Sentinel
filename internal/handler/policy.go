@@ -37,6 +37,9 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
 		store.MarkImageBlocked(records)
 		store.MarkOwnLog(records)
+		// After the account's namespaces are picked out: a number is only
+		// worked out for a policy the account may see.
+		store.MarkSelected(r.Context(), records)
 		writeJSON(w, http.StatusOK, records)
 	}
 }

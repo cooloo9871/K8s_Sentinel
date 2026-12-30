@@ -168,6 +168,65 @@ describe('a policy whose state is not known', () => {
   })
 })
 
+describe('the number of pods a policy selects', () => {
+  const cell = (name: string) => screen.getByText(name).closest('tr')!.children[4] as HTMLElement
+
+  it('has its own column, between the namespace and who created the policy', async () => {
+    server.answers = [[policy({ name: 'web-allow', pods: 3 })]]
+    await open()
+    const heads = [...document.querySelectorAll('thead th')].map(th => th.textContent)
+    expect(heads).toEqual(['Name', 'Scope', 'Mode', 'Namespace', 'Pods', 'Created By', 'Created Time', 'Actions'])
+    expect(cell('web-allow').textContent).toBe('3')
+    expect(cell('web-allow').className).not.toContain('text-muted-foreground')
+  })
+
+  it('is grey when the policy selects none', async () => {
+    server.answers = [[policy({ name: 'typo', pods: 0 })]]
+    await open()
+    expect(cell('typo').textContent).toBe('0')
+    expect(cell('typo').className).toContain('text-muted-foreground')
+  })
+
+  it('is left empty when the server could not count', async () => {
+    server.answers = [[policy({ name: 'unknown' })]]
+    await open()
+    expect(cell('unknown').textContent).toBe('')
+  })
+
+  it('is read again when the page is come back to, and not while it is hidden', async () => {
+    server.answers = [[policy({ name: 'web-allow', pods: 3 })], [policy({ name: 'web-allow', pods: 5 })]]
+    await open()
+    const hidden = vi.spyOn(document, 'hidden', 'get')
+    hidden.mockReturnValue(true)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(0)
+    expect(server.reads).toBe(1)
+
+    hidden.mockReturnValue(false)
+    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(0)
+    expect(server.reads).toBe(2)
+    expect(cell('web-allow').textContent).toBe('5')
+    expect(skeleton()).toBeNull()
+    hidden.mockRestore()
+  })
+
+  it('keeps the list when that read fails', async () => {
+    server.answers = [[policy({ name: 'web-allow', pods: 3 })], new Error('down') as never]
+    await open()
+    document.dispatchEvent(new Event('visibilitychange'))
+    await pass(0)
+    expect(cell('web-allow').textContent).toBe('3')
+    expect(toast.error).not.toHaveBeenCalled()
+  })
+
+  it('fills the whole row that says there is no policy', async () => {
+    server.answers = [[]]
+    await open()
+    expect(screen.getByText('No policies found').getAttribute('colspan')).toBe('8')
+  })
+})
+
 describe('a change made on the list', () => {
   it('is followed by a read of its own', async () => {
     server.answers = [[policy(), policy({ name: 'other' })], [policy()]]

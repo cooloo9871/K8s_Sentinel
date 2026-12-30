@@ -7,10 +7,14 @@ import { useAuth } from '../layout/AuthContext'
 // silently governs nothing) or everything. This line answers "which pods would
 // this govern, right now" while the selector is being typed, which is the
 // cheapest place to catch either.
-export function SelectorPreview({ namespace, matchLabels, onContainers }: {
+export function SelectorPreview({ namespace, matchLabels, tracing, onContainers }: {
   // "" means every namespace.
   namespace: string
   matchLabels: Record<string, string>
+  // For a Tracing Policy, with the containers it names: the pods are then the
+  // ones the server works out as Tetragon selects them, which is also what the
+  // policy list counts.
+  tracing?: { containers: string[] }
   // Told the containers of the pods selected, and none when they are not known.
   onContainers?: (names: string[]) => void
 }) {
@@ -24,11 +28,12 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
   // it would leave the line blank for half a second every time the form opens.
   const rendered = useRef(false)
 
-  const key = namespace + '\u0000' + JSON.stringify(matchLabels)
+  const containers = (tracing?.containers ?? []).map(c => c.trim()).filter(Boolean)
+  const key = namespace + '\u0000' + JSON.stringify(matchLabels) + '\u0000' + JSON.stringify(containers)
   const hasLabels = Object.keys(matchLabels).length > 0
   // Everything in the cluster needs no query to describe, and asking would
   // list every pod there is on each keystroke.
-  const wholeCluster = !hasLabels && namespace === ''
+  const wholeCluster = !hasLabels && namespace === '' && containers.length === 0
   // An account limited to namespaces cannot ask about every namespace, and
   // cannot make a policy for them either: it has a namespace to choose first.
   const { limited } = useAuth()
@@ -40,7 +45,7 @@ export function SelectorPreview({ namespace, matchLabels, onContainers }: {
     const delay = rendered.current ? 400 : 0
     rendered.current = true
     const t = setTimeout(() => {
-      selectorApi.preview(namespace, matchLabels)
+      selectorApi.preview(namespace, matchLabels, tracing && { containers })
         .then(r => { if (!stale) { setResult({ key, data: r }); onContainers?.(r.containers ?? []) } })
         .catch(() => { if (!stale) { setFailedKey(key); onContainers?.([]) } })
     }, delay)
