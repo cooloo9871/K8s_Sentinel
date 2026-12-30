@@ -33,6 +33,142 @@ metadata:
   name: sentinel
   namespace: sentinel-system
 ---
+# Signed Images (Admission Policy): which images must be signed, and by which
+# public keys. Kept in the cluster, not in Sentinel, so that what checks images
+# can read them without it. This version stores and shows them; nothing is
+# admitted or refused by them, and a field that would say so is not defined
+# here, so the API server drops it.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: imagesignaturepolicies.sentinel.io
+spec:
+  group: sentinel.io
+  scope: Cluster
+  names:
+    kind: ImageSignaturePolicy
+    listKind: ImageSignaturePolicyList
+    plural: imagesignaturepolicies
+    singular: imagesignaturepolicy
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["images", "keys"]
+              properties:
+                # As written in a Pod; * stands for any part.
+                images:
+                  type: array
+                  minItems: 1
+                  maxItems: 64
+                  items:
+                    type: string
+                    minLength: 1
+                    maxLength: 512
+                # A signature by any one of them will do.
+                keys:
+                  type: array
+                  minItems: 1
+                  maxItems: 16
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys: ["name"]
+                  items:
+                    type: object
+                    required: ["name", "publicKey"]
+                    # The rule is on the key as a whole, not on publicKey: the
+                    # API server repeats in its refusal the value a rule or a
+                    # pattern is on, and this one may be a private key pasted
+                    # by mistake.
+                    x-kubernetes-validations:
+                      - rule: "self.publicKey.startsWith('-----BEGIN PUBLIC KEY-----') && !self.publicKey.contains('PRIVATE KEY')"
+                        message: "publicKey must be a PEM public key; a private key is never accepted"
+                    properties:
+                      name:
+                        type: string
+                        minLength: 1
+                        maxLength: 63
+                      publicKey:
+                        type: string
+                        maxLength: 8192
+      additionalPrinterColumns:
+        - name: Images
+          type: string
+          jsonPath: .spec.images
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+---
+# The namespaces a Signed Images policy is looked at in.
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata:
+  name: imagesignaturepolicybindings.sentinel.io
+spec:
+  group: sentinel.io
+  scope: Cluster
+  names:
+    kind: ImageSignaturePolicyBinding
+    listKind: ImageSignaturePolicyBindingList
+    plural: imagesignaturepolicybindings
+    singular: imagesignaturepolicybinding
+  versions:
+    - name: v1
+      served: true
+      storage: true
+      schema:
+        openAPIV3Schema:
+          type: object
+          required: ["spec"]
+          properties:
+            spec:
+              type: object
+              required: ["policyName"]
+              properties:
+                policyName:
+                  type: string
+                  minLength: 1
+                  maxLength: 253
+                matchResources:
+                  type: object
+                  properties:
+                    # A label selector, as in a ValidatingAdmissionPolicyBinding.
+                    namespaceSelector:
+                      type: object
+                      properties:
+                        matchLabels:
+                          type: object
+                          additionalProperties:
+                            type: string
+                        matchExpressions:
+                          type: array
+                          items:
+                            type: object
+                            required: ["key", "operator"]
+                            properties:
+                              key:
+                                type: string
+                              operator:
+                                type: string
+                                enum: ["In", "NotIn", "Exists", "DoesNotExist"]
+                              values:
+                                type: array
+                                items:
+                                  type: string
+      additionalPrinterColumns:
+        - name: Policy
+          type: string
+          jsonPath: .spec.policyName
+        - name: Age
+          type: date
+          jsonPath: .metadata.creationTimestamp
+---
 # For OpenShift, and without effect anywhere else, where the ClusterRole it
 # names does not exist. OpenShift gives a namespace a range of user IDs and
 # refuses a pod that asks for one outside it, which Sentinel (10001), Trivy
@@ -197,6 +333,10 @@ rules:
   - apiGroups: ["sentinel.io"]
     resources: ["vulnerabilitygates"]
     verbs: ["get", "create", "update"]
+  # Signed Images policies and their bindings, written from Admission Policy.
+  - apiGroups: ["sentinel.io"]
+    resources: ["imagesignaturepolicies", "imagesignaturepolicybindings"]
+    verbs: ["get", "list", "create", "update", "delete"]
 
   - apiGroups: [""]
     resources: ["nodes"]

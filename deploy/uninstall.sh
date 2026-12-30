@@ -206,7 +206,7 @@ del serviceaccount -n kube-system sentinel-installer
 # ── Reports and CRDs (--purge) ────────────────────────────────────────────────
 if $PURGE; then
   echo "[crds] removing reports and CRDs"
-  crds="$(kubectl get crd -o name 2>/dev/null | grep -E '/vulnerabilitygates\.sentinel\.io$' || true)"
+  crds="$(kubectl get crd -o name 2>/dev/null | grep -E '/(vulnerabilitygates|imagesignaturepolicies|imagesignaturepolicybindings)\.sentinel\.io$' || true)"
   # Only of what was removed above: the reports and policies of a Trivy
   # Operator or a Tetragon that is still running are not Sentinel's to delete.
   if $TRIVY_REMOVED; then

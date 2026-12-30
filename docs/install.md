@@ -446,6 +446,8 @@ Leave these alone if you read them with another tool; Sentinel does not use them
 
 **Upgrading to v0.68.0, from any version:** re-apply `deploy/sentinel.yaml`, then restart Sentinel. The `VulnerabilityGate` kind gains the list of named vulnerabilities each image has; without it a Blocked CVEs policy admits everything, and Sentinel's log says the kind is older than it.
 
+**Upgrading from v0.100.0 or earlier:** re-apply `deploy/sentinel.yaml`. It defines the two kinds Signed Images policies are kept in, `ImageSignaturePolicy` and `ImageSignaturePolicyBinding`, and lets Sentinel write them. Upgraded by image alone, Sentinel runs as before, and the Signed Images rule on the Admission Policy page says that the file has to be applied; nothing else is affected. Going back to v0.100.0 needs nothing: it does not read the two kinds, and what was made stays in the cluster for the next upgrade.
+
 **Upgrading to v0.67.0, from any version:** re-apply `deploy/sentinel.yaml`, then restart Sentinel. The `VulnerabilityGate` kind gains the counts of vulnerabilities with a fix available; without them a Vulnerabilities policy set to count only those admits everything, and Sentinel's log says the kind is older than it. Registries scanned before the upgrade have no such counts until their next scan.
 
 **Upgrading to v0.66.0, from any version:** re-apply `deploy/sentinel.yaml`, then restart Sentinel. It defines the `VulnerabilityGate` kind Sentinel keeps its scan counts in, which admission policies made with the Vulnerability Limit rule read; until then such a policy cannot be created, and nothing else is affected. v0.65.0 had this as a page of its own, Deployment Gate: the policy that page made is removed on upgrade, so make it again under Admission Policy.
@@ -604,7 +606,7 @@ It removes K8s Sentinel with the `sentinel-system` namespace (settings, accounts
 |---|---|
 | `--dry-run` | Lists what would be deleted and deletes nothing |
 | `--keep-tetragon` | Leaves Tetragon alone, for a cluster where it was installed before Sentinel. The NetworkPolicy that limited its gRPC API to Sentinel is still removed, since it would let nobody in |
-| `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, and the Tetragon and Trivy CRDs |
+| `--purge` | Also deletes the tracing, network and admission policies made or edited in Sentinel, every vulnerability report, the Signed Images policies with their two kinds, and the Tetragon and Trivy CRDs |
 | `--yes` | Does not ask |
 
 Without `--purge` the policies stay and go on being enforced: network policies by Cilium or whichever CNI enforces them, admission policies by the API server. The exception is admission policies made with the Vulnerability Limit and Blocked CVEs rules: they go by Sentinel's scan results, which are removed, and admit everything from then on. Tracing policies are kept as objects but do nothing once Tetragon is gone. Tetragon is removed from the namespace it is found in; set `TETRAGON_NAMESPACE` to name another. With `--keep-tetragon` and Tetragon in `sentinel-system`, the namespace stays and everything in it that is not Tetragon's is removed. A Trivy Operator outside `sentinel-system` was not installed by Sentinel and is left alone, with its reports and CRDs. A persistent volume you added for Sentinel's data is deleted with the namespace's claim, subject to its reclaim policy.
