@@ -539,6 +539,11 @@ func (s *Store) syncImageLocks(ctx context.Context) {
 			continue
 		}
 		locks[item.GetNamespace()+"/"+item.GetName()] = true
+		// Its mode is being switched: writing its list now would end that
+		// change as one made by someone else. The next pass does it.
+		if _, changing := s.Changing(item.GetNamespace(), item.GetName()); changing {
+			continue
+		}
 		if err := s.syncImageLock(ctx, item, Workload{kind, name}); err != nil {
 			log.Printf("image-lock: %s/%s: %v", item.GetNamespace(), item.GetName(), err)
 		}

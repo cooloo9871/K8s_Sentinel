@@ -284,7 +284,7 @@ func TestStopEnforcingSetsEveryPolicyToMonitoring(t *testing.T) {
 	if n, total, _ := store.Enforcing(ctx); n != 2 || total != 3 {
 		t.Fatalf("Enforcing = %d of %d, want 2 of 3", n, total)
 	}
-	if err := store.StopEnforcing(ctx); err != nil {
+	if _, err := store.StopEnforcing(ctx); err != nil {
 		t.Fatalf("StopEnforcing: %v", err)
 	}
 	if n, total, _ := store.Enforcing(ctx); n != 0 || total != 3 {

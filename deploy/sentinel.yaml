@@ -359,6 +359,10 @@ spec:
             - name: audit-webhook-token
               mountPath: /etc/sentinel/audit-webhook
               readOnly: true
+            # The key Sentinel proves its temporary policies with.
+            - name: bridge-key
+              mountPath: /etc/sentinel/bridge-key
+              readOnly: true
           readinessProbe:
             httpGet:
               path: /healthz
@@ -383,6 +387,14 @@ spec:
         - name: audit-webhook-token
           secret:
             secretName: sentinel-audit-webhook
+            optional: true
+            defaultMode: 0440
+        # The installers make this Secret too, with a random key. Without it
+        # Sentinel starts all the same and keeps a key in its data directory,
+        # which on an emptyDir is lost with the pod.
+        - name: bridge-key
+          secret:
+            secretName: sentinel-bridge-key
             optional: true
             defaultMode: 0440
 ---
