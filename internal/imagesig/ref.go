@@ -1,6 +1,3 @@
-// Package imagesig is what Signed Images rules are made of: image names as
-// a container runtime reads them, the patterns a policy names images by, and
-// the public keys it trusts.
 package imagesig
 
 import (
