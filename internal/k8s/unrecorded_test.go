@@ -424,6 +424,37 @@ func TestOverTheLimitTheOldestBecomeOneThatSaysHowMuch(t *testing.T) {
 	}
 }
 
+// Periods of one node that overlap, as after its clock was set back: the time
+// not recorded is never more than the time the period spans.
+func TestAJoinedPeriodNeverSaysMoreThanItSpans(t *testing.T) {
+	u, c := periodsAt("2026-12-29T08:00:00Z")
+	u.keptFor = func() time.Duration { return 90 * 24 * time.Hour }
+	start := c.now()
+	period := func(from, to time.Duration) Unrecorded {
+		end := start.Add(to)
+		return Unrecorded{Node: "w1", From: start.Add(from), To: &end}
+	}
+	for _, tc := range []struct {
+		name          string
+		first, second Unrecorded
+		span          time.Duration
+	}{
+		{"the second begins before the first ends", period(0, 4*time.Minute), period(10*time.Second, 260*time.Second), 260 * time.Second},
+		{"the second lies inside the first", period(0, 10*time.Minute), period(time.Minute, 2*time.Minute), 10 * time.Minute},
+	} {
+		u.periods = []Unrecorded{tc.first, tc.second}
+		for i := 0; i < maxUnrecorded-1; i++ {
+			u.periods = append(u.periods, period(time.Hour+time.Duration(i)*time.Minute, time.Hour+time.Duration(i)*time.Minute+time.Second))
+		}
+		u.bound()
+		got := u.periods[0]
+		if len(u.periods) != maxUnrecorded || !got.From.Equal(start) || got.To.Sub(got.From) != tc.span || got.Seconds != tc.span.Seconds() {
+			t.Errorf("%s: %d periods, the oldest %v s of %s, want %d and %v s of %s",
+				tc.name, len(u.periods), got.Seconds, got.To.Sub(got.From), maxUnrecorded, tc.span.Seconds(), tc.span)
+		}
+	}
+}
+
 // The file of v0.100.0, which kept 100 periods of each node, is read as it is.
 func TestTheFileOfTheVersionBeforeIsRead(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "unrecorded.json")

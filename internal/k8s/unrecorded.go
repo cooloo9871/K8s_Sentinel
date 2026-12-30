@@ -286,8 +286,13 @@ func (u *unrecordedPeriods) bound() {
 			return
 		}
 		a, b := &u.periods[first], u.periods[second]
-		a.Seconds = notRecorded(*a) + notRecorded(b)
-		a.To = b.To
+		// Two that overlap, as after the clock was set back, are not more
+		// than the time they span together.
+		seconds := notRecorded(*a) + notRecorded(b)
+		if b.To.After(*a.To) {
+			a.To = b.To
+		}
+		a.Seconds = min(seconds, a.To.Sub(a.From).Seconds())
 		u.periods = append(u.periods[:second], u.periods[second+1:]...)
 	}
 }

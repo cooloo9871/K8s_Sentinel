@@ -499,10 +499,14 @@ times of Sentinel's own clock: an event's time is of its node's. 2000 periods
 are kept at most, of all nodes together, which is a file of about 220 KB.
 Over that, the node that has the most gives up one: its two oldest become one
 period from the beginning of the first to the end of the second, with the
-seconds of it that were not recorded (`seconds`), and Security Events shows
-that row as `50 min 0 s of 17 h 30 min`. No time is dropped and none that was
-recorded is shown as not recorded; what is lost is when exactly within that
-row. The other nodes keep their periods. Until v0.100 the limit was 100 for
+seconds of it that were not recorded (`seconds`), never more than it spans,
+and Security Events shows that row as `50 min 0 s of 17 h 30 min`. No time is
+dropped and none that was recorded is shown as not recorded; what is lost is
+when exactly within that row. The other nodes keep their periods. The page
+(`web/src/utils/unrecorded.ts`) writes the same way the rows of the same
+nodes that have no shown event between them, as one row that opens to each:
+the file keeps those periods one by one, and a filter that leaves few events
+leaves few rows but hides no time that was not recorded. Until v0.100 the limit was 100 for
 each node and the two closest were joined without that number, so the time
 between them, which was recorded, was shown as not recorded: an agent that
 started again every 5 minutes for a day was shown as 17 h 30 min for its 50

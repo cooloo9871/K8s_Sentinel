@@ -17,7 +17,7 @@ import { exportCSV } from '../utils/exportEvents'
 import { RelativeTime } from '../components/RelativeTime'
 import { LostEvents } from '../components/LostEvents'
 import { ruleType } from '../utils/ruleType'
-import { unrecordedLabel, withUnrecorded, type Unrecorded } from '../utils/unrecorded'
+import { unrecordedLabel, withUnrecorded, type Unrecorded, type UnrecordedRow } from '../utils/unrecorded'
 
 function RuleTypeBadge({ fn }: { fn: string }) {
   const type = ruleType(fn)
@@ -224,6 +224,40 @@ export function SecurityEventsPage() {
       return next
     })
 
+  // A row of many nodes names them when clicked; one that stands for several
+  // rows shows them below it.
+  const gapRows = (gap: UnrecordedRow): React.ReactNode => {
+    const key = unrecordedLabel(gap)
+    const open = expanded.has(key)
+    const label = unrecordedLabel(gap, open && !gap.parts)
+    const Chevron = open ? IconChevronDown : IconChevronRight
+    return (
+      <React.Fragment key={key}>
+        <TableRow className="hover:bg-transparent">
+          <TableCell
+            colSpan={7}
+            className="h-10 p-0 text-[13px] text-muted-foreground"
+            style={{ background: 'repeating-linear-gradient(135deg, #fafafa 0 8px, #f3f3f3 8px 16px)' }}
+          >
+            {/* In the middle of what is visible, as the detail of an event
+                is: the table scrolls sideways on a narrow window. */}
+            <div className="sticky left-0 w-[100cqw] px-4 text-center whitespace-normal">
+              {gap.parts ? (
+                <button type="button" className="w-full cursor-pointer px-6" onClick={() => toggle(key)}>
+                  <Chevron size={14} className="absolute top-1/2 left-3 -translate-y-1/2" />
+                  {label}
+                </button>
+              ) : gap.nodes.length > 3
+                ? <button type="button" onClick={() => toggle(key)}>{label}</button>
+                : label}
+            </div>
+          </TableCell>
+        </TableRow>
+        {open && gap.parts?.map(gapRows)}
+      </React.Fragment>
+    )
+  }
+
   return (
     <>
       {/* Row 1: title + actions */}
@@ -351,28 +385,7 @@ export function SecurityEventsPage() {
               </TableHeader>
               <TableBody>
                 {rows.map((row) => {
-                  if ('gap' in row) {
-                    const key = unrecordedLabel(row.gap)
-                    const label = unrecordedLabel(row.gap, expanded.has(key))
-                    return (
-                      <TableRow key={key} className="hover:bg-transparent">
-                        <TableCell
-                          colSpan={7}
-                          className="h-10 p-0 text-[13px] text-muted-foreground"
-                          style={{ background: 'repeating-linear-gradient(135deg, #fafafa 0 8px, #f3f3f3 8px 16px)' }}
-                        >
-                          {/* In the middle of what is visible, as the detail
-                              of an event is: the table scrolls sideways on a
-                              narrow window. */}
-                          <div className="sticky left-0 w-[100cqw] px-4 text-center whitespace-normal">
-                            {row.gap.nodes.length > 3
-                              ? <button type="button" onClick={() => toggle(key)}>{label}</button>
-                              : label}
-                          </div>
-                        </TableCell>
-                      </TableRow>
-                    )
-                  }
+                  if ('gap' in row) return gapRows(row.gap)
                   const e = row.event
                   const key = eventKey(e)
                   return (

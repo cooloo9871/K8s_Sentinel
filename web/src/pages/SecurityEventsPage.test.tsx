@@ -94,6 +94,29 @@ describe('the security events list', () => {
     expect(rows()).toEqual(['m1, w1, w2, w3 · not recorded · 2026/12/29 14:02:11 – 14:02:21 · 10 s'])
   })
 
+  it('shows the periods of a node with no shown event between them as one row, which opens to each', async () => {
+    server.periods = [
+      period('w1', '2026-12-29T06:02:11Z', '2026-12-29T06:02:15Z'),
+      period('w1', '2026-12-29T03:00:00Z', '2026-12-29T03:00:10Z'),
+      period('w1', '2026-12-29T00:36:02Z', '2026-12-29T00:36:07Z'),
+    ]
+    await open()
+    expect(rows().filter(r => r.includes('not recorded'))).toHaveLength(2)
+    // A search that finds nothing: the time not recorded stays, in one row.
+    fireEvent.change(screen.getByPlaceholderText('Search pod name...'), { target: { value: 'nothing' } })
+    const one = 'w1 · not recorded · 2026/12/29 08:36:02 – 14:02:15 · 19 s of 5 h 26 min'
+    expect(rows()).toEqual([one])
+    fireEvent.click(screen.getByRole('button', { name: one }))
+    expect(rows()).toEqual([
+      one,
+      'w1 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s',
+      'w1 · not recorded · 2026/12/29 11:00:00 – 11:00:10 · 10 s',
+      'w1 · not recorded · 2026/12/29 08:36:02 – 08:36:07 · 5 s',
+    ])
+    fireEvent.click(screen.getByRole('button', { name: one }))
+    expect(rows()).toEqual([one])
+  })
+
   it('reads them again by itself', async () => {
     await open()
     expect(rows()).toHaveLength(3)
