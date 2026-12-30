@@ -49,6 +49,10 @@ type WebhookPayload struct {
 	NetDest     string            `json:"netDest,omitempty"`
 	NetSrc      string            `json:"netSrc,omitempty"`
 	DropReason  string            `json:"dropReason,omitempty"`
+	// Of a workload a policy no longer selects; Pod is "Kind/name" of it.
+	Lost *k8s.LostDetail `json:"lost,omitempty"`
+	// Of a rollout a policy blocks; Pod is "Kind/name" of the workload.
+	Rollout *k8s.RolloutDetail `json:"rollout,omitempty"`
 }
 
 // ruleType labels the alert with what the rule governs. Content first — a
@@ -58,6 +62,12 @@ type WebhookPayload struct {
 // execution that never happened. Kept in step with the UI's classifier
 // (web/src/utils/ruleType.ts).
 func ruleType(p WebhookPayload) string {
+	if p.Lost != nil {
+		return "Protection lost"
+	}
+	if p.Rollout != nil {
+		return "Rollout blocked"
+	}
 	if p.NetDest != "" || p.NetSrc != "" {
 		return "Network Rule"
 	}
@@ -78,6 +88,47 @@ func buildSlackText(p WebhookPayload) string {
 	}
 	if p.PolicyName != "" {
 		lines = append(lines, fmt.Sprintf("*Policy:* `%s`", p.PolicyName))
+	}
+	if l := p.Lost; l != nil {
+		if l.Count > 0 {
+			names := make([]string, 0, len(l.Workloads))
+			for _, w := range l.Workloads {
+				names = append(names, w.String())
+			}
+			if more := l.Count - len(names); more > 0 {
+				names = append(names, fmt.Sprintf("and %d more", more))
+			}
+			lines = append(lines, fmt.Sprintf("*Workloads:* %d: %s", l.Count, strings.Join(names, ", ")))
+		} else {
+			lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", l.Kind, p.Namespace, l.Name))
+		}
+		lines = append(lines, fmt.Sprintf("*Not selected:* %d of %d pods", l.NotSelected, l.Of))
+		if l.PolicyGone {
+			lines = append(lines, "*Policy deleted*")
+		} else if l.Selector != "" {
+			lines = append(lines, fmt.Sprintf("*Selector:* `%s`", l.Selector))
+		}
+		if l.PodLabels != "" {
+			lines = append(lines, fmt.Sprintf("*Pod labels:* `%s`", l.PodLabels))
+		}
+		return strings.Join(lines, "\n")
+	}
+	if r := p.Rollout; r != nil {
+		lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", r.Kind, p.Namespace, r.Name))
+		if r.NewImage != "" {
+			image := "`" + r.NewImage + "`"
+			if r.OldImage != "" {
+				image = "`" + r.OldImage + "` → " + image
+			}
+			lines = append(lines, "*Image:* "+image)
+		}
+		stopped := make([]string, len(r.Stopped))
+		for i, s := range r.Stopped {
+			stopped[i] = fmt.Sprintf("`%s` ×%d", s.Name, s.Count)
+		}
+		lines = append(lines, "*Killed in new pods:* "+strings.Join(stopped, ", "),
+			fmt.Sprintf("*New pods:* %d restarting", r.Restarting), fmt.Sprintf("*Old pods:* %d running", r.Serving))
+		return strings.Join(lines, "\n")
 	}
 	lines = append(lines, fmt.Sprintf("*Pod:* `%s/%s`", p.Namespace, p.Pod))
 	if p.Binary != "" {
@@ -586,6 +637,8 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, coold
 		NetDest:    evt.NetDest,
 		NetSrc:     evt.NetSrc,
 		DropReason: evt.DropReason,
+		Lost:       evt.Lost,
+		Rollout:    evt.Rollout,
 	}
 	buildPayload(&payload)
 	body, err := json.Marshal(payload)

@@ -282,8 +282,10 @@ func TestWhoWaitsForATurnAndWhere(t *testing.T) {
 	}
 }
 
-// Three accounts that may set every tracing policy to Monitoring, asking for
-// it over and over, do not keep an administrator from any one policy.
+// Three accounts that may change tracing policies, asking for it over and
+// over, do not keep an administrator from any one policy. (Asking for every
+// policy to be set to Monitoring over and over takes one place: see
+// TestSetAllAskedAgainJoinsTheOneUnderWay.)
 func TestAccountsCannotFillThePlacesAnAdministratorWaitsIn(t *testing.T) {
 	s := newAuditServer(t)
 	s.do(http.MethodPost, "/api/policies", map[string]string{"source": "yaml", "rawYaml": tracingYAML})
@@ -299,7 +301,7 @@ func TestAccountsCannotFillThePlacesAnAdministratorWaitsIn(t *testing.T) {
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				s.send(token, http.MethodPut, "/api/mode", map[string]string{"mode": "Monitoring"})
+				s.send(token, http.MethodPut, "/api/policies/watch-shells/mode?namespace=shop", map[string]string{"mode": "Monitoring"})
 			}()
 		}
 	}

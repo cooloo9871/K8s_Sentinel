@@ -205,7 +205,7 @@ kubectl apply -f deploy/sentinel.yaml
 kubectl apply -n <tetragon namespace> -f deploy/tetragon-grpc-policy.yaml
 ```
 
-Options A and B also make the token the audit webhook asks for. Applied this way Sentinel has none and takes no audit log until you [make the Secret](audit-webhook.md#the-token).
+Options A and B also make the token the audit webhook asks for. Applied this way Sentinel has none and takes no audit log until you [make the Secret](audit-webhook.md#the-token). They make the Secret `sentinel-bridge-key` too, the key Sentinel proves its temporary policies with during a mode switch; applied this way Sentinel keeps that key in its data directory instead, which needs [persistent storage](#persistent-storage) to outlive the pod.
 
 On a cluster without Cilium, add the flow agents, which Options A and B apply for you:
 

@@ -228,13 +228,20 @@ type lockSource struct {
 	node, containerID string
 }
 
+// stoppedContainer is a container that is not running, with the image it ran.
+// again says that it is started again: its pod has not ended.
+type stoppedContainer struct {
+	name, image string
+	again       bool
+}
+
 // lockTargets looks at the workload's running pods: the containers the policy
 // is to cover, one running container of each image among them, and a string
-// that changes when either does. Beside them, the images of the containers
-// that are not running, which are returned with ErrNoRunningPod too, and
-// whether any pod is one the kubelet runs commands in: a container a webhook
-// put in is in the pod and not in the workload it was made from.
-func (s *Store) lockTargets(ctx context.Context, namespace string, selector *metav1.LabelSelector) (containers []string, sources map[string]lockSource, built string, stopped []string, outside bool, err error) {
+// that changes when either does. Beside them, the containers that are not
+// running, which are returned with ErrNoRunningPod too, and whether any pod
+// is one the kubelet runs commands in: a container a webhook put in is in the
+// pod and not in the workload it was made from.
+func (s *Store) lockTargets(ctx context.Context, namespace string, selector *metav1.LabelSelector) (containers []string, sources map[string]lockSource, built string, stopped []stoppedContainer, outside bool, err error) {
 	sel, err := metav1.LabelSelectorAsSelector(selector)
 	if err != nil {
 		return nil, nil, "", nil, false, err
@@ -263,7 +270,8 @@ func (s *Store) lockTargets(ctx context.Context, namespace string, selector *met
 			_, id, ok := strings.Cut(cs.ContainerID, "://")
 			if cs.State.Running == nil || !ok || id == "" {
 				if cs.ImageID != "" {
-					stopped = append(stopped, cs.ImageID)
+					over := p.Status.Phase == corev1.PodSucceeded || p.Status.Phase == corev1.PodFailed
+					stopped = append(stopped, stoppedContainer{cs.Name, cs.ImageID, !over})
 				}
 				continue
 			}
@@ -287,9 +295,62 @@ func (s *Store) lockTargets(ctx context.Context, namespace string, selector *met
 	for n := range names {
 		containers = append(containers, n)
 	}
-	sort.Strings(images)
 	sort.Strings(containers)
-	return containers, sources, strings.Join(containers, ",") + "|" + strings.Join(images, ","), stopped, outside, nil
+	return containers, sources, targetsBuilt(containers, images), stopped, outside, nil
+}
+
+func targetsBuilt(containers, images []string) string {
+	sort.Strings(images)
+	return strings.Join(containers, ",") + "|" + strings.Join(images, ",")
+}
+
+// lockKept stands among the images a list was read from when the list also
+// keeps what it had before: see kept.
+const lockKept = "+kept"
+
+// builtImages is the images a list was read from.
+func builtImages(built string) []string {
+	parts := strings.Split(built, "|")
+	if len(parts) < 2 {
+		return nil
+	}
+	return strings.Split(parts[1], ",")
+}
+
+// kept is the containers that are waiting to be started again and whose
+// image the list was read from. Such a container is not gone: its files stay
+// on the list, though there is no container to read them from just now.
+func kept(stopped []stoppedContainer, built string) (names, images []string) {
+	read := builtImages(built)
+	for _, c := range stopped {
+		if !c.again || !slices.Contains(read, c.image) {
+			continue
+		}
+		if !slices.Contains(names, c.name) {
+			names = append(names, c.name)
+		}
+		if !slices.Contains(images, c.image) {
+			images = append(images, c.image)
+		}
+	}
+	return names, images
+}
+
+// lockList is the files on an image lock's list.
+func lockList(lock *unstructured.Unstructured) []string {
+	probes, _, _ := unstructured.NestedSlice(lock.Object, "spec", "kprobes")
+	var out []string
+	for _, p := range probes {
+		sels, _, _ := unstructured.NestedSlice(p.(map[string]any), "selectors")
+		for _, sel := range sels {
+			args, _, _ := unstructured.NestedSlice(sel.(map[string]any), "matchArgs")
+			for _, a := range args {
+				values, _, _ := unstructured.NestedStringSlice(a.(map[string]any), "values")
+				out = append(out, values...)
+			}
+		}
+	}
+	return out
 }
 
 // imageFilesOn runs the script on one node. A variable so that a test can
@@ -476,8 +537,8 @@ func lockBuilt(targets string, selector *metav1.LabelSelector, outside bool) str
 // Where that stops the new container from starting at all, there is never a
 // running container to read from, and the workload stays down. Sentinel does
 // not take a lock out of Protect on its own to mend that: whoever can make a
-// pod could then switch a lock off. It says so on the list, and the mode is
-// for the administrator to change.
+// pod could then switch a lock off. It is said as a rollout that is blocked
+// (rollout.go), and the mode is for the administrator to change.
 func (s *Store) StartImageLockLoop(ctx context.Context) {
 	go func() {
 		t := time.NewTicker(15 * time.Second)
@@ -493,64 +554,26 @@ func (s *Store) StartImageLockLoop(ctx context.Context) {
 	}()
 }
 
-// unreadImage is the image of a container that is not running and that the
-// list was not read from, or nothing. A container of an image already read
-// that keeps stopping has some other trouble.
-func unreadImage(stopped []string, built string) string {
-	parts := strings.Split(built, "|")
-	if len(parts) < 2 {
-		return ""
-	}
-	read := strings.Split(parts[1], ",")
-	for _, image := range stopped {
-		if !slices.Contains(read, image) {
-			return image
-		}
-	}
-	return ""
-}
-
-// MarkImageBlocked sets, on each image lock in Protect whose workload has a
-// container of an image not yet read that is not running, that image: the lock
-// is what keeps it from starting.
-func (s *Store) MarkImageBlocked(records []PolicyRecord) {
-	for i := range records {
-		// The mode as it is now: one just set to Monitoring stops nothing,
-		// whatever the last pass found.
-		if records[i].ImageLock == "" || records[i].Mode == "Monitoring" {
-			continue
-		}
-		if image, ok := s.imageBlocked.Load(records[i].Namespace + "/" + records[i].Name); ok {
-			records[i].ImageBlocked = image.(string)
-		}
-	}
-}
-
 func (s *Store) syncImageLocks(ctx context.Context) {
 	list, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("").List(ctx, fromCache)
 	if err != nil {
 		return
 	}
-	locks := map[string]bool{}
 	for i := range list.Items {
 		item := &list.Items[i]
 		kind, name, ok := strings.Cut(item.GetAnnotations()[annotationImageLock], "/")
 		if !ok {
 			continue
 		}
-		locks[item.GetNamespace()+"/"+item.GetName()] = true
+		// Its mode is being switched: writing its list now would end that
+		// change as one made by someone else. The next pass does it.
+		if _, changing := s.Changing(item.GetNamespace(), item.GetName()); changing {
+			continue
+		}
 		if err := s.syncImageLock(ctx, item, Workload{kind, name}); err != nil {
 			log.Printf("image-lock: %s/%s: %v", item.GetNamespace(), item.GetName(), err)
 		}
 	}
-	// A lock that was deleted is not blocking anything, and one made later
-	// under its name is not the one that was.
-	s.imageBlocked.Range(func(key, _ any) bool {
-		if !locks[key.(string)] {
-			s.imageBlocked.Delete(key)
-		}
-		return true
-	})
 }
 
 func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructured, w Workload) error {
@@ -558,44 +581,131 @@ func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructur
 	key := ns + "/" + item.GetName()
 	selector, spec, err := s.workloadSpec(ctx, ns, w.Kind, w.Name)
 	if errors.Is(err, ErrWorkloadNotFound) {
-		// The policy outlives its workload until someone deletes it. It has
-		// no container left to keep from starting.
-		s.imageBlocked.Delete(key)
+		// The policy outlives its workload until someone deletes it.
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	_, _, built, stopped, inPods, err := s.lockTargets(ctx, ns, selector)
+	containers, sources, _, stopped, inPods, err := s.lockTargets(ctx, ns, selector)
 	noPod := errors.Is(err, ErrNoRunningPod)
 	if err != nil && !noPod {
 		return err
 	}
 	was := item.GetAnnotations()[annotationImageLockBuilt]
-	enforcing := detectMode(item.Object) != "Monitoring"
-	if image := unreadImage(stopped, was); image != "" && enforcing {
-		s.imageBlocked.Store(key, image)
-	} else {
-		s.imageBlocked.Delete(key)
-	}
-	if noPod || lockBuilt(built, selector, startedFromOutside(spec) || inPods) == was {
+	if noPod {
 		return nil
 	}
+	// A container that waits to be started again is counted with the ones
+	// that run: its stops and starts are not a change of the workload.
+	keptNames, keptImages := kept(stopped, was)
+	for _, n := range keptNames {
+		if !slices.Contains(containers, n) {
+			containers = append(containers, n)
+		}
+	}
+	sort.Strings(containers)
+	images := keptImages
+	for image := range sources {
+		if !slices.Contains(images, image) {
+			images = append(images, image)
+		}
+	}
+	outside := startedFromOutside(spec) || inPods
+	built := func(carried bool) string {
+		if carried {
+			return lockBuilt(targetsBuilt(containers, append(slices.Clone(images), lockKept)), selector, outside)
+		}
+		return lockBuilt(targetsBuilt(containers, slices.Clone(images)), selector, outside)
+	}
+	if built(len(keptImages) > 0 && slices.Contains(builtImages(was), lockKept)) == was {
+		s.forgetReread(key)
+		return nil
+	}
+	paths, err := s.imageFiles(ctx, sources)
+	if err != nil {
+		return err
+	}
+	// The lock as it is after the reading on the node, which takes seconds,
+	// not as the pass listed it: its mode is kept, also one it was switched
+	// to meanwhile, and Sentinel never takes one out of Protect by itself.
+	ri := s.policies(ns)
+	orig, err := ri.Get(ctx, item.GetName(), metav1.GetOptions{})
+	if k8serrors.IsNotFound(err) || err == nil && orig.GetUID() != item.GetUID() {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	// The files of a container that waits cannot be read: what the list has
+	// stays, until every container runs and it is read from them alone.
+	if len(keptImages) > 0 {
+		for _, p := range lockList(orig) {
+			if !slices.Contains(paths, p) {
+				paths = append(paths, p)
+			}
+		}
+		sort.Strings(paths)
+	}
 	action := policy.ActionPost
-	if enforcing {
+	if detectMode(orig.Object) != "Monitoring" {
 		action = policy.ActionSigkill
 	}
-	obj, _, err := s.buildImageLock(ctx, ns, w, action)
+	obj, err := imageLockObject(ns, w, selector, containers, paths, built(len(keptImages) > 0), action, outside)
 	if err != nil {
 		return err
 	}
 	// The version that was read: a mode switched in the meantime is not
 	// written over, and the next pass starts again from what is there.
-	obj.SetResourceVersion(item.GetResourceVersion())
-	preserveCreatedBy(obj, item)
-	_, err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Update(ctx, obj, metav1.UpdateOptions{})
-	if k8serrors.IsConflict(err) {
+	obj.SetResourceVersion(orig.GetResourceVersion())
+	preserveCreatedBy(obj, orig)
+	keepMark(obj, orig)
+	out := BridgeOutcome{
+		Namespace: ns, Name: item.GetName(), By: "sentinel", What: "image-lock",
+		Was: imagesOf(orig), To: imagesOf(obj), Started: time.Now(), Changed: true, Unbridged: true,
+	}
+	// A lock in Monitoring stops nothing: there is nothing to keep covered
+	// while the nodes load its list again. And nodes that did not load the
+	// temporary policy of the last change are not waited for again: a list
+	// that is not kept stops the rollout it is not kept for.
+	why, deaf := "", false
+	if action == policy.ActionSigkill {
+		why, deaf = s.notLoading(ctx)
+	}
+	if action == policy.ActionPost || deaf {
+		// One change of a policy at a time, with a temporary policy or not:
+		// a mode switch that began meanwhile is left to end.
+		s.bridges.pass.Lock()
+		current, err := s.bridgeOf(ctx, ns, string(orig.GetUID()))
+		if err == nil && current == nil {
+			_, err = ri.Update(ctx, obj, metav1.UpdateOptions{})
+		}
+		s.bridges.pass.Unlock()
+		if current != nil || k8serrors.IsConflict(err) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if deaf {
+			out.Reason = "Applied without bridge: " + why + "."
+		}
+		s.said(key, out)
 		return nil
 	}
+	started, err := s.beginChange(ctx, orig, obj, true, "image-lock", out.Was, out.To, "sentinel")
+	var changing *ErrChanging
+	if errors.As(err, &changing) || k8serrors.IsConflict(err) {
+		return nil
+	}
+	if err == nil && !started {
+		s.said(key, out)
+	}
 	return err
+}
+
+// imagesOf is the images an image lock's list was read from.
+func imagesOf(lock *unstructured.Unstructured) string {
+	images := slices.DeleteFunc(builtImages(lock.GetAnnotations()[annotationImageLockBuilt]), func(i string) bool { return i == lockKept })
+	return strings.Join(images, ", ")
 }

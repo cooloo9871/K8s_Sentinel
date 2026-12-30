@@ -1,6 +1,7 @@
 import { createContext, useCallback, useContext, useEffect, useRef, useState } from 'react'
 import { securityRetentionApi, SESSION_CHECK } from '../api/client'
 import { withBase } from '../utils/base'
+import type { LostDetail, RolloutDetail } from '../api/types'
 
 export type Severity = 'warning' | 'critical'
 
@@ -26,6 +27,10 @@ export interface DisplayEvent {
   netDest?: string
   netSrc?: string
   dropReason?: string
+  /** Of a Protection lost event: pod is then "Kind/name" of the workload. */
+  lost?: LostDetail
+  /** Of a Rollout blocked event: pod is "Kind/name" of the workload too. */
+  rollout?: RolloutDetail
 }
 
 interface SecurityEventsContextValue {

@@ -1182,10 +1182,10 @@ webhook injects is only in the pod, and its exec probe would be killed.
 - A new image that cannot start. If its first process is a file the list does
   not have, Protect kills it before the container is ever running, and a list
   is only read from a running container: the lock never learns the image and
-  the workload stays down. The pass finds this (a container that is not
-  running, whose image ID is not in `built-from`, under a lock that enforces)
-  and keeps it in memory; the policy list returns it as `imageBlocked` and the
-  UI marks the lock. The mode is not changed. Setting such a lock to Monitoring
+  the workload stays down. It is reported as any rollout a policy blocks
+  (`internal/k8s/rollout.go`: a container of the newest version that stopped
+  just after the policy killed something in it); the policy list returns the
+  workload in `blocks` and the UI marks the lock. The mode is not changed. Setting such a lock to Monitoring
   automatically was built and taken out again: pods are matched by label, so
   whoever may create a pod with the workload's labels and an image that does
   not start could take a lock out of Protect without any right to the policy.

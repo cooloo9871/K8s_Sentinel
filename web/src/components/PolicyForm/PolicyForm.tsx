@@ -232,6 +232,7 @@ export function PolicyForm({ namespaces, action, value, onChange, onPreviewError
               <SelectorPreview
                 namespace={value.namespace ?? ''}
                 matchLabels={completePairs(localLabels)}
+                tracing={{ containers }}
                 onContainers={setPodContainers}
               />
               <div>
@@ -299,6 +300,11 @@ export function PolicyForm({ namespaces, action, value, onChange, onPreviewError
                   + Add Container
                 </Button>
                 {containers.length === 0 && <span className="text-sm text-muted-foreground">All containers</span>}
+                {containers.some(Boolean) && podContainers.some((c) => !containers.includes(c)) && (
+                  <span className="text-sm text-muted-foreground">
+                    Not covered: {podContainers.filter((c) => !containers.includes(c)).join(', ')}
+                  </span>
+                )}
               </div>
             </div>
           </CardContent>

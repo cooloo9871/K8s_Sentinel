@@ -1,6 +1,7 @@
 import axios from 'axios'
 import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
+import type { LostWorkload, ProtectionLost, RolloutBlocked } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
 import type { Unrecorded } from '../utils/unrecorded'
 
@@ -64,23 +65,37 @@ export const policyApi = {
   list: (): Promise<PolicyRecord[]> =>
     api.get('/policies').then((r) => r.data),
 
+  // How many pods each policy selects now, and nothing else: what an open list
+  // asks for by itself. age is how long ago, in milliseconds, the server read
+  // the policies it counted for.
+  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods' | 'lost' | 'blocks'>[] }> =>
+    api.get('/policies', { params: { only: 'pods' } }).then((r) => r.data),
+
   get: (name: string, namespace?: string): Promise<PolicyRecord> =>
     api.get(`/policies/${name}`, { params: { namespace } }).then((r) => r.data),
 
-  create: (payload: CreatePolicyPayload): Promise<void> =>
+  create: (payload: CreatePolicyPayload): Promise<{ status: number } | void> =>
     api.post('/policies', payload),
 
   // The namespace the policy opened from is pinned on the request ("" for a
   // cluster-scoped one), so the server can refuse an edit that renames the
   // policy, moves it, or switches its kind — each would create a copy and
   // leave the original in place.
-  update: (name: string, payload: CreatePolicyPayload, namespace?: string): Promise<void> =>
+  // 202 when the change was started and is not yet in force: the list says how far it is.
+  update: (name: string, payload: CreatePolicyPayload, namespace?: string): Promise<{ status: number } | void> =>
     api.put(`/policies/${name}`, payload, { params: { namespace: namespace ?? '' } }),
 
-  delete: (name: string, namespace?: string): Promise<void> =>
+  // 202 when something holds the policy in the cluster: it is not gone.
+  delete: (name: string, namespace?: string): Promise<{ status: number; data?: { held?: string } } | void> =>
     api.delete(`/policies/${name}`, { params: { namespace } }),
 
-  setMode: (name: string, namespace: string | undefined, mode: 'Monitoring' | 'Protect'): Promise<void> =>
+  // Makes at once the change that was not made because a node did not load
+  // the temporary policy.
+  applyWithoutBridge: (name: string, namespace?: string): Promise<void> =>
+    api.post(`/policies/${name}/apply`, null, { params: { namespace } }),
+
+  // 202 when the change was started and is not yet in force: the list says how far it is.
+  setMode: (name: string, namespace: string | undefined, mode: 'Monitoring' | 'Protect'): Promise<{ status: number } | void> =>
     api.put(`/policies/${name}/mode`, { mode }, { params: { namespace } }),
 
   // Limits a workload to the files its images came with. Reading them takes a
@@ -97,11 +112,13 @@ export const policyApi = {
   // noticed until the preview was pointed at it.
   preview: (form: PolicyFormInput, action: string): Promise<string> =>
     api.post('/policies/preview', { form, action }).then((r) => r.data.yaml),
+
 }
 
 export const modeApi = {
   // Sets every tracing policy to Monitoring.
-  stop: (): Promise<void> => api.put('/mode', { mode: 'Monitoring' }),
+  // left: temporary policies that could not be removed, set to Monitoring instead.
+  stop: (): Promise<{ left?: string[] }> => api.put('/mode', { mode: 'Monitoring' }).then((r) => r.data),
 }
 
 export const namespaceApi = {
@@ -122,8 +139,10 @@ export interface SelectorPreviewResult {
 
 export const selectorApi = {
   // Which pods a label selector would govern right now; namespace "" means all.
-  preview: (namespace: string, matchLabels: Record<string, string>): Promise<SelectorPreviewResult> =>
-    api.post('/selector-preview', { namespace, matchLabels }).then((r) => r.data),
+  // With tracing, the pods a Tracing Policy with these labels and containers
+  // would select, worked out by the server as the list's Pods column is.
+  preview: (namespace: string, matchLabels: Record<string, string>, tracing?: { containers: string[] }): Promise<SelectorPreviewResult> =>
+    api.post('/selector-preview', { namespace, matchLabels, tracing }).then((r) => r.data),
 }
 
 export type TemplateCategory = 'tracing' | 'network' | 'admission'
@@ -403,6 +422,9 @@ export interface AuditEntry {
   objects?: 'kept' | 'too large' | 'not read'
   // The resourceVersion the cluster gave the object after the change.
   resourceVersion?: string
+  // A change made behind a temporary policy: how long that was there, the
+  // nodes the change is on, and the ones it was not waited for or not seen on.
+  bridge?: { seconds: number; nodes?: string[]; notReady?: string[]; notConfirmed?: string[] }
 }
 
 export interface AuditUsage {
@@ -931,4 +953,27 @@ export const registryApi = {
     api.get(`/registries/${id}/images`).then((r) => r.data),
   findings: (id: string, image: string): Promise<RegistryFinding[]> =>
     api.get(`/registries/${id}/findings`, { params: { image } }).then((r) => r.data.findings ?? []),
+}
+
+// Workloads a Tracing Policy selected and no longer selects.
+export const protectionApi = {
+  // What stands now.
+  list: (): Promise<ProtectionLost[]> =>
+    api.get('/protection-lost').then((r) => r.data),
+
+  // Forgets that the policy selected the workload.
+  dismiss: (l: Pick<ProtectionLost, 'policy' | 'policyNamespace' | 'kind' | 'name' | 'namespace'>): Promise<void> =>
+    api.post('/protection-lost/dismiss', {
+      policy: l.policy, policyNamespace: l.policyNamespace ?? '', kind: l.kind, name: l.name, namespace: l.namespace,
+    }),
+
+  // The workloads a save of the policy would make it stop selecting.
+  check: (name: string, namespace: string | undefined, payload: CreatePolicyPayload): Promise<LostWorkload[]> =>
+    api.post('/protection-lost/check', { ...payload, name, namespace: namespace ?? '' }).then((r) => r.data.stopsSelecting ?? []),
+}
+
+// Rollouts a Tracing Policy blocks now.
+export const rolloutApi = {
+  list: (): Promise<RolloutBlocked[]> =>
+    api.get('/rollouts-blocked').then((r) => r.data),
 }

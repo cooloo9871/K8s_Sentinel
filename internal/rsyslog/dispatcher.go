@@ -223,6 +223,10 @@ func (d *Dispatcher) TestSend(cfg Config) error {
 // type=process while the badge, CSV and alerts said file/network/kernel.
 func securityRuleType(fn string) string {
 	switch {
+	case fn == k8s.EventProtectionLost:
+		return "protection-lost"
+	case fn == k8s.EventRolloutBlocked:
+		return "rollout-blocked"
 	case fn == "":
 		// Events with no function predate the hook kinds; keep their label.
 		return "process"
@@ -251,6 +255,24 @@ func buildMessage(evt k8s.TetragonEvent, severity string) string {
 	}
 	if evt.PolicyName != "" {
 		parts = append(parts, fmt.Sprintf("policy=%s", evt.PolicyName))
+	}
+	// A workload the policy no longer selects: pod= is "Kind/name" of it.
+	if l := evt.Lost; l != nil {
+		parts = append(parts, fmt.Sprintf("mode=%s", l.Mode), fmt.Sprintf("not_selected=%d", l.NotSelected), fmt.Sprintf("running=%d", l.Of))
+		// Several at once: pod= names none, and workloads= says how many.
+		if l.Count > 0 {
+			parts[3] = "pod="
+			parts = append(parts, fmt.Sprintf("workloads=%d", l.Count))
+		}
+	}
+	// A rollout the policy blocks: pod= is "Kind/name" of the workload.
+	if r := evt.Rollout; r != nil {
+		stopped := make([]string, len(r.Stopped))
+		for i, s := range r.Stopped {
+			stopped[i] = s.Name
+		}
+		parts = append(parts, fmt.Sprintf("image=%s", r.NewImage), fmt.Sprintf("stopped=%s", strings.Join(stopped, ",")),
+			fmt.Sprintf("restarting=%d", r.Restarting), fmt.Sprintf("running=%d", r.Serving))
 	}
 	if evt.Binary != "" {
 		parts = append(parts, fmt.Sprintf("binary=%s", evt.Binary))
