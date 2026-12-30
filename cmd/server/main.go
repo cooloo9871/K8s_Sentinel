@@ -57,6 +57,8 @@ func main() {
 	}
 	// Warn early if the data directory is not writable — events would silently
 	// exist only in memory and be lost on restart without this notice.
+	// Read before anything is written there: when a Sentinel last ran here.
+	lastRun := k8sclient.LastWrite(dataDir)
 	if err := os.MkdirAll(dataDir, 0750); err != nil {
 		log.Printf("WARNING: cannot create data directory %s: %v — data will not be persisted", dataDir, err)
 	} else {
@@ -73,7 +75,7 @@ func main() {
 	securityStore := security.NewStore(data("security-events.json"))
 	// When each node's agent was not being read: kept with the events, and for
 	// as long.
-	store.LoadUnrecorded(data("unrecorded.json"), securityStore.Newest())
+	store.LoadUnrecorded(data("unrecorded.json"), lastRun)
 	store.KeepUnrecordedFor(func() time.Duration {
 		return time.Duration(securityStore.GetRetention().TTLDays) * 24 * time.Hour
 	})
@@ -296,6 +298,9 @@ func main() {
 	admissionStore.Flush()
 	// What the audit log has counted and not yet written.
 	auditStore.Flush()
+	// Last: what is written to the data directory after this was not written
+	// by this Sentinel.
+	store.ExitUnrecorded()
 	log.Printf("shutdown complete")
 }
 

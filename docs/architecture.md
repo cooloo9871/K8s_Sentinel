@@ -453,7 +453,7 @@ that restarts in place sends events from the moment it listens.
 `StreamTetragonEvents` (`internal/k8s/tetragon.go`) watches the agents' pods and
 dials one as soon as it is Running with an address; the agents are still
 listed every 30 seconds, for a watch that is refused or has broken. A stream
-that ends is dialled again at once, then after 0.5 seconds, eight times a
+that ends is dialled again at once, then after 0.5 seconds, thirty times a
 second apart, then after 2, 5 and 10 seconds and every 10 seconds from then
 on: an agent takes seconds to load its programs before it listens, and its pod,
 which has no readiness probe, says nothing when it does. The schedule starts over only after a stream
@@ -465,16 +465,40 @@ v0.99 an agent was dialled 10 seconds after its stream ended and a new pod was
 found by the next listing, so up to 30 seconds of what its policies stopped
 were in no list.
 
+**A connection that died without being closed is found out.** Sentinel only
+reads on these connections, so a node that lost power or a network that drops
+the packets left one looking alive for the kernel's two hours. Two things ask
+(`agentKeepalive`, `agentTCPKeepalive`). The kernel, after 10 seconds without a
+packet and every 5 seconds from then, gives the connection up when nothing has
+answered for 20: the other kernel answers, so an agent that is only quiet is
+never dialled again for it. gRPC's own ping, which finds a process that is
+stopped while its kernel answers, is sent every 5.5 minutes and no more often:
+Tetragon starts its gRPC server with the default policy, under which a ping
+within 5 minutes of the last is too early and the third of those closes the
+connection, which would end the stream of every quiet agent. An agent that
+answers and sends nothing cannot be told from a quiet node: **Last event** on
+Event Sources is all that is known of it.
+
 Each time a node has no stream is a period (`internal/k8s/unrecorded.go`): from
 the last message of the stream that ended, or from its end when it carried
-none, to the opening of the next. It ends too when the node is no longer in
+none, to the opening of the next. A node whose agent runs and has never been
+read has one as well: from when Sentinel found the agent, or, for the agents
+that are there when Sentinel starts, from when their pod was made and no
+earlier than Sentinel last ran. It ends too when the node is no longer in
 the cluster, and stays open on a node that is there without an agent. A stream
 that opens and ends within 10 seconds without a message leaves the period
 open. The periods are in `unrecorded.json` beside the events, kept for the
-events' retention days after they end and 1000 at most, with the nodes a
+events' retention days after they end, with the nodes a
 stream was open to and the time, written every 5 seconds: a Sentinel that
-starts opens a period for each of those nodes from that time, or from the
-last stored event when that is later, which is its own time away.
+starts opens a period for each of those nodes from that time, which is its own
+time away. A version without the file that ran meanwhile was recording until
+it last wrote anything to the data directory (`LastWrite`), and the period
+begins there when that is later; without the file, or with one that cannot be
+read, which is logged, that is where every node's period begins. These are
+times of Sentinel's own clock: an event's time is of its node's. A node has
+100 periods at most. None is dropped for that: the two closest to each other
+become one, so an agent that keeps crashing ends as fewer and longer periods,
+and takes no room from the other nodes.
 `GET /api/security-events/unrecorded` lists them to every account that reads
 the events, since a period names only a node. They are not events: no count,
 retention limit, alert or export includes them. The events of such a period

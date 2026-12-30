@@ -85,6 +85,15 @@ describe('the security events list', () => {
     expect(screen.getByText('0 events')).toBeTruthy()
   })
 
+  it('names the nodes of a row of many when it is clicked', async () => {
+    server.events = []
+    server.periods = ['m1', 'w1', 'w2', 'w3'].map(n => period(n, '2026-12-29T06:02:11Z', '2026-12-29T06:02:21Z'))
+    await open()
+    expect(rows()).toEqual(['4 nodes · not recorded · 2026/12/29 14:02:11 – 14:02:21 · 10 s'])
+    fireEvent.click(screen.getByRole('button', { name: /4 nodes/ }))
+    expect(rows()).toEqual(['m1, w1, w2, w3 · not recorded · 2026/12/29 14:02:11 – 14:02:21 · 10 s'])
+  })
+
   it('reads them again by itself', async () => {
     await open()
     expect(rows()).toHaveLength(3)

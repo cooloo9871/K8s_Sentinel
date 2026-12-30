@@ -352,9 +352,10 @@ export function SecurityEventsPage() {
               <TableBody>
                 {rows.map((row) => {
                   if ('gap' in row) {
-                    const label = unrecordedLabel(row.gap)
+                    const key = unrecordedLabel(row.gap)
+                    const label = unrecordedLabel(row.gap, expanded.has(key))
                     return (
-                      <TableRow key={label} className="hover:bg-transparent">
+                      <TableRow key={key} className="hover:bg-transparent">
                         <TableCell
                           colSpan={7}
                           className="h-10 p-0 text-[13px] text-muted-foreground"
@@ -363,7 +364,11 @@ export function SecurityEventsPage() {
                           {/* In the middle of what is visible, as the detail
                               of an event is: the table scrolls sideways on a
                               narrow window. */}
-                          <div className="sticky left-0 w-[100cqw] px-4 text-center whitespace-normal">{label}</div>
+                          <div className="sticky left-0 w-[100cqw] px-4 text-center whitespace-normal">
+                            {row.gap.nodes.length > 3
+                              ? <button type="button" onClick={() => toggle(key)}>{label}</button>
+                              : label}
+                          </div>
                         </TableCell>
                       </TableRow>
                     )

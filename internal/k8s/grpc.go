@@ -39,7 +39,7 @@ func marshalJSON(m proto.Message) (string, error) {
 // endpoints over the cluster network it already trusts; setting the matching
 // <PREFIX>_TLS env turns on TLS, with <PREFIX>_CA naming a CA file when the
 // server certificate is not signed by a system root.
-func dialGRPC(prefix, addr string) (*grpc.ClientConn, error) {
+func dialGRPC(prefix, addr string, more ...grpc.DialOption) (*grpc.ClientConn, error) {
 	creds := insecure.NewCredentials()
 	if os.Getenv(prefix+"_TLS") == "true" {
 		cfg := &tls.Config{MinVersion: tls.VersionTLS12}
@@ -66,7 +66,7 @@ func dialGRPC(prefix, addr string) (*grpc.ClientConn, error) {
 	}
 	// NewClient connects lazily; the first RPC establishes the connection, and a
 	// stream RPC that fails is what the reconnect loop retries on.
-	return grpc.NewClient(addr, grpc.WithTransportCredentials(creds))
+	return grpc.NewClient(addr, append([]grpc.DialOption{grpc.WithTransportCredentials(creds)}, more...)...)
 }
 
 // envOr returns the environment value, or a default when unset.

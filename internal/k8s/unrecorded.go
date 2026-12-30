@@ -3,8 +3,10 @@ package k8s
 import (
 	"context"
 	"encoding/json"
+	"io/fs"
 	"log"
 	"os"
+	"path/filepath"
 	"sort"
 	"sync"
 	"time"
@@ -22,9 +24,10 @@ type Unrecorded struct {
 	To *time.Time `json:"to,omitempty"`
 }
 
-// maxUnrecorded bounds the periods kept. An agent that keeps crashing makes one
-// each time it comes back.
-const maxUnrecorded = 1000
+// maxUnrecordedPerNode bounds the periods kept of one node. An agent that keeps
+// crashing makes one each time it comes back, and they are not to take the
+// place of the other nodes' periods.
+const maxUnrecordedPerNode = 100
 
 // streamLasted is how long a stream has to stay open to count as one that
 // worked. One that ends sooner without a message never recorded anything, and
@@ -43,10 +46,17 @@ type unrecordedPeriods struct {
 	// agent is replaced and the old stream is slow to end.
 	streams map[string]map[string]time.Time
 	dirty   bool
+	// Sentinel was not looking before this: no period of a node it had not
+	// read yet begins earlier.
+	since time.Time
+	// The last error of writing the file, said once and not every second.
+	saveErr string
+	// The time written with the nodes a stream was open to.
+	stamped time.Time
 }
 
 func newUnrecordedPeriods() *unrecordedPeriods {
-	return &unrecordedPeriods{now: time.Now, streams: map[string]map[string]time.Time{}}
+	return &unrecordedPeriods{now: time.Now, since: time.Now(), streams: map[string]map[string]time.Time{}}
 }
 
 // unrecordedFile is what is kept on disk: the periods, and the nodes a stream
@@ -58,36 +68,97 @@ type unrecordedFile struct {
 		At    time.Time `json:"at"`
 		Nodes []string  `json:"nodes"`
 	} `json:"streaming"`
+	// When the Sentinel that wrote this exited, if it did so in order: the
+	// last thing it wrote anywhere.
+	Exited time.Time `json:"exited,omitzero"`
 }
 
 // load reads the file and opens a period for every node that had a stream when
 // it was written: Sentinel's own time away. It begins when the file was
-// written, or at newest when that is later: the time of the last stored event,
-// which an older version that ran meanwhile kept storing without writing this
-// file.
-func (u *unrecordedPeriods) load(path string, newest time.Time) {
+// written. Anything written to the data directory after Sentinel exited, alive
+// being the time of the last, is of an older version that ran meanwhile and
+// was recording without writing this file: the period begins there. So it
+// does when Sentinel was killed, having written the events it stored until
+// then. All of these are times of Sentinel's own clock. The time of the last
+// stored event is not: it is of the clock of the node it came from.
+//
+// Without a file, alive is all there is to say when Sentinel stopped, and
+// without that, it is only now that it began to look.
+func (u *unrecordedPeriods) load(path string, alive time.Time) {
 	u.mu.Lock()
 	defer u.mu.Unlock()
 	u.path = path
+	now := u.now().UTC()
+	u.since = now
+	if !alive.IsZero() && alive.Before(now) {
+		u.since = alive.UTC()
+	}
+	stopped := u.since
 	data, err := os.ReadFile(path)
 	if err != nil {
+		if !os.IsNotExist(err) {
+			log.Printf("unrecorded: the periods kept in %s are not read: %v", path, err)
+		}
 		return
 	}
 	var f unrecordedFile
-	if json.Unmarshal(data, &f) != nil {
+	if err := json.Unmarshal(data, &f); err != nil {
+		log.Printf("unrecorded: the periods kept in %s are lost, the file is damaged: %v", path, err)
 		return
 	}
 	u.periods = f.Periods
-	from := f.Streaming.At
-	if newest.After(from) && !newest.After(u.now()) {
-		from = newest
+	// What Sentinel wrote while it stopped, after its streams had ended, says
+	// nothing of them. A second is for the file's own time.
+	orderly := !f.Exited.IsZero() && !alive.After(f.Exited.Add(time.Second))
+	if at := f.Streaming.At; at.Before(now) && (orderly || at.After(stopped) || stopped.Equal(now)) {
+		stopped = at
+		u.since = at
 	}
 	for _, node := range f.Streaming.Nodes {
 		if u.openPeriod(node) == nil {
-			u.periods = append(u.periods, Unrecorded{Node: node, From: from})
+			u.periods = append(u.periods, Unrecorded{Node: node, From: stopped})
 		}
 	}
+	for node := range u.count() {
+		u.bound(node)
+	}
 	u.dirty = true
+}
+
+// found opens a period for a node whose agent is running and has never been
+// read: no stream is open to it and no period of it lasts. It begins when
+// Sentinel could first have known of the agent. With created, the time its pod
+// was made, Sentinel is finding the agents there are, having been away: the
+// period begins there, and no earlier than Sentinel stopped looking. Without,
+// Sentinel was looking, and it begins now.
+func (u *unrecordedPeriods) found(node string, created time.Time) {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if len(u.streams[node]) > 0 || u.openPeriod(node) != nil {
+		return
+	}
+	from := u.now().UTC()
+	if !created.IsZero() && created.Before(from) {
+		from = created.UTC()
+		if from.Before(u.since) {
+			from = u.since
+		}
+	}
+	u.add(Unrecorded{Node: node, From: from})
+	u.dirty = true
+}
+
+// looking records that Sentinel knows the agents there are, from now on.
+func (u *unrecordedPeriods) looking() {
+	if u == nil {
+		return
+	}
+	u.mu.Lock()
+	u.since = u.now().UTC()
+	u.mu.Unlock()
 }
 
 // openPeriod is the node's period that has not ended, if it has one. The
@@ -173,16 +244,52 @@ func (u *unrecordedPeriods) ended(node, stream string, heard time.Time) bool {
 	return len(u.streams[node]) == 0
 }
 
-// add keeps a period, and no more than maxUnrecorded: the oldest that has
-// ended goes first. The caller holds u.mu.
+// add keeps a period. The caller holds u.mu.
 func (u *unrecordedPeriods) add(p Unrecorded) {
 	u.periods = append(u.periods, p)
-	for i := 0; len(u.periods) > maxUnrecorded && i < len(u.periods); {
-		if u.periods[i].To != nil {
-			u.periods = append(u.periods[:i], u.periods[i+1:]...)
-		} else {
-			i++
+	u.bound(p.Node)
+}
+
+// count is how many periods each node has. The caller holds u.mu.
+func (u *unrecordedPeriods) count() map[string]int {
+	n := map[string]int{}
+	for _, p := range u.periods {
+		n[p.Node]++
+	}
+	return n
+}
+
+// bound keeps no more than maxUnrecordedPerNode periods of a node. None is
+// dropped: the two with the least time between them become one, which says of
+// that time too that it was not recorded. That is said of a few seconds too
+// many, and of no second too few. The caller holds u.mu.
+func (u *unrecordedPeriods) bound(node string) {
+	for {
+		var own []int
+		for i, p := range u.periods {
+			if p.Node == node {
+				own = append(own, i)
+			}
 		}
+		if len(own) <= maxUnrecordedPerNode {
+			return
+		}
+		// They are in the order they began, and only the last may be open.
+		at, least := -1, time.Duration(0)
+		for k := 0; k+1 < len(own); k++ {
+			a, b := u.periods[own[k]], u.periods[own[k+1]]
+			if a.To == nil {
+				continue
+			}
+			if gap := b.From.Sub(*a.To); at < 0 || gap < least {
+				at, least = k, gap
+			}
+		}
+		if at < 0 {
+			return
+		}
+		u.periods[own[at]].To = u.periods[own[at+1]].To
+		u.periods = append(u.periods[:own[at+1]], u.periods[own[at+1]+1:]...)
 	}
 }
 
@@ -262,8 +369,16 @@ func (u *unrecordedPeriods) save(stamp bool) {
 		return
 	}
 	u.expire()
-	f := unrecordedFile{Periods: u.periods}
-	f.Streaming.At = u.now().UTC()
+	if u.write(u.now().UTC(), time.Time{}) {
+		u.dirty = false
+	}
+}
+
+// write writes the file: the periods, the nodes a stream is open to at the
+// time at, and when Sentinel exited if it has. The caller holds u.mu.
+func (u *unrecordedPeriods) write(at, exited time.Time) bool {
+	f := unrecordedFile{Periods: u.periods, Exited: exited}
+	f.Streaming.At = at
 	for node := range u.streams {
 		f.Streaming.Nodes = append(f.Streaming.Nodes, node)
 	}
@@ -276,10 +391,27 @@ func (u *unrecordedPeriods) save(stamp bool) {
 		}
 	}
 	if err != nil {
-		log.Printf("unrecorded: save: %v", err)
+		if err.Error() != u.saveErr {
+			u.saveErr = err.Error()
+			log.Printf("unrecorded: the periods are not written, and will be when this is over: %v", err)
+		}
+		return false
+	}
+	u.saveErr = ""
+	u.stamped = at
+	return true
+}
+
+// exit writes the file a last time as Sentinel stops, with the time of that.
+// The streams have ended by now: the time they were open until, and to which
+// nodes, stays as it was written then.
+func (u *unrecordedPeriods) exit() {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if u.path == "" || u.stamped.IsZero() {
 		return
 	}
-	u.dirty = false
+	u.write(u.stamped, u.now().UTC())
 }
 
 // run writes the file a second behind what changes, and every five seconds
@@ -298,9 +430,37 @@ func (u *unrecordedPeriods) run(ctx context.Context) {
 }
 
 // LoadUnrecorded reads the unrecorded periods kept at path, and keeps them
-// there from now on. newest is the time of the last stored security event.
-func (s *Store) LoadUnrecorded(path string, newest time.Time) {
-	s.unrecorded.load(path, newest)
+// there from now on. alive is the last time Sentinel is known to have run
+// before: LastWrite of its data directory, read before anything is written
+// there.
+func (s *Store) LoadUnrecorded(path string, alive time.Time) {
+	s.unrecorded.load(path, alive)
+}
+
+// ExitUnrecorded is the last thing Sentinel does to its data directory as it
+// stops: what is written there later was not written by this Sentinel.
+func (s *Store) ExitUnrecorded() {
+	if s.tetragonEnded != nil {
+		<-s.tetragonEnded
+	}
+	s.unrecorded.exit()
+}
+
+// LastWrite is the time of the latest write to a file under dir, and zero when
+// there is none: what a Sentinel that ran before left of when it last did.
+func LastWrite(dir string) time.Time {
+	var last time.Time
+	filepath.WalkDir(dir, func(_ string, d fs.DirEntry, err error) error {
+		// .keep is the image's own, as old as the image.
+		if err != nil || !d.Type().IsRegular() || d.Name() == ".keep" {
+			return nil
+		}
+		if info, err := d.Info(); err == nil && info.ModTime().After(last) {
+			last = info.ModTime()
+		}
+		return nil
+	})
+	return last
 }
 
 // KeepUnrecordedFor sets how long a period is kept after it ended: as long as

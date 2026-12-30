@@ -11,6 +11,7 @@ import (
 
 	tetragon "github.com/cilium/tetragon/api/v1/tetragon"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/keepalive"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -27,16 +28,20 @@ type standInAgent struct {
 	opened  []time.Time
 	drop    chan struct{}
 	dropAll bool // every stream is ended as soon as it opens
+	speaks  bool // every stream begins with a message, as a real agent's soon has one
 	server  *grpc.Server
 }
 
 func (a *standInAgent) GetEvents(_ *tetragon.GetEventsRequest, stream tetragon.FineGuidanceSensors_GetEventsServer) error {
 	a.mu.Lock()
 	a.opened = append(a.opened, time.Now())
-	drop, dropAll := a.drop, a.dropAll
+	drop, dropAll, speaks := a.drop, a.dropAll, a.speaks
 	a.mu.Unlock()
 	if dropAll {
 		return errors.New("dropped")
+	}
+	if speaks {
+		stream.Send(&tetragon.GetEventsResponse{})
 	}
 	select {
 	case <-drop:
@@ -409,5 +414,160 @@ func TestAnAgentStartedAgainInPlaceIsDialledSoonAgain(t *testing.T) {
 	opened := agent.waitStreams(t, 1, 2*time.Second)
 	if took := opened.Sub(listening); took > 300*time.Millisecond {
 		t.Errorf("dialled %s after the agent listened, want on the short schedule", took)
+	}
+}
+
+// An agent that runs and has never been read is as unrecorded as one whose
+// stream ended, and no stream ever ended to say so.
+func TestAnAgentThatWasNeverReadHasAPeriod(t *testing.T) {
+	agentPort(t) // nothing listens there
+	started := time.Now()
+	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
+
+	var periods []Unrecorded
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && len(periods) == 0; time.Sleep(10 * time.Millisecond) {
+		periods = s.UnrecordedPeriods()
+	}
+	if len(periods) != 1 || periods[0].Node != "w1" || periods[0].To != nil {
+		t.Fatalf("periods = %+v, want one of w1 that has not ended", periods)
+	}
+	if d := periods[0].From.Sub(started).Abs(); d > 200*time.Millisecond {
+		t.Errorf("the period begins %s from where Sentinel began to look", d)
+	}
+
+	// One that appears later, on another node, as well.
+	if _, err := s.typed.CoreV1().Pods("sentinel-system").Create(context.Background(),
+		tetragonPod("tetragon-b", "w2", "127.0.0.2"), metav1.CreateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline) && len(periods) < 2; time.Sleep(10 * time.Millisecond) {
+		periods = s.UnrecordedPeriods()
+	}
+	if len(periods) != 2 || periods[0].Node != "w2" || periods[0].To != nil {
+		t.Fatalf("periods = %+v, want one of w2 as well", periods)
+	}
+}
+
+// heldLink carries the connections to an agent, and can stop carrying them
+// without closing them: a node that lost power, a network that drops the
+// packets. Neither end is told.
+type heldLink struct {
+	mu   sync.Mutex
+	held chan struct{} // closed when the connections there are stop
+}
+
+func startHeldLink(t *testing.T, listen, agent string) *heldLink {
+	t.Helper()
+	l, err := net.Listen("tcp", listen)
+	if err != nil {
+		t.Fatal(err)
+	}
+	k := &heldLink{held: make(chan struct{})}
+	done := make(chan struct{})
+	t.Cleanup(func() { close(done); l.Close() })
+	carry := func(from, to net.Conn, held chan struct{}) {
+		buf := make([]byte, 32<<10)
+		for {
+			n, err := from.Read(buf)
+			select {
+			case <-held:
+				<-done
+			default:
+			}
+			if err != nil {
+				from.Close()
+				to.Close()
+				return
+			}
+			to.Write(buf[:n])
+		}
+	}
+	go func() {
+		for {
+			in, err := l.Accept()
+			if err != nil {
+				return
+			}
+			out, err := net.Dial("tcp", agent)
+			if err != nil {
+				in.Close()
+				continue
+			}
+			k.mu.Lock()
+			held := k.held
+			k.mu.Unlock()
+			go carry(in, out, held)
+			go carry(out, in, held)
+		}
+	}()
+	return k
+}
+
+// hold stops the connections there are; one made from now on is carried.
+func (k *heldLink) hold() {
+	k.mu.Lock()
+	close(k.held)
+	k.held = make(chan struct{})
+	k.mu.Unlock()
+}
+
+// A connection that died without being closed looked alive for the two hours
+// the kernel takes to ask: the node was shown as connected, and what it
+// stopped in that time was in no list and in no period.
+func TestAConnectionThatDiedWithoutClosingIsDialledAgain(t *testing.T) {
+	// The shortest gRPC takes: it asks after ten seconds without a message.
+	set(t, &agentKeepalive, keepalive.ClientParameters{Time: 10 * time.Second, Timeout: time.Second})
+	port := agentPort(t)
+	agent := startStandIn(t, "127.0.0.2", port)
+	agent.speaks = true
+	link := startHeldLink(t, net.JoinHostPort("127.0.0.1", port), net.JoinHostPort("127.0.0.2", port))
+	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
+
+	opened := agent.waitStreams(t, 1, 2*time.Second)
+	time.Sleep(50 * time.Millisecond)
+	link.hold()
+	again := agent.waitStreams(t, 2, 15*time.Second)
+	if took := again.Sub(opened); took < 10*time.Second {
+		t.Errorf("dialled again after %s: before it was asked whether it lives", took)
+	}
+
+	var last *Unrecorded
+	for deadline := time.Now().Add(time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
+		if last = s.unrecorded.last("w1"); last != nil && last.To != nil {
+			break
+		}
+	}
+	if last == nil || last.To == nil {
+		t.Fatalf("w1 = %+v, want a period that has ended", last)
+	}
+	if d := last.From.Sub(opened).Abs(); d > 200*time.Millisecond {
+		t.Errorf("the period begins %s from the last message", d)
+	}
+	if d := last.To.Sub(again).Abs(); d > 200*time.Millisecond {
+		t.Errorf("the period ends %s from where the new stream opened", d)
+	}
+}
+
+// Tetragon's gRPC server has the default policy on pings: one within five
+// minutes of the last is one too early, and the third of those closes the
+// connection. A quiet agent would be dialled again every half minute, and
+// each time be a period.
+func TestTheAgentsAreNotPingedMoreOftenThanTetragonAllows(t *testing.T) {
+	if agentKeepalive.Time < 5*time.Minute {
+		t.Errorf("a ping every %s: Tetragon closes the connection of an agent that is pinged within 5 minutes", agentKeepalive.Time)
+	}
+}
+
+// Nothing says when an agent listens, and one may take long: it is dialled
+// every second for half a minute before the dials grow apart.
+func TestAnAgentIsDialledEverySecondForHalfAMinute(t *testing.T) {
+	var at time.Duration
+	for i, wait := range redialAfter {
+		if at += wait; at <= 30*time.Second && wait > time.Second {
+			t.Errorf("dial %d is %s after the one before, %s in: want a second at most", i+1, wait, at)
+		}
+	}
+	if last := redialAfter[len(redialAfter)-1]; last != 10*time.Second {
+		t.Errorf("an agent that keeps failing is dialled every %s, want 10 s", last)
 	}
 }

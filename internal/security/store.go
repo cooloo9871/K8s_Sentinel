@@ -477,19 +477,6 @@ func (s *Store) List() []Event {
 	return s.list()
 }
 
-// Newest is the time of the latest event stored, and zero when there is none.
-func (s *Store) Newest() time.Time {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	var newest time.Time
-	for _, l := range []*list.List{s.warnings, s.criticals} {
-		if el := l.Front(); el != nil && el.Value.(*row).at.After(newest) {
-			newest = el.Value.(*row).at
-		}
-	}
-	return newest
-}
-
 func (s *Store) Subscribe() (<-chan Event, func()) {
 	ch := make(chan Event, 64)
 	s.mu.Lock()

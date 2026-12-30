@@ -72,9 +72,12 @@ function span(from: string, to: string): string {
   return `${Math.floor(s / 86400)} d ${Math.floor((s % 86400) / 3600)} h`
 }
 
-/** "w2 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s" */
-export function unrecordedLabel(row: UnrecordedRow): string {
-  const who = row.nodes.length > 3 ? `${row.nodes.length} nodes` : row.nodes.join(', ')
+/**
+ * "w2 · not recorded · 2026/12/29 14:02:11 – 14:02:15 · 4 s". More than three
+ * nodes are counted, and named when `named` asks.
+ */
+export function unrecordedLabel(row: UnrecordedRow, named = false): string {
+  const who = row.nodes.length > 3 && !named ? `${row.nodes.length} nodes` : row.nodes.join(', ')
   const text = `${who} · not recorded · ${periodText(row.from, row.to)}`
   return row.to ? `${text} · ${span(row.from, row.to)}` : text
 }
