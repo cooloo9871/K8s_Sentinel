@@ -6,8 +6,10 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -638,27 +640,29 @@ func TestWhoWroteAPolicyIsReadFromTheObject(t *testing.T) {
 	}
 	fields := func(raw string) *metav1.FieldsV1 { return &metav1.FieldsV1{Raw: []byte(raw)} }
 	p := allows("web-allow", "Sigkill", "/bin/sh")
-	if got := writerOf(p); got != "" {
-		t.Errorf("an object that does not say: %q", got)
+	if got, own := writerOf(p); got != "" || own {
+		t.Errorf("an object that does not say: %q, %v", got, own)
 	}
 	p.SetManagedFields([]metav1.ManagedFieldsEntry{
 		{Manager: "sentinel", Time: at("2026-01-01T10:00:00Z"), FieldsV1: fields(`{"f:spec":{".":{}}}`)},
 		{Manager: "kubectl-edit", Time: at("2026-01-02T10:00:00Z"), FieldsV1: fields(`{"f:spec":{"f:kprobes":{}}}`)},
 		{Manager: "kube-controller", Time: at("2026-01-03T10:00:00Z"), FieldsV1: fields(`{"f:metadata":{"f:labels":{}}}`)},
 	})
-	if got := writerOf(p); got != "kubectl-edit" {
-		t.Errorf("writer = %q, want kubectl-edit", got)
+	if got, own := writerOf(p); got != "kubectl-edit" || own {
+		t.Errorf("writer = %q, %v, want kubectl-edit", got, own)
 	}
 	// Asked of a policy that was changed from outside: Sentinel's own name
-	// is no answer. The times are whole seconds.
+	// is no answer. The times are whole seconds. Sentinel's client alone at
+	// the last second is said as that, and not as nothing known.
 	for _, tc := range []struct {
 		name, want string
+		own        bool
 		wrote      []string // client and time, in the order the object has them
 	}{
-		{name: "sentinel after the other", wrote: []string{"kubectl-replace", "10:00:00", ownClient, "10:00:01"}},
+		{name: "sentinel after the other", own: true, wrote: []string{"kubectl-replace", "10:00:00", ownClient, "10:00:01"}},
 		{name: "sentinel in the same second, listed last", want: "kubectl-replace", wrote: []string{"kubectl-replace", "10:00:00", ownClient, "10:00:00"}},
 		{name: "sentinel in the same second, listed first", want: "kubectl-replace", wrote: []string{ownClient, "10:00:00", "kubectl-replace", "10:00:00"}},
-		{name: "sentinel alone", wrote: []string{ownClient, "10:00:00"}},
+		{name: "sentinel alone", own: true, wrote: []string{ownClient, "10:00:00"}},
 		{name: "two others in the same second", wrote: []string{"kubectl-replace", "10:00:00", "argocd-controller", "10:00:00"}},
 		{name: "the other after sentinel", want: "kubectl-replace", wrote: []string{ownClient, "10:00:00", "kubectl-replace", "10:00:01"}},
 	} {
@@ -667,8 +671,8 @@ func TestWhoWroteAPolicyIsReadFromTheObject(t *testing.T) {
 			entries = append(entries, metav1.ManagedFieldsEntry{Manager: tc.wrote[i], Time: at("2026-01-01T" + tc.wrote[i+1] + "Z"), FieldsV1: fields(`{"f:spec":{}}`)})
 		}
 		p.SetManagedFields(entries)
-		if got := writerOf(p); got != tc.want {
-			t.Errorf("%s: writer = %q, want %q", tc.name, got, tc.want)
+		if got, own := writerOf(p); got != tc.want || own != tc.own {
+			t.Errorf("%s: writer = %q, %v, want %q, %v", tc.name, got, own, tc.want, tc.own)
 		}
 	}
 }
@@ -781,14 +785,39 @@ func TestADryRunThatFailsDoesNotStopAWrite(t *testing.T) {
 
 	// What is lost: where the cluster fills in what the manifest leaves out,
 	// the mark is of another content than the one stored, and Sentinel's own
-	// change is said as one from outside. Without a name: Sentinel's own is
-	// not given as what wrote a change from outside.
+	// change gets an entry. Without a name: Sentinel's own is not given as
+	// what wrote a change from outside.
 	c.defaults = true
 	if _, err := s.apply(ctx, allows("db-allow", "Sigkill", "/bin/sh"), "andy", ""); err != nil {
 		t.Fatal(err)
 	}
 	if said := s.says("create shop/db-allow"); said[0].By != "" {
 		t.Errorf("written by %q", said[0].By)
+	}
+}
+
+// A write of Sentinel's own client that does not carry the mark (the one
+// above, or one of a Sentinel from before the mark) gets an entry, and the
+// entry has that the object names Sentinel's client: it is not said to be
+// from outside Sentinel, nor that the object names nothing.
+func TestAWriteOfSentinelsClientWithoutTheMarkIsSaidAsThat(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	s := c.sentinel().watching(memory(t), &auditLog{})
+	s.nothing("the start")
+	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) {
+		programs(p, "/bin/sh", "/usr/bin/date")
+		wroteSpec(p, ownClient, time.Now())
+	})
+	if said := s.says("update shop/web-allow"); said[0].By != "" || !said[0].Own {
+		t.Errorf("written by %q, Sentinel's own client: %v", said[0].By, said[0].Own)
+	}
+	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) {
+		programs(p, "/bin/sh")
+		wroteSpec(p, "kubectl-edit", time.Now().Add(time.Second))
+	})
+	if said := s.says("update shop/web-allow; update shop/web-allow"); said[1].By != "kubectl-edit" || said[1].Own {
+		t.Errorf("written by %q, Sentinel's own client: %v", said[1].By, said[1].Own)
 	}
 }
 
@@ -1147,4 +1176,150 @@ func TestAnOrdinaryStopKeepsWhatWaitsToBeSaid(t *testing.T) {
 	s.stop()
 	log.fill(false)
 	c.restarted().watching(file, log).says("update shop/web-allow")
+}
+
+// A change from outside that the next Sentinel says, with a change of
+// Sentinel's own after it: the object now names Sentinel's client last, and
+// that is no word on what made the change that is said.
+func TestAChangeSaidAfterARestartIsNotGivenToSentinelsClient(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	file, log := memory(t), &auditLog{}
+	s := c.sentinel().watching(file, log)
+	s.nothing("the start")
+	log.fill(true)
+	second := time.Now().Truncate(time.Second)
+	c.rewrite("shop", "web-allow", func(p *unstructured.Unstructured) {
+		programs(p, "/bin/sh", "/usr/bin/held")
+		wroteSpec(p, "kubectl-replace", second)
+	})
+	s.caughtUp()
+	ri := s.policies("shop")
+	p, err := ri.Get(context.Background(), "web-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	programs(p, "/bin/sh", "/usr/bin/held", "/usr/bin/sentinels")
+	wroteSpec(p, ownClient, second.Add(time.Second))
+	if _, err := ri.Update(context.Background(), p, metav1.UpdateOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	s.nothing("a change while the log is full")
+	s.stop()
+	log.fill(false)
+	if e := c.restarted().watching(file, log).says("update shop/web-allow")[0]; e.Own {
+		t.Errorf("said to be written by Sentinel's client: %+v", e)
+	}
+}
+
+// watchesOpen makes the cluster count the watches opened on it, and gives
+// what waits for both kinds to be watched: this cluster tells a watch only
+// what happens once it is open, so that a deletion right after the start is
+// otherwise told to nobody.
+func (c *cluster) watchesOpen() func() {
+	var open atomic.Int32
+	c.client.PrependWatchReactor("*", func(a k8stesting.Action) (bool, watch.Interface, error) {
+		w, err := c.client.Tracker().Watch(a.GetResource(), a.GetNamespace())
+		open.Add(1)
+		return true, w, err
+	})
+	return func() {
+		c.t.Helper()
+		for end := time.Now().Add(5 * time.Second); open.Load() < 2; time.Sleep(time.Millisecond) {
+			if time.Now().After(end) {
+				c.t.Fatal("the policies are not watched")
+			}
+		}
+	}
+}
+
+// A list of the policies is asked for (the page reads it every few seconds),
+// the cluster answers with the policies as they are, and before Sentinel has
+// taken the answer in, a policy in it is deleted and the watch tells so. The
+// answer, taken in after the deletion, does not bring the policy back.
+func TestAPolicySentinelDeletedIsNotBroughtBackByAnAnswerThatCameLate(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t)
+	c.defaults = true
+	file, log := memory(t), &auditLog{}
+	s := c.sentinel().watching(file, log)
+	ctx := context.Background()
+	if _, err := s.apply(ctx, allows("web-allow", "Sigkill", "/bin/sh"), "andy", ""); err != nil {
+		t.Fatal(err)
+	}
+	s.nothing("making a policy")
+	late, err := s.policies("shop").Get(ctx, "web-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Delete(ctx, "web-allow", "shop"); err != nil {
+		t.Fatal(err)
+	}
+	s.nothing("deleting it in Sentinel")
+	s.fetched(tracingPolicyNamespacedGVR.Resource, late)
+	s.nothing("the answer that came late")
+	s.outside.mu.Lock()
+	kept := len(s.outside.seen)
+	s.outside.mu.Unlock()
+	if kept != 0 {
+		t.Errorf("%d policy remembered after the only one was deleted", kept)
+	}
+	s.stop()
+	c.restarted().watching(file, log).nothing("the next start")
+}
+
+func TestAPolicyDeletedOutsideIsNotMadeAgainByAnAnswerThatCameLate(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	file, log := memory(t), &auditLog{}
+	watched := c.watchesOpen()
+	s := c.sentinel().watching(file, log)
+	watched()
+	s.nothing("the start")
+	late, err := s.policies("shop").Get(context.Background(), "web-allow", metav1.GetOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.remove("shop", "web-allow")
+	s.says("delete shop/web-allow")
+	s.fetched(tracingPolicyNamespacedGVR.Resource, late)
+	s.says("delete shop/web-allow")
+	s.stop()
+	c.restarted().watching(file, log).says("delete shop/web-allow")
+}
+
+// The answer can be of a version the watch never told of: one change, then
+// the deletion, both after the read was answered and before it was taken in.
+// A deletion has a version of its own, above every one the policy had.
+func TestAnAnswerOfAVersionNeverSeenDoesNotBringADeletedPolicyBack(t *testing.T) {
+	shortOutside(t)
+	c := newCluster(t, allows("web-allow", "Sigkill", "/bin/sh"))
+	open := c.watchesOpen()
+	s := c.sentinel().watching(memory(t), &auditLog{})
+	open()
+	s.nothing("the start")
+	p := c.get("shop", "web-allow")
+	v, err := strconv.ParseUint(p.GetResourceVersion(), 10, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	late, last := p.DeepCopy(), p.DeepCopy()
+	late.SetResourceVersion(strconv.FormatUint(v+1, 10))
+	last.SetResourceVersion(strconv.FormatUint(v+2, 10))
+	s.policyGone(tracingPolicyNamespacedGVR.Resource, string(p.GetUID()), last, watched)
+	c.remove("shop", "web-allow")
+	s.says("delete shop/web-allow")
+	s.fetched(tracingPolicyNamespacedGVR.Resource, late)
+	s.says("delete shop/web-allow")
+	// One made after it is taken from a read as before.
+	next := allows("api-allow", "Sigkill", "/bin/sh")
+	next.SetUID("made-later")
+	next.SetResourceVersion(strconv.FormatUint(v+3, 10))
+	s.fetched(tracingPolicyNamespacedGVR.Resource, next)
+	s.outside.mu.Lock()
+	taken := s.outside.seen["made-later"] != nil
+	s.outside.mu.Unlock()
+	if !taken {
+		t.Error("a policy made since is not taken from a read")
+	}
 }

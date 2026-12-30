@@ -93,6 +93,10 @@ type OutsideChange struct {
 	// By is what the object says wrote its content last: the name a client
 	// gave itself. Empty when the object does not say.
 	By string
+	// Own says the object names Sentinel's own client, and no other, as what
+	// wrote its content last: a write of a Sentinel that did not carry the
+	// mark, or carried one that did not fit.
+	Own bool
 	// Owner is what applies the policy from a repository, when something does.
 	Owner *PolicyOwner
 	// Times is how many changes this stands for, Since when the first was
@@ -484,7 +488,13 @@ func (s *Store) fetched(resource string, obj *unstructured.Unstructured) {
 	o := &s.outside
 	o.mu.Lock()
 	p := o.seen[string(obj.GetUID())]
-	news := o.listed[resource] && (p == nil || p.Version != obj.GetResourceVersion())
+	news := o.listed[resource] && p != nil && p.Version != obj.GetResourceVersion()
+	if p == nil {
+		// One that is not remembered is new only above every version seen: a
+		// policy deleted since the cluster answered is below, or at it.
+		v, err := strconv.ParseUint(obj.GetResourceVersion(), 10, 64)
+		news = o.listed[resource] && err == nil && v > o.high
+	}
 	o.mu.Unlock()
 	if news {
 		// A copy: whoever asked changes what it was given.
@@ -848,9 +858,7 @@ func (s *Store) sawPolicy(resource string, obj *unstructured.Unstructured, how i
 		p.Last = hash
 	}
 	p.Namespace, p.Name = obj.GetNamespace(), obj.GetName()
-	if v, err := strconv.ParseUint(p.Version, 10, 64); err == nil && v > o.high {
-		o.high = v
-	}
+	o.sawVersion(p.Version)
 	// The version alone is not worth writing the memory for: a policy whose
 	// labels or status something writes every second would have the whole
 	// file written every second. The memory is as good with an older one.
@@ -893,6 +901,10 @@ func (s *Store) policyGone(resource, uid string, last *unstructured.Unstructured
 		return
 	}
 	o.dirty = true
+	// A deletion has a version of its own, above every one the policy had.
+	if last != nil {
+		o.sawVersion(last.GetResourceVersion())
+	}
 	if s.ownDeletion(resource, uid, last) {
 		// What was changed from outside before it, and is not yet said, is
 		// said now or not at all.
@@ -972,7 +984,10 @@ func (s *Store) settle(uid string, p *knownPolicy) {
 		if at == nil {
 			at = p.now
 		}
-		c.After, c.By, c.Owner, c.ResourceVersion = manifestOf(at), writerOf(at), ownerOf(at), at.GetResourceVersion()
+		c.After, c.Owner, c.ResourceVersion = manifestOf(at), ownerOf(at), at.GetResourceVersion()
+		c.By, c.Own = writerOf(at)
+		// How the policy is now can be of a change of Sentinel's since.
+		c.Own = c.Own && p.out != nil
 		hash, manifest = specHash(p.now), manifestOf(p.now)
 		if p.Hash == "" {
 			c.Verb, c.ID = "create", "outside:"+uid+":made"
@@ -990,15 +1005,23 @@ func (s *Store) settle(uid string, p *knownPolicy) {
 	}
 }
 
+// sawVersion keeps the highest version seen of any policy.
+func (o *outside) sawVersion(version string) {
+	if v, err := strconv.ParseUint(version, 10, 64); err == nil && v > o.high {
+		o.high = v
+	}
+}
+
 // writerOf is the name of the client that wrote a policy's content last, as
 // the API server keeps it on the object. A client names itself: kubectl says
 // kubectl-edit or kubectl-client-side-apply, and anything can say anything.
 //
-// Asked of a policy that was changed from outside, so Sentinel's own name is
-// no answer: it is there from a change of Sentinel's before, at a time the
+// Asked of a policy that was changed from outside, so Sentinel's own name
+// is no answer: it is there from a change of Sentinel's before, at a time the
 // object keeps to the second only. Nor is there an answer when two others
-// wrote in the same second.
-func writerOf(obj *unstructured.Unstructured) string {
+// wrote in the same second. own says Sentinel's client wrote last and no
+// other did in that second.
+func writerOf(obj *unstructured.Unstructured) (by string, own bool) {
 	var last []string
 	var at time.Time
 	for _, f := range obj.GetManagedFields() {
@@ -1006,14 +1029,19 @@ func writerOf(obj *unstructured.Unstructured) string {
 			continue
 		}
 		if f.Time.Time.After(at) {
-			last, at = nil, f.Time.Time
+			last, at, own = nil, f.Time.Time, false
 		}
-		if f.Time.Time.Equal(at) && f.Manager != ownClient {
+		if !f.Time.Time.Equal(at) {
+			continue
+		}
+		if f.Manager == ownClient {
+			own = true
+		} else {
 			last = append(last, f.Manager)
 		}
 	}
 	if len(last) != 1 {
-		return ""
+		return "", own && len(last) == 0
 	}
-	return last[0]
+	return last[0], false
 }

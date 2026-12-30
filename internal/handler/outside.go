@@ -76,6 +76,9 @@ func outsideReason(c k8s.OutsideChange) string {
 	switch {
 	case c.Verb == "delete":
 		said += ". The cluster does not keep what deleted it."
+	case c.Own:
+		// Not known to be from outside: the object names Sentinel's client.
+		said = "Written by a Sentinel without its mark."
 	case c.By != "":
 		said += fmt.Sprintf(", last written by %q.", c.By)
 	default:

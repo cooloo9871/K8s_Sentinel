@@ -150,13 +150,16 @@ func TestWhatAnEntryOfAChangeFromOutsideSays(t *testing.T) {
 		// Found by reading it again after the watch had ended.
 		{ID: "read", Verb: "update", Namespace: "shop", Name: "watch-shells", Before: tracingYAML, After: changed, Times: 1, Since: time.Now(), Until: time.Now(), Gap: true},
 		{ID: "read-gone", Verb: "delete", Namespace: "shop", Name: "watch-shells", Before: changed, Times: 1, Since: time.Now(), Until: time.Now(), Gap: true},
+		// The object names Sentinel's own client as what wrote it last.
+		{ID: "own", Verb: "create", Namespace: "shop", Name: "watch-shells", After: tracingYAML, Own: true, Times: 1, Since: time.Now(), Until: time.Now()},
+		{ID: "own-changed", Verb: "update", Namespace: "shop", Name: "watch-shells", Before: tracingYAML, After: changed, Own: true, Owner: owner, Times: 1, Away: true},
 	} {
 		if !write(c) {
 			t.Fatalf("%s was not written", c.ID)
 		}
 	}
 	got := s.outsideEntries()
-	if len(got) != 8 {
+	if len(got) != 10 {
 		t.Fatalf("entries: %d", len(got))
 	}
 	for i, want := range []struct{ verb, action, reason string }{
@@ -168,6 +171,8 @@ func TestWhatAnEntryOfAChangeFromOutsideSays(t *testing.T) {
 		{verbChange, "Update tracing policy", `Changed outside Sentinel. The policy does not say what wrote it. Written 3 min later.`},
 		{verbChange, "Update tracing policy", `Changed outside Sentinel. The policy does not say what wrote it. Found when Sentinel read the policy again: one change or several.`},
 		{verbDelete, "Delete tracing policy", `Deleted outside Sentinel. The cluster does not keep what deleted it. Found when Sentinel read the policy again.`},
+		{verbCreate, "Create tracing policy", `Written by a Sentinel without its mark.`},
+		{verbChange, "Update tracing policy", `Written by a Sentinel without its mark. Argo CD application shop-policies owns it. Found when Sentinel started: one change or several.`},
 	} {
 		e := got[i]
 		if e.Verb != want.verb || e.Action != want.action || e.Reason != want.reason || e.Status != 203 || e.User != "k8s-apply" {
