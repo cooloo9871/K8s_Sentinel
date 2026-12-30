@@ -337,6 +337,38 @@ func TestOneEventForAVersionAndOneForTheNext(t *testing.T) {
 	s.want(s.look(), []string{"shop/web-allow blocks Deployment shop/web v3: /bin/date ×1; 1 restarting, 4 running"}, "the next version")
 }
 
+// Taken back and rolled out again, it is another rollout, of the same
+// version.
+func TestARolloutTakenBackAndMadeAgain(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	s.want(s.look(), []string{webBlocked}, "reported")
+	delete(s.pods, "shop/web-v2-a")
+	s.newest["shop/Deployment/web"] = "v1"
+	s.quiet(2, "taken back")
+	s.pod("Deployment/web", "v2", "web-v2-b")
+	s.newest["shop/Deployment/web"] = "v2"
+	s.blocked("web-v2-b", "/bin/date")
+	// What it was killed for the first time is counted with it.
+	s.want(s.look(), []string{strings.Replace(webBlocked, "×1", "×2", 1)}, "made again")
+}
+
+// A look that cannot tell the versions concludes nothing: what stood stands,
+// and is not reported again when they can be read.
+func TestALookWithoutTheVersionsForgetsNothing(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	s.want(s.look(), []string{webBlocked}, "reported")
+	s.blind = true
+	s.quiet(3, "the versions cannot be read")
+	s.want(s.marks(), webMark, "the mark meanwhile")
+	s.blind = false
+	s.quiet(3, "the versions can be read again")
+	s.want(s.marks(), webMark, "the mark after")
+}
+
 func TestKilledOnceAndThenACrashLoop(t *testing.T) {
 	s := newRolloutScene(t)
 	s.web()
