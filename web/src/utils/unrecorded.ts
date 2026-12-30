@@ -22,14 +22,16 @@ const ms = (iso: string | undefined) => (iso ? Date.parse(iso) : Infinity)
 
 /**
  * The events with the unrecorded periods among them, each above the first
- * event older than its start, and one that still lasts at the top. A period of under a second is not a row. Periods
- * that overlap with no event between them are one row: when Sentinel itself
+ * event older than its start, and those that still last at the top. A period
+ * of under a second is not a row. Periods that begin and end within a second
+ * of each other, with no event between them, are one row: when Sentinel itself
  * restarts, every node has one.
  */
 export function withUnrecorded<E extends { time: string }>(events: E[], periods: Unrecorded[]): EventOrGap<E>[] {
   const shown = periods
     .filter(p => ms(p.to) - ms(p.from) >= 1000)
-    .sort((a, b) => ms(b.from) - ms(a.from))
+    .sort((a, b) => Number(!!a.to) - Number(!!b.to) || ms(b.from) - ms(a.from))
+  const together = (a: string | undefined, b: string | undefined) => (a && b ? Math.abs(ms(a) - ms(b)) <= 1000 : a === b)
   // before[i] are the rows above event i; before[events.length], below them all.
   const before: UnrecordedRow[][] = events.map(() => [])
   before.push([])
@@ -37,14 +39,14 @@ export function withUnrecorded<E extends { time: string }>(events: E[], periods:
     // One that still lasts is above everything: no event of its node is newer.
     let i = p.to ? events.findIndex(e => Date.parse(e.time) < ms(p.from)) : 0
     if (i < 0) i = events.length
-    const row = before[i].find(r => !r.nodes.includes(p.node) && ms(r.from) <= ms(p.to) && ms(p.from) <= ms(r.to))
+    const row = before[i].find(r => !r.nodes.includes(p.node) && together(r.from, p.from) && together(r.to, p.to))
     if (!row) {
       before[i].push({ nodes: [p.node], from: p.from, to: p.to })
       continue
     }
     row.nodes = [...row.nodes, p.node].sort()
     if (ms(p.from) < ms(row.from)) row.from = p.from
-    if (ms(p.to) > ms(row.to)) row.to = p.to
+    if (p.to && ms(p.to) > ms(row.to)) row.to = p.to
   }
   return before.flatMap((gaps, i) => [
     ...gaps.map(gap => ({ gap })),

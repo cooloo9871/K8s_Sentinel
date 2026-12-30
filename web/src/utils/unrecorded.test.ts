@@ -36,15 +36,34 @@ describe('withUnrecorded', () => {
   })
 
   it('shows the nodes that were not recorded at the same time as one row', () => {
-    // Sentinel restarted: every node, almost the same times.
+    // Sentinel restarted: every node, the same times within a moment.
     const periods: Unrecorded[] = ['w3', 'm1', 'w1', 'w2'].map((node, i) => (
-      { node, from: `2026-12-29T06:02:1${i}Z`, to: `2026-12-29T06:02:3${i}Z` }))
+      { node, from: `2026-12-29T06:02:10.${i}00Z`, to: `2026-12-29T06:02:30.${i}50Z` }))
     const rows = withUnrecorded(events, periods)
     expect(rows).toHaveLength(4)
     const gap = 'gap' in rows[1] ? rows[1].gap : null
     expect(gap?.nodes).toEqual(['m1', 'w1', 'w2', 'w3'])
-    expect(gap?.from).toBe(at('06:02:10'))
-    expect(gap?.to).toBe(at('06:02:33'))
+    expect(gap?.from).toBe('2026-12-29T06:02:10.000Z')
+    expect(gap?.to).toBe('2026-12-29T06:02:30.350Z')
+  })
+
+  it('gives each node its own row when the times only overlap', () => {
+    // One agent after another: none of them was away for the whole of it.
+    const rows = withUnrecorded(events, [
+      { node: 'w1', from: at('06:02:30'), to: at('06:02:40') },
+      { node: 'w2', from: at('06:02:35'), to: at('06:02:45') },
+      { node: 'w3', from: at('06:02:30'), to: at('06:02:50') },
+    ])
+    expect(rows.slice(0, 3).map(r => 'gap' in r && r.gap.nodes)).toEqual([['w2'], ['w1'], ['w3']])
+  })
+
+  it('does not put a node that is recorded again in the row of one that is not', () => {
+    const rows = withUnrecorded(events, [
+      { node: 'w1', from: at('06:02:30') },
+      { node: 'w2', from: at('06:02:30'), to: at('06:02:40') },
+      { node: 'w3', from: at('06:02:30.5') },
+    ])
+    expect(rows.slice(0, 2).map(r => 'gap' in r && [r.gap.nodes, r.gap.to])).toEqual([[['w1', 'w3'], undefined], [['w2'], at('06:02:40')]])
   })
 
   it('keeps apart two periods of one node, and two with an event between them', () => {
