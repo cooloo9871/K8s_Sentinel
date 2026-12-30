@@ -43,7 +43,8 @@ const rowKey = (p: Pick<PolicyRecord, 'scope' | 'namespace' | 'name'>) => `${p.s
 
 // The workloads a policy no longer selects, as its row names them.
 const lostNames = (p: PolicyRecord) => (p.lost ?? []).map(l => (p.scope === 'cluster' ? `${l.namespace}/${l.name}` : l.name))
-const sameLost = (a: PolicyRecord['lost'], b: PolicyRecord['lost']) => JSON.stringify(a ?? []) === JSON.stringify(b ?? [])
+const blockedNames = (p: PolicyRecord) => (p.blocks ?? []).map(b => (p.scope === 'cluster' ? `${b.namespace}/${b.name}` : b.name))
+const sameLost = (a: unknown[] | undefined, b: unknown[] | undefined) => JSON.stringify(a ?? []) === JSON.stringify(b ?? [])
 
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
@@ -200,10 +201,10 @@ export function PolicyListPage() {
         const now = new Map(counts.map(c => [rowKey(c), c]))
         const changed = (p: PolicyRecord) => {
           const c = now.get(rowKey(p))
-          return !!c && (c.pods !== p.pods || !sameLost(c.lost, p.lost))
+          return !!c && (c.pods !== p.pods || !sameLost(c.lost, p.lost) || !sameLost(c.blocks, p.blocks))
         }
         setPolicies(prev => prev.some(changed)
-          ? prev.map(p => changed(p) ? { ...p, pods: now.get(rowKey(p))!.pods, lost: now.get(rowKey(p))!.lost } : p)
+          ? prev.map(p => changed(p) ? { ...p, pods: now.get(rowKey(p))!.pods, lost: now.get(rowKey(p))!.lost, blocks: now.get(rowKey(p))!.blocks } : p)
           : prev)
       } catch (e) {
         // The server says it cannot read the pods: no number is known, as on
@@ -379,8 +380,10 @@ export function PolicyListPage() {
                             <Badge variant="destructive" className="shrink-0" title={p.inactive}>Not active</Badge>
                           )}
                         </div>
-                        {p.imageBlocked && (
-                          <Badge variant="destructive" className="mt-1" title={p.imageBlocked}>New image blocked, set to Monitoring</Badge>
+                        {!!p.blocks?.length && p.mode !== 'Monitoring' && (
+                          <Badge variant="destructive" className="mt-1 h-auto max-w-full whitespace-normal break-words text-left" title={blockedNames(p).join(', ')}>
+                            Blocks rollout of {p.blocks.length === 1 ? blockedNames(p)[0] : `${p.blocks.length} workloads`}
+                          </Badge>
                         )}
                         {p.notChanged && (
                           <div>

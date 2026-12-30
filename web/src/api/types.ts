@@ -47,13 +47,13 @@ export interface PolicyRecord {
   resourceVersion?: string
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
-  /** The image an image lock in Protect keeps from starting. */
-  imageBlocked?: string
   ownLog?: boolean
   /** How many pods it selects now. Absent when that could not be read. */
   pods?: number
   /** Workloads it selected and no longer selects all the running pods of. */
   lost?: LostWorkload[]
+  /** Workloads it keeps a new version of from starting. */
+  blocks?: BlockedWorkload[]
   createdBy: string
   createdAt: string
   rawYaml: string
@@ -91,6 +91,34 @@ export interface LostDetail {
   /** Of a policy that lost several workloads at once: how many, and the first of them. */
   count?: number
   workloads?: LostWorkload[]
+}
+
+/** A workload a policy blocks the rollout of. */
+export interface BlockedWorkload {
+  kind: string
+  name: string
+  namespace: string
+}
+
+/** What a Rollout blocked event says beyond what every security event has. */
+export interface RolloutDetail {
+  kind: string
+  name: string
+  policyNamespace?: string
+  mode: string
+  version: string
+  oldImage?: string
+  newImage?: string
+  stopped: { name: string; count: number }[]
+  restarting: number
+  serving: number
+  since: string
+}
+
+/** A rollout that is blocked now, with its policy. */
+export interface RolloutBlocked extends RolloutDetail {
+  policy: string
+  namespace: string
 }
 
 export interface TetragonEvent {

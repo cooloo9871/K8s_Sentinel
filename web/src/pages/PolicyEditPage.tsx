@@ -12,12 +12,13 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { policyApi, namespaceApi } from '../api/client'
-import { protectionApi } from '../api/client'
+import { protectionApi, rolloutApi } from '../api/client'
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent,
   AlertDialogDescription, AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
-import type { LostWorkload } from '../api/types'
+import type { LostWorkload, RolloutBlocked } from '../api/types'
+import { Badge } from '@/components/ui/badge'
 import { useToast } from '../layout/AppToaster'
 import { useAuth } from '../layout/AuthContext'
 import { PolicyForm } from '../components/PolicyForm/PolicyForm'
@@ -83,6 +84,9 @@ export function PolicyEditPage() {
   const [managed, setManaged] = useState(false)
   // The workloads the save being asked about would stop selecting.
   const [stops, setStops] = useState<LostWorkload[] | null>(null)
+  // The rollouts this policy blocks now: what it stopped is what its author
+  // has to decide about.
+  const [blocked, setBlocked] = useState<RolloutBlocked[]>([])
   const action = policyMode === 'Protect' ? 'Sigkill' : 'Post'
 
   // Clear the prefill from browser history after consuming it once.
@@ -136,6 +140,11 @@ export function PolicyEditPage() {
       )
     }
     Promise.all(work).finally(() => setPageLoading(false))
+    if (!isNew) {
+      rolloutApi.list()
+        .then(list => setBlocked(list.filter(b => b.policy === name && (b.policyNamespace ?? '') === (namespace ?? ''))))
+        .catch(() => {})
+    }
   }, [name, namespace, isNew])
 
   if (!isAdmin && isNew) return null
@@ -217,6 +226,17 @@ export function PolicyEditPage() {
     )
   }
 
+  const stopped = blocked.length > 0 && (
+    <div className="mb-4 flex flex-col gap-1" data-testid="rollouts-blocked">
+      {blocked.map(b => (
+        <div key={`${b.namespace}/${b.kind}/${b.name}`} className="flex flex-wrap items-center gap-2">
+          <Badge variant="destructive">Blocks rollout of {namespace ? b.name : `${b.namespace}/${b.name}`}</Badge>
+          <span className="font-mono text-xs">{b.stopped.map(s => `${s.name} ×${s.count}`).join(', ')}</span>
+        </div>
+      ))}
+    </div>
+  )
+
   // Viewer: read-only YAML view
   if (!isAdmin || managed) {
     return (
@@ -230,6 +250,7 @@ export function PolicyEditPage() {
             ← Back
           </Button>
         </div>
+        {stopped}
         <YamlEditor initialValue={yamlContent} readOnly />
       </>
     )
@@ -311,6 +332,7 @@ export function PolicyEditPage() {
         </AlertDialogContent>
       </AlertDialog>
 
+      {stopped}
       {mode === 'form' ? (
         <PolicyForm
           namespaces={namespaces}

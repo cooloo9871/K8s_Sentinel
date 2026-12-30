@@ -21,4 +21,8 @@ describe('ruleType', () => {
   it('knows a Protection lost event', () => {
     expect(ruleType('protection-lost')).toBe('Protection lost')
   })
+
+  it('knows a Rollout blocked event', () => {
+    expect(ruleType('rollout-blocked')).toBe('Rollout blocked')
+  })
 })

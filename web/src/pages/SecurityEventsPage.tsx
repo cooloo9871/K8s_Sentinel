@@ -11,11 +11,11 @@ import { ScopeFilter, matchesScopeFilter } from '../components/ScopeFilter'
 import { FilterPopover, matchesFilter } from '../components/FilterPopover'
 import { useSecurityEvents, type DisplayEvent, type Severity } from '../layout/SecurityEventsProvider'
 import { quarantineApi, unrecordedApi } from '../api/client'
-import { protectionApi } from '../api/client'
+import { protectionApi, rolloutApi } from '../api/client'
 import { useNavigate } from 'react-router-dom'
 import { useAuth } from '../layout/AuthContext'
 import { useToast } from '../layout/AppToaster'
-import type { LostWorkload, ProtectionLost } from '../api/types'
+import type { LostWorkload, ProtectionLost, RolloutBlocked, RolloutDetail } from '../api/types'
 import { QuarantineAction } from '../components/QuarantineAction'
 import { formatTWTime } from '../utils/time'
 import { exportCSV } from '../utils/exportEvents'
@@ -33,18 +33,91 @@ function RuleTypeBadge({ fn }: { fn: string }) {
     Process: 'bg-purple-500/15 text-purple-700',
     Kernel: 'bg-slate-500/15 text-slate-700',
     'Protection lost': 'bg-destructive/10 text-destructive',
+    'Rollout blocked': 'bg-destructive/10 text-destructive',
   }
   return (
-    <Badge className={`${styles[type]} text-[10px] font-medium`}>{type === 'Protection lost' ? type : `${type} Rule`}</Badge>
+    <Badge className={`${styles[type]} text-[10px] font-medium`}>{type === 'Protection lost' || type === 'Rollout blocked' ? type : `${type} Rule`}</Badge>
   )
 }
 
 // A Protection lost event is of a workload, not of a pod: "Kind/name" is where
-// an event has its pod.
+// an event has its pod. So is a Rollout blocked event.
 const isLost = (e: DisplayEvent) => e.function === 'protection-lost'
+const isRollout = (e: DisplayEvent) => e.function === 'rollout-blocked'
 const workloadOf = (e: DisplayEvent) => {
   const [kind, ...name] = e.pod.split('/')
-  return { kind: e.lost?.kind ?? kind, name: e.lost?.name ?? name.join('/') }
+  return { kind: (e.lost ?? e.rollout)?.kind ?? kind, name: (e.lost ?? e.rollout)?.name ?? name.join('/') }
+}
+// What ties an event to the rollout that is still blocked: the policy, the
+// workload and its version.
+const rolloutKey = (policyNamespace: string | undefined, policy: string | undefined, namespace: string, kind: string, name: string, version: string | undefined) =>
+  [policyNamespace ?? '', policy ?? '', namespace, kind, name, version ?? ''].join('\u0000')
+const pods = (n: number) => `${n} pod${n === 1 ? '' : 's'}`
+// "registry/web:2.4.0 → 2.5.0" for two tags of one repository.
+const imageChange = (from: string | undefined, to: string) => {
+  if (!from) return to
+  const cut = (image: string) => {
+    const i = image.lastIndexOf(':')
+    return i > image.lastIndexOf('/') ? [image.slice(0, i), image.slice(i + 1)] : [image, '']
+  }
+  const [a, was] = cut(from), [b, is] = cut(to)
+  return a === b && was && is ? `${from} → ${is}` : `${from} → ${to}`
+}
+
+// The lines of such an event's detail, and what can be done about it.
+function WorkloadDetail({ items, children }: { items: { label: string; value: string }[]; children?: React.ReactNode }) {
+  return (
+    <TableRow className="bg-muted/30 hover:bg-muted/30">
+      <TableCell colSpan={7} className="py-3 pl-10 pr-6">
+        <div className="sticky left-10 w-[calc(100cqw-4rem)]">
+          <div className="flex flex-col gap-1 text-xs">
+            {items.map(({ label, value }) => (
+              <div key={label} className="flex min-w-0 gap-1.5">
+                <span className="shrink-0 whitespace-nowrap text-muted-foreground">{label}:</span>
+                <span className="font-mono min-w-0 flex-1" style={{ wordBreak: 'break-all', overflowWrap: 'break-word', whiteSpace: 'pre-wrap' }}>{value}</span>
+              </div>
+            ))}
+          </div>
+          {children}
+        </div>
+      </TableCell>
+    </TableRow>
+  )
+}
+
+// The detail of a Rollout blocked event. r is the rollout as it is now while
+// it is still blocked, and as the event said after that. The policy is for a
+// person to change: there is nothing here that changes it.
+function RolloutDetailRow({ e, r }: { e: DisplayEvent; r?: RolloutDetail }) {
+  const navigate = useNavigate()
+  const { user, can } = useAuth()
+  const w = workloadOf(e)
+  const items: { label: string; value: string }[] = [{ label: 'Workload', value: `${w.kind} ${w.name}` }]
+  if (r?.newImage) items.push({ label: 'Image', value: imageChange(r.oldImage, r.newImage) })
+  if (e.policyName) items.push({ label: 'Policy', value: r ? `${e.policyName} (${r.mode})` : e.policyName })
+  if (r) {
+    items.push(
+      { label: 'Stopped', value: r.stopped.map(s => `${s.name} ×${s.count}`).join(', ') },
+      { label: 'New pods', value: `${r.restarting} restarting` },
+      { label: 'Old pods', value: `${r.serving} running` },
+      { label: 'Since', value: formatTWTime(r.since) },
+    )
+  } else {
+    items.push({ label: 'Time', value: formatTWTime(e.time) })
+  }
+  const canEdit = !!r && can('tracing', 'view') &&
+    (!user?.namespaces?.length || (!!r.policyNamespace && user.namespaces.includes(r.policyNamespace)))
+  return (
+    <WorkloadDetail items={items}>
+      {canEdit && (
+        <div className="mt-3 flex gap-2">
+          <Button variant="outline" size="sm" onClick={() => navigate(`/policies/tracing/${e.policyName}/edit?namespace=${r?.policyNamespace ?? ''}`)}>
+            Edit policy
+          </Button>
+        </div>
+      )}
+    </WorkloadDetail>
+  )
 }
 // What ties an event to the loss that still stands: the policy, the workload,
 // and when it began, since the same workload may be lost again later.
@@ -121,32 +194,20 @@ function LostDetailRow({ e, losses, onDismissed }: {
   const canEdit = !!l && !l.policyGone && can('tracing', 'view') && mine(l.policyNamespace)
   const canDismiss = mayDismiss.length > 0
   return (
-    <TableRow className="bg-muted/30 hover:bg-muted/30">
-      <TableCell colSpan={7} className="py-3 pl-10 pr-6">
-        <div className="sticky left-10 w-[calc(100cqw-4rem)]">
-          <div className="flex flex-col gap-1 text-xs">
-            {items.map(({ label, value }) => (
-              <div key={label} className="flex min-w-0 gap-1.5">
-                <span className="shrink-0 whitespace-nowrap text-muted-foreground">{label}:</span>
-                <span className="font-mono min-w-0 flex-1" style={{ wordBreak: 'break-all', overflowWrap: 'break-word', whiteSpace: 'pre-wrap' }}>{value}</span>
-              </div>
-            ))}
-          </div>
-          {(canEdit || canDismiss) && (
-            <div className="mt-3 flex gap-2">
-              {canEdit && (
-                <Button variant="outline" size="sm" onClick={() => navigate(`/policies/tracing/${e.policyName}/edit?namespace=${l?.policyNamespace ?? ''}`)}>
-                  Edit policy
-                </Button>
-              )}
-              {canDismiss && (
-                <Button variant="outline" size="sm" disabled={busy} onClick={dismiss}>Dismiss</Button>
-              )}
-            </div>
+    <WorkloadDetail items={items}>
+      {(canEdit || canDismiss) && (
+        <div className="mt-3 flex gap-2">
+          {canEdit && (
+            <Button variant="outline" size="sm" onClick={() => navigate(`/policies/tracing/${e.policyName}/edit?namespace=${l?.policyNamespace ?? ''}`)}>
+              Edit policy
+            </Button>
+          )}
+          {canDismiss && (
+            <Button variant="outline" size="sm" disabled={busy} onClick={dismiss}>Dismiss</Button>
           )}
         </div>
-      </TableCell>
-    </TableRow>
+      )}
+    </WorkloadDetail>
   )
 }
 
@@ -323,6 +384,20 @@ export function SecurityEventsPage() {
     return () => clearInterval(timer)
   }, [anyLost, readStanding])
 
+  // The rollouts that are blocked now, for the Rollout blocked events: read
+  // while the list has such an event.
+  const [blocked, setBlocked] = useState<Map<string, RolloutBlocked>>(new Map())
+  const anyRollout = events.some(isRollout)
+  useEffect(() => {
+    if (!anyRollout) return
+    const read = () => rolloutApi.list()
+      .then(list => setBlocked(new Map(list.map(b => [rolloutKey(b.policyNamespace, b.policy, b.namespace, b.kind, b.name, b.version), b]))))
+      .catch(() => {})
+    read()
+    const timer = setInterval(read, 10_000)
+    return () => clearInterval(timer)
+  }, [anyRollout])
+
   const namespaces = [...new Set(events.map(e => e.namespace).filter(Boolean))].sort()
 
   // Stable key derived from event content so expansions survive new events prepending.
@@ -428,6 +503,7 @@ export function SecurityEventsPage() {
               { key: 'Network', label: 'Network' },
               { key: 'Kernel', label: 'Kernel' },
               { key: 'Protection lost', label: 'Protection lost' },
+              { key: 'Rollout blocked', label: 'Rollout blocked' },
             ],
           },
         ]} />
@@ -508,10 +584,14 @@ export function SecurityEventsPage() {
                   }
                   const e = row.event
                   const key = eventKey(e)
-                  if (isLost(e)) {
-                    const losses = lossesOf(e, standing)
+                  if (isLost(e) || isRollout(e)) {
+                    const losses = isLost(e) ? lossesOf(e, standing) : []
+                    const w = workloadOf(e)
                     // Several: the count stands with the pods, where it is not cut.
-                    const name = e.lost?.count ? '' : workloadOf(e).name
+                    const name = e.lost?.count ? '' : w.name
+                    const rollout = isRollout(e)
+                      ? blocked.get(rolloutKey(e.rollout?.policyNamespace, e.policyName, e.namespace, w.kind, w.name, e.rollout?.version)) ?? e.rollout
+                      : undefined
                     return (
                       <React.Fragment key={key}>
                         <TableRow
@@ -533,7 +613,7 @@ export function SecurityEventsPage() {
                             </div>
                           </TableCell>
                           <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
-                          <TableCell className="text-sm">{e.lost?.count ? `${e.lost.count} workloads, ` : ''}{podsOf(e, losses)}</TableCell>
+                          <TableCell className="text-sm">{rollout ? pods(rollout.restarting) : `${e.lost?.count ? `${e.lost.count} workloads, ` : ''}${podsOf(e, losses)}`}</TableCell>
                           <TableCell className="max-w-[180px]">
                             {e.policyName
                               ? <Badge variant="outline" className="font-mono text-xs max-w-full truncate block" title={e.policyName}>{e.policyName}</Badge>
@@ -543,7 +623,9 @@ export function SecurityEventsPage() {
                             <RelativeTime iso={e.time} />
                           </TableCell>
                         </TableRow>
-                        {expanded.has(key) && <LostDetailRow e={e} losses={losses} onDismissed={readStanding} />}
+                        {expanded.has(key) && (isRollout(e)
+                          ? <RolloutDetailRow e={e} r={rollout} />
+                          : <LostDetailRow e={e} losses={losses} onDismissed={readStanding} />)}
                       </React.Fragment>
                     )
                   }

@@ -1,7 +1,7 @@
 import axios from 'axios'
 import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
-import type { LostWorkload, ProtectionLost } from './types'
+import type { LostWorkload, ProtectionLost, RolloutBlocked } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
 import type { Unrecorded } from '../utils/unrecorded'
 
@@ -68,7 +68,7 @@ export const policyApi = {
   // How many pods each policy selects now, and nothing else: what an open list
   // asks for by itself. age is how long ago, in milliseconds, the server read
   // the policies it counted for.
-  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods' | 'lost'>[] }> =>
+  pods: (): Promise<{ age: number; counts: Pick<PolicyRecord, 'scope' | 'namespace' | 'name' | 'pods' | 'lost' | 'blocks'>[] }> =>
     api.get('/policies', { params: { only: 'pods' } }).then((r) => r.data),
 
   get: (name: string, namespace?: string): Promise<PolicyRecord> =>
@@ -970,4 +970,10 @@ export const protectionApi = {
   // The workloads a save of the policy would make it stop selecting.
   check: (name: string, namespace: string | undefined, payload: CreatePolicyPayload): Promise<LostWorkload[]> =>
     api.post('/protection-lost/check', { ...payload, name, namespace: namespace ?? '' }).then((r) => r.data.stopsSelecting ?? []),
+}
+
+// Rollouts a Tracing Policy blocks now.
+export const rolloutApi = {
+  list: (): Promise<RolloutBlocked[]> =>
+    api.get('/rollouts-blocked').then((r) => r.data),
 }

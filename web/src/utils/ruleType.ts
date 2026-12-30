@@ -5,12 +5,14 @@
 //
 // Every event with a function gets a type: an unrecognised kernel function is
 // Kernel rather than untyped, so no event is invisible to the rule-type filter.
-export type RuleType = 'File' | 'Network' | 'Process' | 'Kernel' | 'Protection lost'
+export type RuleType = 'File' | 'Network' | 'Process' | 'Kernel' | 'Protection lost' | 'Rollout blocked'
 
 export function ruleType(fn: string): RuleType | null {
   if (!fn) return null
   // Not a kernel function: a workload a policy no longer selects.
   if (fn === 'protection-lost') return 'Protection lost'
+  // Nor this: a new version of a workload a policy keeps from starting.
+  if (fn === 'rollout-blocked') return 'Rollout blocked'
   // All three functions of a file rule (read/write, mmap, truncate), plus the
   // LSM file hooks.
   if (fn.includes('file_permission') || fn.includes('mmap_file') || fn.includes('path_truncate') ||
