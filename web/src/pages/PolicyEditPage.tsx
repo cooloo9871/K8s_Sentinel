@@ -231,6 +231,7 @@ export function PolicyEditPage() {
       {blocked.map(b => (
         <div key={`${b.namespace}/${b.kind}/${b.name}`} className="flex flex-wrap items-center gap-2">
           <Badge variant="destructive">Blocks rollout of {namespace ? b.name : `${b.namespace}/${b.name}`}</Badge>
+          <span className="text-xs text-muted-foreground">Killed in new pods:</span>
           <span className="font-mono text-xs">{b.stopped.map(s => `${s.name} ×${s.count}`).join(', ')}</span>
         </div>
       ))}

@@ -18,6 +18,14 @@ import (
 // it is said, once for a workload and version: on the policy, and as a
 // security event.
 //
+// An attack looks the same in one pod: a program is killed and the container
+// stops. So it is said only while a rollout is under way, which is while
+// pods of another version are there or were at the last look, and until the
+// new pods have served; and only of a pod that has not served, which is one
+// that was not yet ready for a minute. Where that cannot be known, after a
+// start of Sentinel with no pod of another version left, nothing is said:
+// the kill is a security event of its own anyway.
+//
 // It is told from what is already known: the pods as they are read every
 // quarter of a minute, and the kills among the security events. Nothing is
 // written to the cluster, and what is kept is in memory: after a restart it
@@ -201,8 +209,8 @@ type killed struct {
 	// The last few times, and the last.
 	times []time.Time
 	last  time.Time
-	// The pod's workload and version, from when the pod was last seen.
-	workload, version string
+	// The pod, and its workload and version, from when it was last seen.
+	uid, workload, version string
 	// In a version whose rollout was reported as blocked by this.
 	blocked bool
 }
@@ -229,6 +237,13 @@ type rollouts struct {
 	// event that no longer says of which version: a Sentinel of before these
 	// events, run on the data for a while, writes them back without it.
 	said map[[2]string]time.Time
+	// The version of a workload that is being rolled out: pods of another
+	// were seen beside it, and its own have not all served yet.
+	rolling map[string]string
+	// The pods, by UID, that were ready for a minute: what is killed in one
+	// of them is done to a pod that served, not a version that does not
+	// come up.
+	served map[string]bool
 }
 
 // note takes a security event as it arrives.
@@ -246,6 +261,11 @@ func (r *rollouts) recall(e TetragonEvent, count int) {
 		key := rolloutKey{workloadKey(e.Namespace, Workload{Kind: d.Kind, Name: d.Name}), d.Version, covKey(d.PolicyNamespace, e.PolicyName)}
 		// Standing until a look finds its pods running.
 		r.known[key] = &blockedRollout{standing: true, detail: *d}
+		// It was under way when it was reported.
+		if r.rolling == nil {
+			r.rolling = map[string]string{}
+		}
+		r.rolling[key.workload] = d.Version
 		return
 	}
 	if e.Function == EventRolloutBlocked {
@@ -297,16 +317,36 @@ func (r *rollouts) recall(e TetragonEvent, count int) {
 	}
 }
 
+// seenIn takes the pod that has the name now. A StatefulSet's pods keep
+// their names: what was killed before this one was made was killed in
+// another, and stays that one's.
 func (k *killed) seenIn(pod *PodInfo) {
-	if pod != nil {
-		k.workload, k.version = workloadKey(pod.Namespace, pod.Workload), pod.Version
+	if pod == nil {
+		return
 	}
+	if pod.UID != k.uid {
+		n := 0
+		for _, t := range k.times {
+			if !t.Before(pod.Created) {
+				k.times[n] = t
+				n++
+			}
+		}
+		if n == 0 {
+			return
+		}
+		if n < len(k.times) {
+			k.times, k.count = k.times[:n], n
+		}
+		k.uid = pod.UID
+	}
+	k.workload, k.version = workloadKey(pod.Namespace, pod.Workload), pod.Version
 }
 
 // explains reports whether the program was killed in the half minute before
 // the container stopped, a container that had not run for long.
 func (k *killed) explains(c *PodContainer) bool {
-	if c.Ended.IsZero() || c.Ended.Sub(c.Began) >= atStart {
+	if c.Ended.IsZero() || c.OOM || c.Ended.Sub(c.Began) >= atStart {
 		return false
 	}
 	for _, t := range k.times {
@@ -336,6 +376,55 @@ func policyNamed(records []PolicyRecord, name, namespace string) *PolicyRecord {
 	return found
 }
 
+// under keeps which rollouts are under way and which pods have served.
+func (r *rollouts) under(now time.Time, before, snap *podSnapshot) {
+	served := map[string]bool{}
+	left := map[string]bool{}
+	if r.rolling == nil {
+		r.rolling = map[string]string{}
+	}
+	for _, s := range []*podSnapshot{before, snap} {
+		if s == nil {
+			continue
+		}
+		for i, workload := range s.workloadKeys() {
+			pod := &s.pods[i]
+			version, rolled := snap.newest[workload]
+			if !rolled || pod.Version == "" {
+				continue
+			}
+			if pod.Version != version {
+				r.rolling[workload] = version
+				continue
+			}
+			if s != snap {
+				continue
+			}
+			if r.served[pod.UID] || !pod.Ready.IsZero() && now.Sub(pod.Ready) >= runsFor {
+				served[pod.UID] = true
+			} else {
+				left[workload] = true
+			}
+		}
+	}
+	r.served = served
+	// Over when the newest is another, and when only pods of it are there
+	// and each has served.
+	others := map[string]bool{}
+	has := map[string]bool{}
+	for i, workload := range snap.workloadKeys() {
+		if version, rolling := r.rolling[workload]; rolling {
+			others[workload] = others[workload] || snap.pods[i].Version != version
+			has[workload] = true
+		}
+	}
+	for workload, version := range r.rolling {
+		if snap.newest[workload] != version || has[workload] && !others[workload] && !left[workload] {
+			delete(r.rolling, workload)
+		}
+	}
+}
+
 // look is one look at the cluster. It returns the events of the rollouts
 // that are found blocked now and were not reported.
 func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord) []TetragonEvent {
@@ -345,7 +434,9 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 	if snap.newest == nil {
 		return nil
 	}
+	before := r.snap
 	r.snap = snap
+	r.under(now, before, snap)
 
 	// What was killed, by workload, and the rollouts known of each.
 	type kill struct {
@@ -456,6 +547,11 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			if k.version != version || inOld[[2]string{k.policy, k.what}] {
 				continue
 			}
+			pod := fresh[k.pod]
+			// Done to a pod that served, or to one that is gone.
+			if pod != nil && (pod.UID != k.uid || r.served[pod.UID]) {
+				continue
+			}
 			f := byPolicy[k.policy]
 			if f == nil {
 				f = &found{stopped: map[string]int{}}
@@ -465,7 +561,6 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			if k.last.After(f.last) {
 				f.last = k.last
 			}
-			pod := fresh[k.pod]
 			if pod == nil || f.container != nil {
 				continue
 			}
@@ -481,7 +576,7 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 		reported := map[rolloutKey]bool{}
 		for policy, f := range byPolicy {
 			rec := policyNamed(records, policy, namespace)
-			if f.container == nil || rec == nil || rec.Mode == "Monitoring" {
+			if f.container == nil || rec == nil || rec.Mode == "Monitoring" || r.rolling[workload] != version {
 				continue
 			}
 			key := rolloutKey{workload, version, covKey(rec.Namespace, rec.Name)}
@@ -494,7 +589,7 @@ func (r *rollouts) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 				}}
 				for _, pod := range old {
 					for i := range pod.Containers {
-						if c := &pod.Containers[i]; c.Name == f.container.Name && c.Image != "" {
+						if c := &pod.Containers[i]; c.Name == f.container.Name && c.Image != f.container.Image {
 							b.detail.OldImage = c.Image
 						}
 					}
@@ -619,7 +714,7 @@ func (r *rollouts) standing() []RolloutBlocked {
 // started, which stands for count of them: what was killed in the last
 // minutes, and which rollouts were reported.
 func (s *Store) RecallSecurityEvent(e TetragonEvent, count int) {
-	if e.Rollout == nil {
+	if e.Rollout == nil && e.Function != EventRolloutBlocked {
 		at, err := time.Parse(time.RFC3339Nano, e.Time)
 		if err != nil || s.podsClock()().Sub(at) > killsKeptFor {
 			return

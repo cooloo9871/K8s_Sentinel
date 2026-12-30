@@ -58,7 +58,7 @@ describe('a policy that blocks a rollout, opened', () => {
   it('shows what it stopped above the policy', async () => {
     server.blocked = [web]
     await open()
-    expect(stopped()).toBe('Blocks rollout of web/bin/date ×14, /bin/ash ×6')
+    expect(stopped()).toBe('Blocks rollout of webKilled in new pods:/bin/date ×14, /bin/ash ×6')
     const line = screen.getByTestId('rollouts-blocked')
     expect(line.compareDocumentPosition(screen.getByLabelText('manifest')) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
   })
@@ -74,7 +74,7 @@ describe('a policy that blocks a rollout, opened', () => {
     server.imageLock = 'Deployment/checkout'
     await open()
     expect(screen.getByText('View Policy')).toBeTruthy()
-    expect(stopped()).toBe('Blocks rollout of checkout/bin/date ×14, /bin/ash ×6')
+    expect(stopped()).toBe('Blocks rollout of checkoutKilled in new pods:/bin/date ×14, /bin/ash ×6')
   })
 
   it('offers nothing that adds a stopped program to the policy', async () => {

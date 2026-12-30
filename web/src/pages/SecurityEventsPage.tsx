@@ -97,7 +97,7 @@ function RolloutDetailRow({ e, r }: { e: DisplayEvent; r?: RolloutDetail }) {
   if (e.policyName) items.push({ label: 'Policy', value: r ? `${e.policyName} (${r.mode})` : e.policyName })
   if (r) {
     items.push(
-      { label: 'Stopped', value: r.stopped.map(s => `${s.name} ×${s.count}`).join(', ') },
+      { label: 'Killed in new pods', value: r.stopped.map(s => `${s.name} ×${s.count}`).join(', ') },
       { label: 'New pods', value: `${r.restarting} restarting` },
       { label: 'Old pods', value: `${r.serving} running` },
       { label: 'Since', value: formatTWTime(r.since) },

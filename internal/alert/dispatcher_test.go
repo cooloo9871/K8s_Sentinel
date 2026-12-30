@@ -85,7 +85,7 @@ func TestTheMessageOfRolloutBlocked(t *testing.T) {
 	for _, want := range []string{
 		"*Rule:* Rollout blocked", "*Policy:* `web-allow`", "*Workload:* Deployment `shop/web`",
 		"*Image:* `registry.example/shop/web:2.4.0` → `registry.example/shop/web:2.5.0`",
-		"*Stopped:* `/bin/date` ×14, `/bin/ash` ×6", "*New pods:* 2 restarting", "*Old pods:* 3 running",
+		"*Killed in new pods:* `/bin/date` ×14, `/bin/ash` ×6", "*New pods:* 2 restarting", "*Old pods:* 3 running",
 	} {
 		if !strings.Contains(got, want) {
 			t.Errorf("the message lacks %q:\n%s", want, got)

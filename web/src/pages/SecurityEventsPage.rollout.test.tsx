@@ -98,7 +98,7 @@ describe('a Rollout blocked event', () => {
       'Workload:Deployment web',
       'Image:registry.example/shop/web:2.4.0 → 2.5.0',
       'Policy:web-allow (Protect)',
-      'Stopped:/bin/date ×14, /bin/ash ×6',
+      'Killed in new pods:/bin/date ×14, /bin/ash ×6',
       'New pods:2 restarting',
       'Old pods:3 running',
       'Since:2026/12/29 14:02:41',
@@ -110,7 +110,7 @@ describe('a Rollout blocked event', () => {
     await open()
     expect(cells()[4]).toBe('1 pod')
     const lines = await detail()
-    expect(lines).toContain('Stopped:/bin/date ×1')
+    expect(lines).toContain('Killed in new pods:/bin/date ×1')
     expect(lines).toContain('New pods:1 restarting')
   })
 

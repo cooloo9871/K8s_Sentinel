@@ -10,6 +10,7 @@ import (
 
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 )
 
 // rolloutScene is a namespace "shop" looked at every quarter of a minute:
@@ -43,11 +44,12 @@ func (s *rolloutScene) pod(workload, version, name string) *corev1.Pod {
 	label := map[string]string{"Deployment": "pod-template-hash", "StatefulSet": "controller-revision-hash", "DaemonSet": "pod-template-generation"}[kind]
 	yes := true
 	pod := &corev1.Pod{
-		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name, Labels: map[string]string{"app": owner},
+		ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name, UID: types.UID(name), Labels: map[string]string{"app": owner},
 			OwnerReferences: []metav1.OwnerReference{{Kind: kind, Name: owner, Controller: &yes}}},
 		Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "app", Image: "registry.example/shop/" + owner + ":" + version}}},
 		Status: corev1.PodStatus{ContainerStatuses: []corev1.ContainerStatus{{Name: "app",
-			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(s.now.Add(-time.Hour))}}}}},
+			State: corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(s.now.Add(-time.Hour))}}}},
+			Conditions: []corev1.PodCondition{{Type: corev1.PodReady, Status: corev1.ConditionTrue, LastTransitionTime: metav1.NewTime(s.now.Add(-time.Hour))}}},
 	}
 	if label != "" {
 		pod.Labels[label] = version
@@ -62,8 +64,25 @@ func (s *rolloutScene) web() {
 	for _, name := range []string{"web-v1-a", "web-v1-b", "web-v1-c"} {
 		s.pod("Deployment/web", "v1", name)
 	}
-	s.pod("Deployment/web", "v2", "web-v2-a")
+	s.fresh("Deployment/web", "v2", "web-v2-a")
 	s.newest["shop/Deployment/web"] = "v2"
+}
+
+// fresh is a pod made and started now.
+func (s *rolloutScene) fresh(workload, version, name string) *corev1.Pod {
+	pod := s.pod(workload, version, name)
+	pod.CreationTimestamp = metav1.NewTime(s.now)
+	s.start(name, "app")
+	return pod
+}
+
+// ready sets whether the pod is ready, from now.
+func (s *rolloutScene) ready(pod string, is bool) {
+	status := corev1.ConditionFalse
+	if is {
+		status = corev1.ConditionTrue
+	}
+	s.pods["shop/"+pod].Status.Conditions = []corev1.PodCondition{{Type: corev1.PodReady, Status: status, LastTransitionTime: metav1.NewTime(s.now)}}
 }
 
 func (s *rolloutScene) status(pod, container string) *corev1.ContainerStatus {
@@ -88,11 +107,13 @@ func (s *rolloutScene) stop(pod, container string, ran time.Duration) {
 	st.State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
 	st.LastTerminationState = corev1.ContainerState{Terminated: &corev1.ContainerStateTerminated{ExitCode: 137,
 		StartedAt: metav1.NewTime(s.now.Add(-ran)), FinishedAt: metav1.NewTime(s.now)}}
+	s.ready(pod, false)
 }
 
 // start is the container running again from now.
 func (s *rolloutScene) start(pod, container string) {
 	s.status(pod, container).State = corev1.ContainerState{Running: &corev1.ContainerStateRunning{StartedAt: metav1.NewTime(s.now)}}
+	s.ready(pod, true)
 }
 
 // kill is a policy killing a program in a container now.
@@ -338,18 +359,19 @@ func TestOneEventForAVersionAndOneForTheNext(t *testing.T) {
 	s.web()
 	s.blocked("web-v2-a", "/bin/date")
 	s.want(s.look(), []string{webBlocked}, "reported")
+	// It starts and is stopped again: the mark, and no second event.
+	s.start("web-v2-a", "app")
+	s.quiet(2, "running for half a minute")
+	s.blocked("web-v2-a", "/bin/date")
+	s.quiet(2, "the version that was reported")
+	s.want(s.marks(), webMark, "the mark still")
+
 	s.start("web-v2-a", "app")
 	s.quiet(6, "running")
 	s.want(s.marks(), nil, "ended")
 
-	// The same version is stopped again: the mark, and no second event.
-	s.blocked("web-v2-a", "/bin/date")
-	s.quiet(2, "the version that was reported")
-	s.want(s.marks(), webMark, "the mark again")
-
 	// The next version is another rollout.
-	s.start("web-v2-a", "app")
-	s.pod("Deployment/web", "v3", "web-v3-a")
+	s.fresh("Deployment/web", "v3", "web-v3-a")
 	s.newest["shop/Deployment/web"] = "v3"
 	// The pod of v2 is still there and has only just started again: its
 	// mark goes when it has run for a minute, or is gone.
@@ -357,7 +379,8 @@ func TestOneEventForAVersionAndOneForTheNext(t *testing.T) {
 	s.want(s.marks(), nil, "v2 is not the rollout any more")
 	// For the same program: what v2 was killed for was not the doing of a
 	// version that served.
-	s.blocked("web-v3-a", "/bin/date")
+	s.fresh("Deployment/web", "v3", "web-v3-b")
+	s.blocked("web-v3-b", "/bin/date")
 	s.want(s.look(), []string{"shop/web-allow blocks Deployment shop/web v3: /bin/date ×1; 1 restarting, 4 running"}, "the next version")
 }
 
@@ -371,7 +394,7 @@ func TestARolloutTakenBackAndMadeAgain(t *testing.T) {
 	delete(s.pods, "shop/web-v2-a")
 	s.newest["shop/Deployment/web"] = "v1"
 	s.quiet(2, "taken back")
-	s.pod("Deployment/web", "v2", "web-v2-b")
+	s.fresh("Deployment/web", "v2", "web-v2-b")
 	s.newest["shop/Deployment/web"] = "v2"
 	s.blocked("web-v2-b", "/bin/date")
 	// What it was killed for the first time is counted with it.
@@ -675,5 +698,153 @@ func TestNewestVersions(t *testing.T) {
 	want := map[string]string{"shop/Deployment/web": "c", "shop/StatefulSet/db": "db-7f", "shop/DaemonSet/agent": "3"}
 	if got := v.newest(); !reflect.DeepEqual(got, want) {
 		t.Errorf("newest = %v, want %v", got, want)
+	}
+}
+
+// An attack looks like a version that does not come up: a policy kills the
+// intruder's program and the container stops. It is a blocked rollout only
+// while a rollout is under way, and only in a pod that has not yet served.
+func TestAnAttackIsNoBlockedRollout(t *testing.T) {
+	attack := func(s *rolloutScene, pod string, ran time.Duration) {
+		s.kill(pod, "app", "web-allow", "/usr/bin/nc")
+		s.stop(pod, "app", ran)
+	}
+	rolledOut := func(t *testing.T) *rolloutScene {
+		s := newRolloutScene(t)
+		for _, name := range []string{"web-v2-a", "web-v2-b"} {
+			s.pod("Deployment/web", "v2", name)
+		}
+		s.newest["shop/Deployment/web"] = "v2"
+		return s
+	}
+	t.Run("rolled out long ago, in a pod that was stopped once already", func(t *testing.T) {
+		s := rolledOut(t)
+		s.quiet(1, "nothing")
+		attack(s, "web-v2-a", time.Hour)
+		s.quiet(1, "a container that served")
+		s.start("web-v2-a", "app")
+		s.quiet(2, "running again")
+		attack(s, "web-v2-a", 30*time.Second)
+		s.quiet(3, "a container that only just started again")
+		s.want(s.marks(), nil, "no mark")
+	})
+	t.Run("a Sentinel that only just started, and pods three minutes old", func(t *testing.T) {
+		s := rolledOut(t)
+		for _, name := range []string{"web-v2-a", "web-v2-b"} {
+			s.pods["shop/"+name].CreationTimestamp = metav1.NewTime(s.now.Add(-3 * time.Minute))
+		}
+		attack(s, "web-v2-a", 3*time.Minute)
+		s.quiet(3, "no rollout is under way")
+		s.want(s.marks(), nil, "no mark")
+	})
+	t.Run("a pod made a moment ago with no rollout under way (scaled up, moved)", func(t *testing.T) {
+		s := rolledOut(t)
+		s.quiet(1, "nothing")
+		s.fresh("Deployment/web", "v2", "web-v2-c")
+		attack(s, "web-v2-c", 2*time.Second)
+		s.quiet(3, "no rollout is under way")
+		s.want(s.marks(), nil, "no mark")
+	})
+	t.Run("a rollout is under way, in a new pod that was ready for a minute", func(t *testing.T) {
+		s := newRolloutScene(t)
+		s.web()
+		s.quiet(5, "the new pod runs")
+		attack(s, "web-v2-a", 75*time.Second)
+		s.quiet(3, "a pod that served")
+		s.start("web-v2-a", "app")
+		s.quiet(1, "running again")
+		attack(s, "web-v2-a", 15*time.Second)
+		s.quiet(3, "a pod that served, stopped again")
+		s.want(s.marks(), nil, "no mark")
+	})
+	t.Run("a version that was blocked and then ran is not new again", func(t *testing.T) {
+		s := newRolloutScene(t)
+		s.web()
+		s.blocked("web-v2-a", "/bin/date")
+		s.want(s.look(), []string{webBlocked}, "reported")
+		s.start("web-v2-a", "app")
+		for _, name := range []string{"web-v1-a", "web-v1-b", "web-v1-c"} {
+			delete(s.pods, "shop/"+name)
+		}
+		s.quiet(6, "rolled out")
+		attack(s, "web-v2-a", 90*time.Second)
+		s.quiet(3, "a version that served")
+		s.want(s.marks(), nil, "no mark")
+	})
+}
+
+// The rollout was seen to start, and the old pods were gone before the next
+// look (no minReadySeconds): it is under way until the new pods have served.
+func TestARolloutWhoseOldPodsWentAtOnce(t *testing.T) {
+	s := newRolloutScene(t)
+	for _, name := range []string{"web-v1-a", "web-v1-b"} {
+		s.pod("Deployment/web", "v1", name)
+	}
+	s.newest["shop/Deployment/web"] = "v1"
+	s.quiet(1, "the old version serves")
+	for _, name := range []string{"web-v1-a", "web-v1-b"} {
+		delete(s.pods, "shop/"+name)
+	}
+	s.fresh("Deployment/web", "v2", "web-v2-a")
+	s.newest["shop/Deployment/web"] = "v2"
+	s.blocked("web-v2-a", "/bin/date")
+	s.want(s.look(), []string{"shop/web-allow blocks Deployment shop/web v2: /bin/date ×1; 1 restarting, 0 running"}, "reported")
+}
+
+// A StatefulSet's pods keep their names over versions: what was killed in the
+// pod of that name before is not what the new one was killed for.
+func TestKillsOfAnEarlierPodOfThatName(t *testing.T) {
+	s := newRolloutScene(t)
+	s.policy("shop", "db-allow", "Protect")
+	for _, name := range []string{"db-0", "db-1"} {
+		s.pod("StatefulSet/db", "r1", name).UID = types.UID(name + "-first")
+	}
+	s.newest["shop/StatefulSet/db"] = "r1"
+	for i := 0; i < 40; i++ {
+		s.kill("db-1", "app", "db-allow", "/usr/bin/pg_old")
+	}
+	s.quiet(1, "the old version, killed in and running")
+	delete(s.pods, "shop/db-1")
+	s.now = s.now.Add(5 * time.Second)
+	s.fresh("StatefulSet/db", "r2", "db-1").UID = "db-1-second"
+	s.newest["shop/StatefulSet/db"] = "r2"
+	s.kill("db-1", "app", "db-allow", "/usr/bin/pg_new")
+	s.stop("db-1", "app", 2*time.Second)
+	s.want(s.look(), []string{"shop/db-allow blocks StatefulSet shop/db r2: /usr/bin/pg_new ×1; 1 restarting, 1 running"}, "only what the new pod was killed for")
+}
+
+// A container that ran out of memory stopped for that, whatever was killed
+// in it shortly before.
+func TestOutOfMemoryIsNotBlocked(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.blocked("web-v2-a", "/bin/date")
+	s.status("web-v2-a", "app").LastTerminationState.Terminated.Reason = "OOMKilled"
+	s.quiet(3, "out of memory")
+	s.want(s.marks(), nil, "no mark")
+}
+
+// A Rollout blocked event that lost its detail counts however old it is: the
+// ten minutes are for kills.
+func TestAnOldEventWithoutDetailIsRecalled(t *testing.T) {
+	store := NewStore(nil, nil, nil, "")
+	store.RecallSecurityEvent(TetragonEvent{Type: EventRolloutBlocked, Function: EventRolloutBlocked, Time: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano),
+		Namespace: "shop", Pod: "Deployment/web", PolicyName: "web-allow"}, 1)
+	store.RecallSecurityEvent(TetragonEvent{Type: "kprobe", Action: "kill", Time: time.Now().UTC().Add(-time.Hour).Format(time.RFC3339Nano),
+		Namespace: "shop", Pod: "web-1", Binary: "/bin/date", PolicyName: "web-allow"}, 1)
+	if len(store.rollouts.said) != 1 || len(store.rollouts.kills) != 0 {
+		t.Errorf("said %v, kills %v", store.rollouts.said, store.rollouts.kills)
+	}
+}
+
+// A rollout that changes the command and not the image names one image.
+func TestTheSameImageIsNamedOnce(t *testing.T) {
+	s := newRolloutScene(t)
+	s.web()
+	s.pods["shop/web-v2-a"].Spec.Containers[0].Image = "registry.example/shop/web:v1"
+	s.blocked("web-v2-a", "/bin/date")
+	events := s.r.look(s.now.Add(15*time.Second), s.snapshot(), []PolicyRecord{s.policies["shop/web-allow"]})
+	if len(events) != 1 || events[0].Rollout.OldImage != "" || events[0].Rollout.NewImage != "registry.example/shop/web:v1" {
+		t.Fatalf("events = %+v", events)
 	}
 }

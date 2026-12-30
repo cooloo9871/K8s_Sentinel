@@ -234,6 +234,8 @@ type PodInfo struct {
 	Node    string
 	Labels  map[string]string
 	Created time.Time
+	// Since when it is ready; zero while it is not.
+	Ready time.Time
 	// The Deployment, StatefulSet, DaemonSet, CronJob or Job it belongs to,
 	// and the pod itself (Kind "Pod") when nothing owns it.
 	Workload Workload
@@ -257,6 +259,8 @@ type PodContainer struct {
 	// The last run of it that ended, from when to when. Not that of an init
 	// container that did what it was for.
 	Began, Ended time.Time
+	// That run ended for want of memory.
+	OOM bool
 }
 
 // podSnapshotTTL is for how long one reading of the pods answers everyone.
@@ -301,6 +305,11 @@ func (snap *podSnapshot) add(pods []corev1.Pod, owners map[string]metav1.OwnerRe
 			Created:   pod.CreationTimestamp.Time,
 			Workload:  Workload{Kind: "Pod", Name: pod.Name},
 		}
+		for _, c := range pod.Status.Conditions {
+			if c.Type == corev1.PodReady && c.Status == corev1.ConditionTrue {
+				info.Ready = c.LastTransitionTime.Time
+			}
+		}
 		if w, ok := workloads[pod.Namespace+"/"+pod.Name]; ok {
 			info.Workload = w
 			info.Version = pod.Labels[versionLabel[w.Kind]]
@@ -328,6 +337,7 @@ func (snap *podSnapshot) add(pods []corev1.Pod, owners map[string]metav1.OwnerRe
 					}
 					if end != nil && !(kind == 0 && end.ExitCode == 0) {
 						c.Began, c.Ended = end.StartedAt.Time, end.FinishedAt.Time
+						c.OOM = end.Reason == "OOMKilled"
 						// One that could not be started at all has no start.
 						if c.Began.Unix() <= 0 {
 							c.Began = c.Ended

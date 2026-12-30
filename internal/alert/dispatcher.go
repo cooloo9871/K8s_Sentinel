@@ -126,7 +126,7 @@ func buildSlackText(p WebhookPayload) string {
 		for i, s := range r.Stopped {
 			stopped[i] = fmt.Sprintf("`%s` ×%d", s.Name, s.Count)
 		}
-		lines = append(lines, "*Stopped:* "+strings.Join(stopped, ", "),
+		lines = append(lines, "*Killed in new pods:* "+strings.Join(stopped, ", "),
 			fmt.Sprintf("*New pods:* %d restarting", r.Restarting), fmt.Sprintf("*Old pods:* %d running", r.Serving))
 		return strings.Join(lines, "\n")
 	}
