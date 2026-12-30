@@ -45,6 +45,10 @@ type PolicyRecord struct {
 	// Whether Tetragon loaded the policy is not known yet: an agent is still
 	// loading it, or has not been asked since it changed.
 	Pending bool `json:"pending,omitempty"`
+	// How many pods it selects now; not said when that could not be read.
+	// See policy_pods.go.
+	Pods      *int         `json:"pods,omitempty"`
+	selection podSelection `json:"-"`
 	// Which object this is, and which version of it: what the agents said of
 	// an earlier one is not said of this one.
 	UID        string `json:"-"`
@@ -146,6 +150,10 @@ type Store struct {
 	workloadMu     sync.Mutex
 	workloadData   map[string]Workload
 	workloadExpiry time.Time
+
+	// Every pod as the Tracing Policies select them: see policy_pods.go.
+	podsRead podsCache
+	podsNow  func() time.Time // the clock, for tests
 
 	// Policy attribution cache (CNP selectors + pod labels), used to name the
 	// policy behind a denial Hubble could not correlate
@@ -871,6 +879,7 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 		if err != nil {
 			return nil, err
 		}
+		r.selection = selectionOf(&item)
 		records = append(records, r)
 	}
 
@@ -883,6 +892,7 @@ func (s *Store) List(ctx context.Context) ([]PolicyRecord, error) {
 		if err != nil {
 			return nil, err
 		}
+		r.selection = selectionOf(&item)
 		records = append(records, r)
 	}
 

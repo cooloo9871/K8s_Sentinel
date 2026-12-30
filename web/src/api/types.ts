@@ -41,6 +41,8 @@ export interface PolicyRecord {
   /** The image an image lock in Protect keeps from starting. */
   imageBlocked?: string
   ownLog?: boolean
+  /** How many pods it selects now. Absent when that could not be read. */
+  pods?: number
   createdBy: string
   createdAt: string
   rawYaml: string

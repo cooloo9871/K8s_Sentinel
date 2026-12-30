@@ -23,6 +23,18 @@ type createPolicyRequest struct {
 
 func listPolicies(store *k8s.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
+		// What a list left open asks for by itself: only the numbers of pods,
+		// which change without anyone changing a policy.
+		if r.URL.Query().Get("only") == "pods" {
+			counts, age, err := store.PodCounts(r.Context())
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to count pods"})
+				return
+			}
+			counts = inScope(scopeOf(r), counts, func(c k8s.PodCount) string { return c.Namespace })
+			writeJSON(w, http.StatusOK, map[string]any{"age": age.Milliseconds(), "counts": counts})
+			return
+		}
 		records, err := store.List(r.Context())
 		if err != nil {
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to list policies"})
@@ -37,6 +49,9 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
 		store.MarkImageBlocked(records)
 		store.MarkOwnLog(records)
+		// After the account's namespaces are picked out: a number is only
+		// worked out for a policy the account may see.
+		store.MarkSelected(r.Context(), records)
 		writeJSON(w, http.StatusOK, records)
 	}
 }

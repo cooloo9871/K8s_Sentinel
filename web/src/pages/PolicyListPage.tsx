@@ -31,6 +31,10 @@ import type { PolicyRecord } from '../api/types'
 // less often, for some five minutes in all.
 const READ_AGAIN = [5, 3, 4, 6, 8, 10, 15, 20, 30, 30, 30, 60, 60].map(s => s * 1000)
 
+const COUNT_AGAIN = 15_000
+
+const rowKey = (p: Pick<PolicyRecord, 'scope' | 'namespace' | 'name'>) => `${p.scope}-${p.namespace ?? ''}-${p.name}`
+
 const MODE_VARIANT: Record<string, 'destructive' | 'secondary' | 'outline'> = {
   Protect: 'destructive',
   Monitoring: 'secondary',
@@ -146,6 +150,41 @@ export function PolicyListPage() {
     }
   }, [])
 
+  // Pods come and go by themselves, so their numbers are read again while
+  // the page is looked at: every quarter of a minute, and at once when it is
+  // come back to. Only the numbers: the server works them out once for
+  // everyone, and the reads of the list itself stay what they are.
+  const shown = useRef(0)
+  useEffect(() => { shown.current = Date.now() }, [policies])
+  useEffect(() => {
+    let counting = false
+    const count = async () => {
+      if (document.hidden || counting) return
+      counting = true
+      const asked = Date.now()
+      try {
+        const { age, counts } = await policyApi.pods()
+        // Counted for the policies as they were before what is on the page
+        // was read: one changed since would get the number of its old selector.
+        if (left.current || asked - age < shown.current) return
+        const now = new Map(counts.map(c => [rowKey(c), c.pods]))
+        setPolicies(prev => prev.some(p => now.has(rowKey(p)) && now.get(rowKey(p)) !== p.pods)
+          ? prev.map(p => now.has(rowKey(p)) ? { ...p, pods: now.get(rowKey(p)) } : p)
+          : prev)
+      } catch { /* the numbers stay as they are */ } finally {
+        counting = false
+      }
+    }
+    const timer = setInterval(count, COUNT_AGAIN)
+    document.addEventListener('visibilitychange', count)
+    window.addEventListener('focus', count)
+    return () => {
+      clearInterval(timer)
+      document.removeEventListener('visibilitychange', count)
+      window.removeEventListener('focus', count)
+    }
+  }, [])
+
   const enforcing = policies.filter(p => p.mode !== 'Monitoring').length
 
   const handleStopEnforcing = async () => {
@@ -251,6 +290,7 @@ export function PolicyListPage() {
                   <TableHead>Scope</TableHead>
                   <TableHead>Mode</TableHead>
                   <TableHead>Namespace</TableHead>
+                  <TableHead className="text-right">Pods</TableHead>
                   <TableHead>Created By</TableHead>
                   <TableHead>Created Time</TableHead>
                   <TableHead className="text-right">Actions</TableHead>
@@ -259,14 +299,14 @@ export function PolicyListPage() {
               <TableBody>
                 {filtered.length === 0 ? (
                   <TableRow>
-                    <TableCell colSpan={6} className="py-10 text-center text-muted-foreground">
+                    <TableCell colSpan={8} className="py-10 text-center text-muted-foreground">
                       No policies found
                     </TableCell>
                   </TableRow>
                 ) : (
                   filtered.map((p) => (
                     <TableRow key={`${p.scope}-${p.namespace ?? ''}-${p.name}`}>
-                      <TableCell className="w-full max-w-0 min-w-56 font-medium">
+                      <TableCell className="w-full max-w-0 min-w-38 font-medium">
                         <div className="flex items-center gap-2">
                           <span className="truncate" title={p.name}>{p.name}</span>
                           {p.inactive && (
@@ -317,6 +357,9 @@ export function PolicyListPage() {
                       </TableCell>
                       <TableCell className="text-muted-foreground">
                         {p.namespace ?? '-'}
+                      </TableCell>
+                      <TableCell className={`text-right tabular-nums ${p.pods === 0 ? 'text-muted-foreground' : ''}`}>
+                        {p.pods}
                       </TableCell>
                       <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
                       <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
