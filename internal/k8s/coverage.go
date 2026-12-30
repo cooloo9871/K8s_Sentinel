@@ -104,9 +104,9 @@ type LostDetail struct {
 	// The policy is not in the cluster any more, and nobody deleted it in
 	// Sentinel.
 	PolicyGone bool `json:"policyGone,omitempty"`
-	// A policy that lost several workloads at once says so in one event: how
-	// many, and which (the first lostListed). The event's pod is then
-	// "N workloads", and its namespace theirs when they share one.
+	// A policy that lost several workloads of one namespace at once says so
+	// in one event: how many, and which (the first lostListed). The event's
+	// pod is then "N workloads".
 	Count     int            `json:"count,omitempty"`
 	Workloads []LostWorkload `json:"workloads,omitempty"`
 	// "namespace/Kind/name" of those somebody dismissed since.
@@ -149,7 +149,10 @@ type covOfPolicy struct {
 	// cluster, the pods (UID) it selected at the last look with those it lost
 	// since, since when it is for every pod of a workload it selected in
 	// part, and which object Sentinel last wrote it as, at which generation.
-	seen  map[string]time.Time
+	seen map[string]time.Time
+	// When a loss of a workload began that was found at a start without
+	// memory: when its present version was made.
+	from  map[string]time.Time
 	whole map[string]time.Time
 	gone  time.Time
 	sel   map[string]struct{}
@@ -501,7 +504,8 @@ type covReport struct {
 
 // look is one look at the cluster: what each policy selects is remembered,
 // and what it selected and no longer does is a loss. It returns the events
-// of the losses that are reported now, one for each policy. exists says of a
+// of the losses that are reported now, one for each policy and namespace.
+// exists says of a
 // workload with no pod whether it is there, and whether that could be told.
 func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord, exists func(workload string) (found, known bool)) []TetragonEvent {
 	c.mu.Lock()
@@ -535,7 +539,7 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			continue
 		}
 		if reports := c.lookAt(now, snap, r, p, nodeLabels, exists, &asked); len(reports) > 0 {
-			events = append(events, lostEvent(now, r, reports))
+			events = append(events, lostEvents(now, r, reports)...)
 		}
 	}
 	if !stale {
@@ -582,9 +586,10 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			for _, r := range at {
 				reports = append(reports, *r)
 			}
-			e := lostEvent(now, &PolicyRecord{Namespace: namespace, Name: name, Mode: p.Mode}, reports)
-			e.Lost.PolicyGone = true
-			events = append(events, e)
+			for _, e := range lostEvents(now, &PolicyRecord{Namespace: namespace, Name: name, Mode: p.Mode}, reports) {
+				e.Lost.PolicyGone = true
+				events = append(events, e)
+			}
 		}
 		c.drop(key)
 	}
@@ -593,7 +598,10 @@ func (c *coverage) look(now time.Time, snap *podSnapshot, records []PolicyRecord
 			delete(c.looked, w)
 		}
 	}
-	sort.Slice(events, func(i, j int) bool { return events[i].Pod+events[i].PolicyName < events[j].Pod+events[j].PolicyName })
+	sort.Slice(events, func(i, j int) bool {
+		a, b := &events[i], &events[j]
+		return a.Namespace+"/"+a.Pod+a.PolicyName < b.Namespace+"/"+b.Pod+b.PolicyName
+	})
 	return events
 }
 
@@ -709,6 +717,7 @@ func (c *coverage) lookAt(now time.Time, snap *podSnapshot, r *PolicyRecord, p *
 		switch since, seen := p.seen[w]; {
 		case lost == 0:
 			delete(p.seen, w)
+			delete(p.from, w)
 			if loss != nil {
 				delete(p.Lost, w)
 				c.dirty = true
@@ -727,6 +736,9 @@ func (c *coverage) lookAt(now time.Time, snap *podSnapshot, r *PolicyRecord, p *
 			}
 		case now.Sub(since) >= lossAfter:
 			delete(p.seen, w)
+			if from, ok := p.from[w]; ok {
+				since = from
+			}
 			if p.Lost == nil {
 				p.Lost = map[string]*covLoss{}
 			}
@@ -803,8 +815,24 @@ var controllerLabels = map[string]bool{
 	"controller-uid": true, "job-name": true,
 }
 
-// lostEvent is the security event of what one policy lost at one look: a
-// workload, or several.
+// lostEvents is the security events of what one policy lost at one look: one
+// for each namespace, so that whoever is told of a namespace, an alert rule
+// or an account, is told of this and of nothing of another.
+func lostEvents(now time.Time, r *PolicyRecord, reports []covReport) []TetragonEvent {
+	by := map[string][]covReport{}
+	for _, report := range reports {
+		namespace, _, _ := splitWorkloadKey(report.workload)
+		by[namespace] = append(by[namespace], report)
+	}
+	events := make([]TetragonEvent, 0, len(by))
+	for _, of := range by {
+		events = append(events, lostEvent(now, r, of))
+	}
+	return events
+}
+
+// lostEvent is the security event of what one policy lost in one namespace:
+// a workload, or several.
 func lostEvent(now time.Time, r *PolicyRecord, reports []covReport) TetragonEvent {
 	sort.Slice(reports, func(i, j int) bool { return reports[i].workload < reports[j].workload })
 	d := &LostDetail{PolicyNamespace: r.Namespace, Mode: r.Mode, Selector: r.selection.String()}
@@ -823,12 +851,7 @@ func lostEvent(now time.Time, r *PolicyRecord, reports []covReport) TetragonEven
 		if report.since.Before(since) {
 			since = report.since
 		}
-		switch {
-		case i == 0:
-			e.Namespace = namespace
-		case e.Namespace != namespace:
-			e.Namespace = ""
-		}
+		e.Namespace = namespace
 		if len(reports) == 1 {
 			d.Kind, d.Name, e.Pod = kind, name, kind+"/"+name
 		} else if i < lostListed {
@@ -1084,8 +1107,10 @@ func (s *Store) lookAtCoverage(ctx context.Context) {
 	c.mu.Unlock()
 	if fresh {
 		// No memory: a Deployment whose version before this one a policy
-		// was for is remembered for it. Its pods of now are then looked at
-		// like any others.
+		// was for is remembered for it, when the policy is older than the
+		// present version: one made since never selected the Deployment. Its
+		// pods of now are then looked at like any others, and what they lost
+		// they lost when the present version was made.
 		before, err := s.versionsBefore(ctx)
 		if err != nil {
 			return
@@ -1094,10 +1119,14 @@ func (s *Store) lookAtCoverage(ctx context.Context) {
 		for i := range records {
 			r := &records[i]
 			p := c.policy(covKey(r.Namespace, r.Name))
-			for w, pod := range before {
-				if r.selection.covers(pod, nil) {
-					c.remember(p, w)
+			for w, v := range before {
+				if r.CreatedAt > v.made.UTC().Format("2006-01-02T15:04:05Z") || !r.selection.covers(v.pod, nil) || !c.remember(p, w) {
+					continue
 				}
+				if p.from == nil {
+					p.from = map[string]time.Time{}
+				}
+				p.from[w] = v.made
 			}
 		}
 		c.fresh = false
@@ -1111,13 +1140,21 @@ func (s *Store) lookAtCoverage(ctx context.Context) {
 	}
 }
 
-// versionsBefore is, for each Deployment that has had more than one version,
-// a pod as the version before the present one made them: its labels and the
-// names of its containers.
-func (s *Store) versionsBefore(ctx context.Context) (map[string]*PodInfo, error) {
+// versionBefore is a pod as the version before the present one of a
+// Deployment made them, its labels and the names of its containers, and when
+// the present version was made.
+type versionBefore struct {
+	pod  *PodInfo
+	made time.Time
+}
+
+// versionsBefore is that for each Deployment that has had more than one
+// version.
+func (s *Store) versionsBefore(ctx context.Context) (map[string]versionBefore, error) {
 	type version struct {
 		revision int
 		pod      *PodInfo
+		made     time.Time
 	}
 	last := map[string][2]version{} // the present one, and the one before
 	err := eachListed(ctx, s.typed.AppsV1().RESTClient(), "replicasets", func(rs *appsv1.ReplicaSet) {
@@ -1138,7 +1175,7 @@ func (s *Store) versionsBefore(ctx context.Context) (map[string]*PodInfo, error)
 		}
 		key := workloadKey(rs.Namespace, Workload{Kind: "Deployment", Name: ref.Name})
 		two := last[key]
-		switch v := (version{revision, pod}); {
+		switch v := (version{revision, pod, rs.CreationTimestamp.Time}); {
 		case two[0].pod == nil || revision > two[0].revision:
 			two[0], two[1] = v, two[0]
 		case two[1].pod == nil || revision > two[1].revision:
@@ -1149,10 +1186,10 @@ func (s *Store) versionsBefore(ctx context.Context) (map[string]*PodInfo, error)
 	if err != nil {
 		return nil, err
 	}
-	out := map[string]*PodInfo{}
+	out := map[string]versionBefore{}
 	for key, two := range last {
 		if two[1].pod != nil {
-			out[key] = two[1].pod
+			out[key] = versionBefore{two[1].pod, two[0].made}
 		}
 	}
 	return out, nil

@@ -14,6 +14,7 @@ import (
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 )
 
 // lostScene is a cluster looked at every quarter of a minute: its pods, its
@@ -495,7 +496,7 @@ func TestProtectionLostByADeletedPolicy(t *testing.T) {
 	s.quiet(2, "deleted outside, not yet half a minute")
 	got := s.look()
 	want(t, "deleted outside", got,
-		`critical /all-web: 2 workloads in "" 4 of 4: StatefulSet data/db 1 of 1, Deployment shop/web 3 of 3`,
+		`critical /all-web: StatefulSet data/db 1 of 1`, `critical /all-web: Deployment shop/web 3 of 3`,
 		"warning shop/web-log: Deployment shop/web 3 of 3")
 	s.quiet(5, "reported once")
 	if len(s.c.policies) != 0 {
@@ -764,8 +765,10 @@ func TestAFirstStartFindsTheVersionBefore(t *testing.T) {
 	yes := true
 	rs := func(name, deployment, revision string, labels map[string]string, containers ...string) *appsv1.ReplicaSet {
 		r := &appsv1.ReplicaSet{ObjectMeta: metav1.ObjectMeta{Namespace: "shop", Name: name,
-			Annotations:     map[string]string{"deployment.kubernetes.io/revision": revision},
-			OwnerReferences: []metav1.OwnerReference{{Kind: "Deployment", Name: deployment, Controller: &yes}}}}
+			Annotations: map[string]string{"deployment.kubernetes.io/revision": revision},
+			// Each version an hour after the one before, the first at 01:00.
+			CreationTimestamp: metav1.NewTime(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC).Add(time.Duration(revision[0]-'0') * time.Hour)),
+			OwnerReferences:   []metav1.OwnerReference{{Kind: "Deployment", Name: deployment, Controller: &yes}}}}
 		r.Spec.Template.Labels = labels
 		for _, c := range containers {
 			r.Spec.Template.Spec.Containers = append(r.Spec.Template.Spec.Containers, corev1.Container{Name: c})
@@ -776,9 +779,18 @@ func TestAFirstStartFindsTheVersionBefore(t *testing.T) {
 		pod.OwnerReferences = []metav1.OwnerReference{{Kind: "ReplicaSet", Name: replicaSet, Controller: &yes}}
 		return &pod
 	}
+	made := func(policy *unstructured.Unstructured, hour float64) *unstructured.Unstructured {
+		policy.SetCreationTimestamp(metav1.NewTime(time.Date(2026, 12, 30, 0, 0, 0, 0, time.UTC).Add(time.Duration(hour * float64(time.Hour)))))
+		return policy
+	}
 	s, stub := covStore(t, nil,
 		covPolicy("shop", "web-allow", map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"tier": "web"}}}),
-		covPolicy("shop", "named", map[string]any{"containerSelector": map[string]any{"matchExpressions": []any{map[string]any{"key": "name", "operator": "In", "values": []any{"app"}}}}}))
+		covPolicy("shop", "named", map[string]any{"containerSelector": map[string]any{"matchExpressions": []any{map[string]any{"key": "name", "operator": "In", "values": []any{"app"}}}}}),
+		// Made at 09:00, long after web went from tier=web to tier=frontend
+		// at 03:00: it never selected web.
+		made(covPolicy("shop", "late-web", map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"tier": "web"}}}), 9),
+		// Made at 02:30, while web's version before ran: it did.
+		made(covPolicy("shop", "early-web", map[string]any{"podSelector": map[string]any{"matchLabels": map[string]any{"tier": "web"}}}), 2.5))
 	stub.add("replicasets",
 		// web: the version before carried tier=web, the present one does not.
 		rs("web-1", "web", "1", map[string]string{"tier": "web"}, "app"),
@@ -812,11 +824,12 @@ func TestAFirstStartFindsTheVersionBefore(t *testing.T) {
 			if !ok {
 				break
 			}
-			got = append(got, fmt.Sprintf("look %d: %s: %s %s", i+1, e.PolicyName, e.Lost.Kind, e.Lost.Name))
+			got = append(got, fmt.Sprintf("look %d: %s: %s %s since %s", i+1, e.PolicyName, e.Lost.Kind, e.Lost.Name, e.Lost.Since[11:16]))
 		}
 	}
 	// The named policy was for web's app container before and still is.
-	want(t, "found at a first start", got, "look 3: named: Deployment api", "look 3: web-allow: Deployment web")
+	// Since the present version was made, not since Sentinel started.
+	want(t, "found at a first start", got, "look 3: named: Deployment api since 08:00", "look 3: early-web: Deployment web since 03:00", "look 3: web-allow: Deployment web since 03:00")
 	if n := stub.reads["replicasets"]; n > 7 {
 		t.Errorf("the ReplicaSets were read %d times in six looks: once whole at the start, and once with each reading of the pods", n)
 	}

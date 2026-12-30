@@ -244,9 +244,10 @@ func TestWhatAPolicyNoLongerSelectsIsListed(t *testing.T) {
 	s.relabel("team-a", "web-v2")
 	s.relabel("team-b", "web-v2")
 	s.look(3)
-	// The policy of the cluster lost both at once, and says so in one event.
+	// The policy of the cluster lost both at once: one event in each
+	// namespace.
 	sameStrings(t, "reported", s.reported(), []string{
-		"every-web:  2 workloads", "web-allow: team-a StatefulSet/web", "web-allow: team-b StatefulSet/web",
+		"every-web: team-a StatefulSet/web", "every-web: team-b StatefulSet/web", "web-allow: team-a StatefulSet/web", "web-allow: team-b StatefulSet/web",
 	})
 	sameStrings(t, "the whole cluster", s.standing(s.whole), []string{
 		"/every-web: StatefulSet team-a/web 2 of 2", "/every-web: StatefulSet team-b/web 2 of 2",
@@ -467,41 +468,4 @@ func TestAPolicyDeletedInSentinelIsNotALoss(t *testing.T) {
 	}
 	s.look(4)
 	sameStrings(t, "reported", s.reported(), []string{"web-allow: team-b StatefulSet/web"})
-}
-
-// An event of several workloads a policy lost at once is shown to an account
-// limited to some namespaces with the workloads of those, and not at all when
-// none is.
-func TestAnEventOfSeveralWorkloadsIsShownByNamespace(t *testing.T) {
-	e := security.Event{Namespace: "", Pod: "3 workloads", PolicyName: "all", Lost: &k8s.LostDetail{
-		Mode: "Protect", NotSelected: 5, Of: 6, Count: 3, Since: "2026-12-30T10:00:00Z",
-		Workloads: []k8s.LostWorkload{
-			{Kind: "Deployment", Name: "api", Namespace: "team-a", NotSelected: 1, Of: 2},
-			{Kind: "Deployment", Name: "web", Namespace: "team-a", NotSelected: 2, Of: 2},
-			{Kind: "StatefulSet", Name: "db", Namespace: "team-b", NotSelected: 2, Of: 2},
-		},
-		Dismissed: []string{"team-a/Deployment/api", "team-b/StatefulSet/db"},
-	}}
-	if got, ok := eventFor(nil, e); !ok || !reflect.DeepEqual(got, e) {
-		t.Errorf("the whole cluster: %+v %v", got, ok)
-	}
-	got, ok := eventFor(scope{"team-a", "team-c"}, e)
-	if !ok || got.Namespace != "team-a" || got.Pod != "2 workloads" || got.Lost.Count != 2 || len(got.Lost.Workloads) != 2 ||
-		got.Lost.NotSelected != 3 || got.Lost.Of != 4 || !reflect.DeepEqual(got.Lost.Dismissed, []string{"team-a/Deployment/api"}) {
-		t.Errorf("team-a: %+v %+v %v", got, got.Lost, ok)
-	}
-	got, ok = eventFor(scope{"team-b"}, e)
-	if !ok || got.Namespace != "team-b" || got.Pod != "StatefulSet/db" || got.Lost.Count != 0 || got.Lost.Workloads != nil ||
-		got.Lost.Kind != "StatefulSet" || got.Lost.Name != "db" || got.Lost.NotSelected != 2 || got.Lost.Of != 2 {
-		t.Errorf("team-b: %+v %+v %v", got, got.Lost, ok)
-	}
-	if _, ok := eventFor(scope{"team-c"}, e); ok {
-		t.Error("shown to an account of another namespace")
-	}
-	if e.Lost.Count != 3 || len(e.Lost.Workloads) != 3 || e.Pod != "3 workloads" {
-		t.Errorf("the stored event was changed: %+v", e.Lost)
-	}
-	if got := eventsFor(scope{"team-b"}, []security.Event{e, {Namespace: "team-a", Pod: "web-0"}, {Namespace: "team-b", Pod: "web-1"}}); len(got) != 2 || got[1].Pod != "web-1" {
-		t.Errorf("a list: %+v", got)
-	}
 }

@@ -239,21 +239,21 @@ describe('a Protection lost event', () => {
     expect(server.reads).toBe(0)
   })
 
-  // A policy that lost several workloads at once says so in one event.
+  // A policy that lost several workloads of a namespace at once says so in one event.
   describe('of several workloads', () => {
     const several = () => lost({
-      id: 'lost-many', namespace: '', pod: '3 workloads', policyName: 'every-web',
+      id: 'lost-many', namespace: 'shop', pod: '3 workloads', policyName: 'every-web',
       lost: {
         policyNamespace: '', mode: 'Protect', notSelected: 5, of: 6, selector: 'tier=web', since, count: 3,
         workloads: [
-          { kind: 'StatefulSet', name: 'db', namespace: 'data', notSelected: 2, of: 2, since },
+          { kind: 'StatefulSet', name: 'db', namespace: 'shop', notSelected: 2, of: 2, since },
           { kind: 'Deployment', name: 'api', namespace: 'shop', notSelected: 1, of: 2, since },
           { kind: 'Deployment', name: 'web', namespace: 'shop', notSelected: 2, of: 2, since },
         ],
       },
     })
     const all = () => [
-      standing({ policy: 'every-web', policyNamespace: '', kind: 'StatefulSet', name: 'db', namespace: 'data', notSelected: 2, of: 2 }),
+      standing({ policy: 'every-web', policyNamespace: '', kind: 'StatefulSet', name: 'db', notSelected: 2, of: 2 }),
       standing({ policy: 'every-web', policyNamespace: '', name: 'api', notSelected: 2, of: 2 }),
       standing({ policy: 'every-web', policyNamespace: '', name: 'web', notSelected: 2, of: 2 }),
     ]
@@ -263,12 +263,13 @@ describe('a Protection lost event', () => {
       server.standing = all()
       await open()
       const row = cells()
-      expect(row[2]).toBe('Protection lost3 workloads')
-      expect(row[3]).toBe('—')
-      expect(row[4]).toBe('6 pods')
+      // The count stands where there is room for it, whole.
+      expect(row[2]).toBe('Protection lost')
+      expect(row[3]).toBe('shop')
+      expect(row[4]).toBe('3 workloads, 6 pods')
       expect(row[5]).toBe('every-web')
       expect(await detail()).toEqual([
-        'Workloads:StatefulSet data/db, 2 pods\nDeployment shop/api, 2 pods\nDeployment shop/web, 2 pods',
+        'Workloads:StatefulSet shop/db, 2 pods\nDeployment shop/api, 2 pods\nDeployment shop/web, 2 pods',
         'Policy:every-web (Protect)',
         'Selector:tier=web',
         'Since:2026/12/29 14:02:41',
@@ -281,8 +282,8 @@ describe('a Protection lost event', () => {
       server.events = [e]
       server.standing = []
       await open()
-      expect(cells()[4]).toBe('5 of 6 pods')
-      expect((await detail())[0]).toBe('Workloads:StatefulSet data/db, 2 pods\nDeployment shop/api, 1 of 2 pods\nDeployment shop/web, 2 pods\nand 147 more')
+      expect(cells()[4]).toBe('150 workloads, 5 of 6 pods')
+      expect((await detail())[0]).toBe('Workloads:StatefulSet shop/db, 2 pods\nDeployment shop/api, 1 of 2 pods\nDeployment shop/web, 2 pods\nand 147 more')
       expect(screen.queryByRole('button', { name: 'Dismiss' })).toBeNull()
     })
 
@@ -295,7 +296,7 @@ describe('a Protection lost event', () => {
       fireEvent.click(screen.getByRole('button', { name: 'Dismiss' }))
       await pass(0)
       expect((server.dismissed as ProtectionLost[]).map(d => `${d.policy} ${d.kind} ${d.namespace}/${d.name}`)).toEqual([
-        'every-web Deployment shop/api', 'every-web Deployment shop/web',
+        'every-web StatefulSet shop/db', 'every-web Deployment shop/api', 'every-web Deployment shop/web',
       ])
       expect(toast.success).toHaveBeenCalledWith('Warning dismissed')
     })

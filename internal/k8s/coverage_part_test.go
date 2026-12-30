@@ -162,7 +162,8 @@ func TestAPolicyForPartOfAWorkloadLosesWhatItSelected(t *testing.T) {
 	s.policy("", "pool-a", "Protect", `{"nodeSelector":{"matchLabels":{"pool":"c"}}}`)
 	s.quiet(2, "not yet half a minute")
 	want(t, "kept to another node", s.look(),
-		`critical /pool-a: 3 workloads in "" 3 of 6: StatefulSet data/db 1 of 2, Deployment shop/web 1 of 3, Deployment shop/web-canary 1 of 1`)
+		`critical /pool-a: StatefulSet data/db 1 of 2`,
+		`critical /pool-a: 2 workloads in "shop" 2 of 4: Deployment shop/web 1 of 3, Deployment shop/web-canary 1 of 1`)
 }
 
 // A rollout that hangs, its new pod stopping again and again beside the old
@@ -290,12 +291,12 @@ func TestALossAfterDismissIsReportedOnceSelectedAgain(t *testing.T) {
 }
 
 // A policy that loses many workloads at once, changed or deleted from
-// outside, says so in one event: they are counted, and the first hundred
-// named.
+// outside, says so in one event for each namespace: they are counted, and
+// the first hundred named.
 func TestOneEventForAPolicyThatLosesManyWorkloads(t *testing.T) {
 	for _, how := range []string{"changed", "deleted"} {
 		s := newLostScene(t)
-		for i := 0; i < 150; i++ {
+		for i := 0; i < 450; i++ {
 			s.pod(fmt.Sprintf("team-%d", i%3), fmt.Sprintf("Deployment/app-%03d", i), fmt.Sprintf("app-%03d-a-1", i), "tier=web")
 		}
 		s.policy("", "all", "Protect", `{"podSelector":{"matchLabels":{"tier":"web"}}}`)
@@ -311,17 +312,23 @@ func TestOneEventForAPolicyThatLosesManyWorkloads(t *testing.T) {
 		for _, r := range s.policies {
 			records = append(records, r)
 		}
+		// One event for each namespace: who is told of one namespace, an
+		// alert rule or an account, is told of it and of no other.
 		events := s.c.look(s.now, s.snapshot(), records, nil)
-		if len(events) != 1 {
-			t.Fatalf("%s: %d events, want one", how, len(events))
+		if len(events) != 3 {
+			t.Fatalf("%s: %d events, want one for each of the three namespaces", how, len(events))
 		}
-		e := events[0]
-		if e.Pod != "150 workloads" || e.Namespace != "" || e.Lost.Count != 150 || len(e.Lost.Workloads) != 100 || e.Lost.NotSelected != 150 || e.Lost.Of != 150 ||
-			e.Lost.PolicyGone != (how == "deleted") || e.Severity() != "critical" || !e.IsSecurityEvent() {
-			t.Errorf("%s: %+v %+v", how, e, *e.Lost)
-		}
-		if w := e.Lost.Workloads[0]; w.Kind != "Deployment" || w.Name != "app-000" || w.Namespace != "team-0" || w.NotSelected != 1 || w.Of != 1 {
-			t.Errorf("%s: the first of them: %+v", how, w)
+		for i, e := range events {
+			namespace := fmt.Sprintf("team-%d", i)
+			if e.Pod != "150 workloads" || e.Namespace != namespace || e.Lost.Count != 150 || len(e.Lost.Workloads) != 100 || e.Lost.NotSelected != 150 || e.Lost.Of != 150 ||
+				e.Lost.PolicyGone != (how == "deleted") || e.Severity() != "critical" || !e.IsSecurityEvent() {
+				t.Errorf("%s: %+v %+v", how, e, *e.Lost)
+			}
+			for _, w := range e.Lost.Workloads {
+				if w.Namespace != namespace || w.Kind != "Deployment" || w.NotSelected != 1 || w.Of != 1 {
+					t.Errorf("%s: in the event of %s: %+v", how, namespace, w)
+				}
+			}
 		}
 		s.quiet(8, "reported once")
 	}

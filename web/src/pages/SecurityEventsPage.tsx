@@ -510,7 +510,8 @@ export function SecurityEventsPage() {
                   const key = eventKey(e)
                   if (isLost(e)) {
                     const losses = lossesOf(e, standing)
-                    const name = e.lost?.count ? `${e.lost.count} workloads` : workloadOf(e).name
+                    // Several: the count stands with the pods, where it is not cut.
+                    const name = e.lost?.count ? '' : workloadOf(e).name
                     return (
                       <React.Fragment key={key}>
                         <TableRow
@@ -528,11 +529,11 @@ export function SecurityEventsPage() {
                           <TableCell className="overflow-hidden">
                             <div className="flex items-center gap-1.5 min-w-0">
                               <RuleTypeBadge fn={e.function ?? ''} />
-                              <span className="font-mono text-sm font-medium truncate" title={name}>{name}</span>
+                              {name && <span className="font-mono text-sm font-medium truncate" title={name}>{name}</span>}
                             </div>
                           </TableCell>
                           <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
-                          <TableCell className="text-sm">{podsOf(e, losses)}</TableCell>
+                          <TableCell className="text-sm">{e.lost?.count ? `${e.lost.count} workloads, ` : ''}{podsOf(e, losses)}</TableCell>
                           <TableCell className="max-w-[180px]">
                             {e.policyName
                               ? <Badge variant="outline" className="font-mono text-xs max-w-full truncate block" title={e.policyName}>{e.policyName}</Badge>
