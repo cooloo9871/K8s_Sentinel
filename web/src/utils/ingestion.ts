@@ -85,6 +85,15 @@ export interface AuditSource {
   state?: string
 }
 
+// Whether the audit log is not arriving, as Event Sources says it: a forwarder
+// that is silent or, without forwarders, an API server whose posts are refused,
+// have stopped or never came. Nothing known about it is not a no.
+export function auditLogMissing(audit: AuditSource[]): boolean {
+  const forwarders = audit.filter(a => !a.state)
+  if (forwarders.length > 0) return forwarders.some(a => !a.connected)
+  return ['refused', 'stopped', 'none'].includes(audit.find(a => a.state)?.state ?? '')
+}
+
 // How many of the cluster's event sources are delivering, each kind counted
 // once: Tetragon (every node's agent), the flow stream, the audit log, the
 // vulnerability scanner. Tetragon and the audit log are always counted. The
