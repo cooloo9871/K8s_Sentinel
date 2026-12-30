@@ -48,6 +48,10 @@ func ParsePattern(text string) (Pattern, error) {
 		if !slash {
 			return Pattern{under: true, name: first}, nil
 		}
+		// Docker Hub's own images are in its library, named or not.
+		if first == "docker.io" && !under && !strings.Contains(rest, "/") {
+			rest = "library/" + rest
+		}
 		return Pattern{under: under, name: first + "/" + rest}, nil
 	case host:
 		// A runtime would read this as an image of Docker Hub's library,

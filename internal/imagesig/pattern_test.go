@@ -27,7 +27,7 @@ func TestWhatAnImagePatternMayBe(t *testing.T) {
 		"https://registry.example.com/app", "https://x y", "registry.example.com//app", "registry.example.com/app/",
 		"/app", "registry.example.com/../app", "TWFuIGlzIGRpc3Rpbmd1aXNoZWQsIG5vdCBvbmx5IGJ5IGhpcyByZWFzb24sIGJ1dCBieSB0aGlzIHNpbmd1bGFyIHBhc3Npb24=",
 		// A host alone would be read as an image of Docker Hub.
-		"registry.example.com", "registry.example.com:5000",
+		"registry.example.com", "registry.example.com:5000", "localhost",
 		strings.Repeat("a/", 300) + "a",
 	} {
 		if _, err := ParsePattern(bad); err == nil {
@@ -64,6 +64,9 @@ func TestWhichImagesAPatternNames(t *testing.T) {
 			[]string{"nginx", "nginx:1.27", "library/nginx", "docker.io/library/nginx", "index.docker.io/library/nginx:1.27", "docker.io/nginx"},
 			[]string{"bitnami/nginx", "registry.example.com/nginx", "registry.example.com/library/nginx", "nginx2"}},
 		{"docker.io/library/nginx", []string{"nginx", "docker.io/library/nginx:1"}, []string{"docker.io/bitnami/nginx"}},
+		{"docker.io/nginx", []string{"nginx", "docker.io/nginx:1", "docker.io/library/nginx"}, []string{"docker.io/bitnami/nginx"}},
+		{"index.docker.io/nginx", []string{"nginx"}, nil},
+		{"docker.io/nginx/*", []string{"nginx/unit"}, []string{"nginx"}},
 		{"index.docker.io/library/nginx", []string{"nginx"}, nil},
 		{"bitnami/*", []string{"bitnami/nginx", "docker.io/bitnami/redis:7"}, []string{"nginx", "registry.example.com/bitnami/nginx", "bitnami2/nginx"}},
 		{"docker.io/*", []string{"nginx", "bitnami/nginx"}, []string{"registry.example.com/nginx", "ghcr.io/a/b"}},
@@ -96,6 +99,11 @@ func TestTheResourceKindHoldsTheSameSyntax(t *testing.T) {
 	}
 	if !strings.Contains(string(manifest), "pattern: '"+PatternSyntax+"'") {
 		t.Errorf("deploy/sentinel.yaml does not hold the pattern %s", PatternSyntax)
+	}
+	// A host alone is refused there as here, "localhost" too, which has no
+	// dot to know it by.
+	if !strings.Contains(string(manifest), `rule: "self == '*' || self.contains('/') || (!self.contains('.') && self != 'localhost')"`) {
+		t.Error("deploy/sentinel.yaml does not refuse a host alone as ParsePattern does")
 	}
 }
 
