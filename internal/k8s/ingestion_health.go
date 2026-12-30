@@ -445,6 +445,19 @@ func (h *IngestionHealth) MarkTetragonError(node string, err error) {
 	markError(h.tetragonSource(node), err, h.now())
 }
 
+// MarkTetragonClosed records that the node's stream was closed here, with its
+// agent's pod gone: not connected, and not a failure of anything.
+func (h *IngestionHealth) MarkTetragonClosed(node string) {
+	if h == nil {
+		return
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if s := h.tetragon[node]; s != nil {
+		s.connected = false
+	}
+}
+
 func (h *IngestionHealth) MarkTetragonEvent(node string) {
 	if h == nil {
 		return

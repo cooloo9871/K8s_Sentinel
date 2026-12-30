@@ -2,6 +2,7 @@ import axios from 'axios'
 import { basePath, proxyHeaders, withBase } from '../utils/base'
 import type { PolicyRecord, CreatePolicyPayload, PolicyFormInput } from './types'
 import type { DeliveryStatus } from '../components/DeliveryBadge'
+import type { Unrecorded } from '../utils/unrecorded'
 
 const api = axios.create({ baseURL: withBase('/api'), withCredentials: true })
 
@@ -542,6 +543,12 @@ export interface LostEvents {
   requests?: number
   since?: string
   lastAt?: string
+}
+
+// When no stream was open to a node's Tetragon agent, the latest first.
+export const unrecordedApi = {
+  list: (): Promise<Unrecorded[]> =>
+    api.get('/security-events/unrecorded').then((r) => r.data),
 }
 
 export const lostEventsApi = {
