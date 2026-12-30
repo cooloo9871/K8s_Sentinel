@@ -2699,7 +2699,7 @@ export function VAPPage() {
                     ) : policyRows.map(p => p.signed ? (
                       // Stored and shown; it has no failure policy because it refuses nothing.
                       <TableRow key={SIGNED + p.name}>
-                        <TableCell className="font-medium">
+                        <TableCell className="font-medium whitespace-normal">
                           {p.name}
                           {p.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
                           <Badge variant="outline" className="ml-2 text-[10px]">Not enforced</Badge>

@@ -158,12 +158,12 @@ export function SignedImagesPage() {
               <Table>
                 <TableHeader>
                   <TableRow>
-                    <TableHead className="w-44">Result</TableHead>
-                    <TableHead>Image</TableHead>
-                    <TableHead className="w-40">Digest</TableHead>
+                    <TableHead>Result</TableHead>
+                    <TableHead className="w-full">Image</TableHead>
+                    <TableHead>Digest</TableHead>
                     <TableHead>Namespace</TableHead>
                     <TableHead>Workload</TableHead>
-                    <TableHead className="w-44">Checked</TableHead>
+                    <TableHead>Checked</TableHead>
                   </TableRow>
                 </TableHeader>
                 <TableBody>
