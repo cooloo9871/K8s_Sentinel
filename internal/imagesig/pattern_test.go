@@ -2,6 +2,7 @@ package imagesig
 
 import (
 	"os"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -104,5 +105,22 @@ func TestTheResourceKindHoldsTheSameSyntax(t *testing.T) {
 	// dot to know it by.
 	if !strings.Contains(string(manifest), `rule: "self == '*' || self.contains('/') || (!self.contains('.') && self != 'localhost')"`) {
 		t.Error("deploy/sentinel.yaml does not refuse a host alone as ParsePattern does")
+	}
+}
+
+// The offline bundle's build (deploy/offline/build.sh) takes every line that
+// names an image of a public registry for one the install would still pull,
+// and stops. The words of the resource kinds must not read as one.
+func TestTheResourceKindsNameNoImageOfAPublicRegistry(t *testing.T) {
+	manifest, err := os.ReadFile("../../deploy/sentinel.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	public := regexp.MustCompile(`(quay\.io|ghcr\.io|gcr\.io|docker\.io|registry\.k8s\.io|public\.ecr\.aws)/[a-z0-9]`)
+	for i, line := range strings.Split(string(manifest), "\n") {
+		text := strings.TrimSpace(line)
+		if public.MatchString(text) && !strings.HasPrefix(text, "#") && !strings.HasPrefix(text, "description:") && !strings.HasPrefix(text, "image: ghcr.io/cooloo9871/sentinel:") {
+			t.Errorf("deploy/sentinel.yaml:%d reads as an image to pull: %s", i+1, text)
+		}
 	}
 }
