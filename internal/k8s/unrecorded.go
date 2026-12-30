@@ -441,7 +441,10 @@ func (s *Store) LoadUnrecorded(path string, alive time.Time) {
 // stops: what is written there later was not written by this Sentinel.
 func (s *Store) ExitUnrecorded() {
 	if s.tetragonEnded != nil {
-		<-s.tetragonEnded
+		select {
+		case <-s.tetragonEnded:
+		case <-time.After(3 * time.Second):
+		}
 	}
 	s.unrecorded.exit()
 }
