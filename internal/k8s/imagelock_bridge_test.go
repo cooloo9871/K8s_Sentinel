@@ -188,14 +188,17 @@ func TestARereadGivesWayToAModeSwitch(t *testing.T) {
 }
 
 // A switch to Protect does wait: made at once it would put the list as it was
-// before the reading in force, and stop what the new image runs.
+// before the reading in force, and stop what the new image runs. A lock in
+// Monitoring is read again without a temporary policy, so this is one that
+// was left by a Sentinel that made them for such a lock too.
 func TestARereadDoesNotGiveWayToASwitchToProtect(t *testing.T) {
 	files := map[string][]string{"c1": {"/old"}, "c2": {"/new"}}
 	c, s := lockedCluster(t, "Monitoring", files)
-	c.pod("web-2", "sha256:two", "c2")
-	s.syncImageLocks(context.Background())
-	if n := len(c.bridges()); n != 1 {
-		t.Fatalf("temporary policies = %d", n)
+	read := c.lock()
+	target := read.DeepCopy()
+	setLockPaths(target.Object, "/new", "/old")
+	if started, err := s.beginChange(context.Background(), read, target, true, "image-lock", "sha256:one", "sha256:one, sha256:two", "sentinel"); err != nil || !started {
+		t.Fatalf("started %v, err %v", started, err)
 	}
 	var changing *ErrChanging
 	if started, err := s.BeginModeSwitch(context.Background(), "image-lock-web", "shop", "Protect", "alice"); started || !errors.As(err, &changing) || changing.By != "sentinel" {

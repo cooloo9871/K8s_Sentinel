@@ -183,6 +183,9 @@ type bridges struct {
 	records []PolicyRecord
 	// Calls an agent's twin has not answered yet: see twin.
 	calls map[string][]bridgeCall
+	// The nodes that did not load the last bridge they were given, to the
+	// agent that did not and when: see notLoading.
+	deaf map[string]deafNode
 
 	kick   chan struct{}
 	record func(BridgeOutcome)
@@ -231,9 +234,16 @@ type bridgeState struct {
 type bridgeFailure struct {
 	why string
 	at  time.Time
+	// What the change was of: see annotationBridgeWhat.
+	what string
 	// The bridge of the change, when the change can be made without one: the
 	// agents did not load it.
 	bridge *unstructured.Unstructured
+}
+
+type deafNode struct {
+	agent string
+	at    time.Time
 }
 
 type bridgeCall struct {
@@ -408,14 +418,26 @@ func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unst
 		b.mu.Unlock()
 		out := outcomeOf(current)
 		out.Reason = "Gave way to a change by " + by + "."
-		s.endBridge(ctx, current, out, "", 0)
-		// It may have written the list by now: what is asked is asked of
-		// the policy as it was read.
-		if now, err := ri.Get(ctx, name, metav1.GetOptions{}); err != nil {
+		now, err := ri.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
 			return false, err
-		} else if specHash(now) != specHash(orig) {
+		}
+		// It may have written the list by now: then it was made, and is not
+		// followed to the nodes.
+		if isTarget(now, current) || hasMark(now, "written", out.ID) {
+			out.Changed, out.Lost = true, true
+		}
+		s.endBridge(ctx, current, out, "", 0)
+		// What is asked is asked of the policy as it was read.
+		if specHash(now) != specHash(orig) {
 			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
 		}
+	} else if now, err := ri.Get(ctx, name, metav1.GetOptions{}); err != nil {
+		return false, err
+	} else if now.GetUID() != orig.GetUID() || specHash(now) != specHash(orig) {
+		// No longer the policy that was read: a temporary policy made from
+		// it would put in force what its mode was then.
+		return false, k8serrors.NewConflict(tracingPolicyGVR.GroupResource(), name, errors.New("the policy was changed meanwhile"))
 	}
 	bridgeKey := policyKey(namespace, bridge.GetName())
 	b.mu.Lock()
@@ -939,7 +961,9 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 	case specHash(orig) == ann[annotationBridgeFrom]:
 		loads := s.loadsOf(ctx, bridgeKey, bridge, true)
 		state.change.Of = loads.waitedFor()
+		s.loadedBridge(loads.loaded)
 		if node, why := loads.firstFailure(); node != "" {
+			s.didNotLoad(ctx, loads.failedNodes())
 			out.Reason = fmt.Sprintf("%s could not load the temporary policy: %s. The policy was not changed.", node, why)
 			return offer(out, node+" could not load it")
 		}
@@ -957,6 +981,7 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 			short := "not confirmed in time"
 			out.Reason = fmt.Sprintf("Sentinel could not confirm the temporary policy on the nodes within %d s. The policy was not changed.", int(bridgeLoadLimit.Seconds()))
 			if len(loads.waiting) > 0 {
+				s.didNotLoad(ctx, loads.waiting)
 				who := strings.Join(loads.waiting, ", ")
 				short = who + " did not load it"
 				out.Reason = fmt.Sprintf("%s did not load the temporary policy within %d s. The policy was not changed.", who, int(bridgeLoadLimit.Seconds()))
@@ -1040,8 +1065,9 @@ func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured
 		record = nil
 	}
 	if first && !out.Changed && !out.Leftover {
-		f := bridgeFailure{why: short, at: time.Now()}
-		if how&endOffer != 0 {
+		f := bridgeFailure{why: short, at: time.Now(), what: out.What}
+		// A reading of an image lock's list is Sentinel's to finish.
+		if how&endOffer != 0 && out.What != "image-lock" {
 			f.bridge = bridge.DeepCopy()
 		}
 		b.failed[policyKey(out.Namespace, out.Name)] = f
@@ -1283,18 +1309,79 @@ func (s *Store) dropBridge(ctx context.Context, namespace string, orig, current 
 	return left, nil
 }
 
-// rereadNotLoaded reports whether the last change of a policy was Sentinel's
-// reading of an image lock's list that the nodes did not load, and what they
-// said.
-func (s *Store) rereadNotLoaded(key string) (why string, ok bool) {
+// didNotLoad remembers the nodes that did not load a bridge, with the agent
+// that runs on each.
+func (s *Store) didNotLoad(ctx context.Context, nodes []string) {
+	agents, _ := s.findAllTetragonPods(ctx)
 	b := &s.bridges
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	f, failed := b.failed[key]
-	if !failed || f.bridge == nil || f.bridge.GetAnnotations()[annotationBridgeWhat] != "image-lock" {
+	if b.deaf == nil {
+		b.deaf = map[string]deafNode{}
+	}
+	for _, a := range agents {
+		if slices.Contains(nodes, a.Node) {
+			b.deaf[a.Node] = deafNode{agent: a.Name, at: time.Now()}
+		}
+	}
+}
+
+// loadedBridge forgets that of the nodes that have loaded one since.
+func (s *Store) loadedBridge(nodes []string) {
+	b := &s.bridges
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, node := range nodes {
+		delete(b.deaf, node)
+	}
+}
+
+// notLoading names the nodes that did not load the last bridge they were
+// given and are not known to load one now: the same agent still runs there,
+// and it is not long ago. A reading of an image lock's list does not wait
+// for them again.
+func (s *Store) notLoading(ctx context.Context) (why string, ok bool) {
+	b := &s.bridges
+	b.mu.Lock()
+	known := len(b.deaf) > 0
+	b.mu.Unlock()
+	if !known {
 		return "", false
 	}
-	return f.why, true
+	agents, err := s.findAllTetragonPods(ctx)
+	if err != nil {
+		return "", false
+	}
+	on := map[string]string{}
+	for _, a := range agents {
+		on[a.Node] = a.Name
+	}
+	var nodes []string
+	b.mu.Lock()
+	for node, d := range b.deaf {
+		if on[node] != d.agent || time.Since(d.at) > bridgeFailedFor {
+			delete(b.deaf, node)
+			continue
+		}
+		nodes = append(nodes, node)
+	}
+	b.mu.Unlock()
+	if len(nodes) == 0 {
+		return "", false
+	}
+	sort.Strings(nodes)
+	return strings.Join(nodes, ", ") + " did not load the temporary policy of an earlier change", true
+}
+
+// forgetReread drops what is said of a reading of an image lock's list that
+// was not made: there is nothing left to read.
+func (s *Store) forgetReread(key string) {
+	b := &s.bridges
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if f, ok := b.failed[key]; ok && f.what == "image-lock" {
+		delete(b.failed, key)
+	}
 }
 
 // said writes how a change ended that was made without a bridge, and forgets
