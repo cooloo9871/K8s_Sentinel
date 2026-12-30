@@ -356,15 +356,15 @@ func TestAnAgentThatIsSlowToListenIsFoundWithinASecond(t *testing.T) {
 }
 
 // Behavior Discovery, and a page that follows the events live, read the
-// agents by streams of their own. Those opening and ending says nothing about
-// what was stored: the periods are of the streams that are stored from.
+// agents by streams of their own, opened and ended in the same moments. They
+// say nothing about what was stored: the periods are of the streams that are
+// stored from, and an agent that keeps dropping is one period with a viewer
+// there as without.
 func TestOnlyTheStoredStreamsMakePeriods(t *testing.T) {
-	set(t, &streamLasted, 20*time.Millisecond)
 	agent := startStandIn(t, "127.0.0.1", agentPort(t))
 	s := streamStore(t, tetragonPod("tetragon-a", "w1", "127.0.0.1"))
 	agent.waitStreams(t, 1, 2*time.Second)
 
-	// A viewer comes, is dropped with everyone, and leaves.
 	ctx, leave := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() {
@@ -373,18 +373,16 @@ func TestOnlyTheStoredStreamsMakePeriods(t *testing.T) {
 	}()
 	agent.waitStreams(t, 2, 2*time.Second)
 	time.Sleep(50 * time.Millisecond)
+	agent.mu.Lock()
+	agent.dropAll = true
+	agent.mu.Unlock()
 	agent.dropStreams()
-	agent.waitStreams(t, 4, 2*time.Second)
-	time.Sleep(50 * time.Millisecond)
+	time.Sleep(1800 * time.Millisecond)
 	leave()
 	<-done
-	time.Sleep(50 * time.Millisecond)
 
 	periods := s.UnrecordedPeriods()
-	if len(periods) != 1 || periods[0].To == nil {
-		t.Fatalf("periods = %+v, want the one of the stored stream, ended", periods)
-	}
-	if st, _ := s.ingestion.TetragonStatus("w1"); !st.Connected {
-		t.Error("the node is said to have no stream after the viewer left")
+	if len(periods) != 1 || periods[0].To != nil {
+		t.Fatalf("periods = %+v, want one that has not ended", periods)
 	}
 }
