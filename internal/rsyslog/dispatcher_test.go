@@ -24,6 +24,7 @@ func TestSecurityRuleTypeAgreesWithTheUI(t *testing.T) {
 		"raw_syscalls/sys_enter":   "kernel",
 		"bpf":                      "kernel",
 		"protection-lost":          "protection-lost",
+		"rollout-blocked":          "rollout-blocked",
 		// Events with no function predate the hook kinds; keep their label.
 		"": "process",
 	}
@@ -51,6 +52,21 @@ func TestTheSyslogLineOfProtectionLost(t *testing.T) {
 		Lost: &k8s.LostDetail{Mode: "Protect", NotSelected: 40, Of: 41, Count: 22, PolicyGone: true},
 	}, "critical")
 	want = "severity=CRITICAL type=protection-lost namespace= pod= policy=all mode=Protect not_selected=40 running=41 workloads=22"
+	if !strings.HasPrefix(got, want) {
+		t.Errorf("line = %q, want it to begin %q", got, want)
+	}
+}
+
+// A rollout a policy blocks is forwarded with the workload, the policy, the
+// image and what was stopped.
+func TestTheSyslogLineOfRolloutBlocked(t *testing.T) {
+	got := buildMessage(k8s.TetragonEvent{
+		Type: k8s.EventRolloutBlocked, Function: k8s.EventRolloutBlocked,
+		Namespace: "shop", Pod: "Deployment/web", PolicyName: "web-allow",
+		Rollout: &k8s.RolloutDetail{Kind: "Deployment", Name: "web", Mode: "Protect", NewImage: "registry.example/shop/web:2.5.0",
+			Stopped: []k8s.StoppedProgram{{Name: "/bin/date", Count: 14}, {Name: "/bin/ash", Count: 6}}, Restarting: 2, Serving: 3},
+	}, "critical")
+	want := "severity=CRITICAL type=rollout-blocked namespace=shop pod=Deployment/web policy=web-allow image=registry.example/shop/web:2.5.0 stopped=/bin/date,/bin/ash restarting=2 running=3"
 	if !strings.HasPrefix(got, want) {
 		t.Errorf("line = %q, want it to begin %q", got, want)
 	}

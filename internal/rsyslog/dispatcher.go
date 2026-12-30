@@ -225,6 +225,8 @@ func securityRuleType(fn string) string {
 	switch {
 	case fn == k8s.EventProtectionLost:
 		return "protection-lost"
+	case fn == k8s.EventRolloutBlocked:
+		return "rollout-blocked"
 	case fn == "":
 		// Events with no function predate the hook kinds; keep their label.
 		return "process"
@@ -262,6 +264,15 @@ func buildMessage(evt k8s.TetragonEvent, severity string) string {
 			parts[3] = "pod="
 			parts = append(parts, fmt.Sprintf("workloads=%d", l.Count))
 		}
+	}
+	// A rollout the policy blocks: pod= is "Kind/name" of the workload.
+	if r := evt.Rollout; r != nil {
+		stopped := make([]string, len(r.Stopped))
+		for i, s := range r.Stopped {
+			stopped[i] = s.Name
+		}
+		parts = append(parts, fmt.Sprintf("image=%s", r.NewImage), fmt.Sprintf("stopped=%s", strings.Join(stopped, ",")),
+			fmt.Sprintf("restarting=%d", r.Restarting), fmt.Sprintf("running=%d", r.Serving))
 	}
 	if evt.Binary != "" {
 		parts = append(parts, fmt.Sprintf("binary=%s", evt.Binary))

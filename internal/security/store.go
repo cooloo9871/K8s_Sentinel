@@ -45,6 +45,8 @@ type Event struct {
 	DropReason string  `json:"dropReason,omitempty"`
 	// Of a workload a policy no longer selects: see k8s.LostDetail.
 	Lost *k8s.LostDetail `json:"lost,omitempty"`
+	// Of a rollout a policy blocks: see k8s.RolloutDetail.
+	Rollout *k8s.RolloutDetail `json:"rollout,omitempty"`
 }
 
 // The most that is kept of an event's texts: a path's length in Linux for
@@ -392,6 +394,15 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		}
 		raw.Lost = &lost
 	}
+	if raw.Rollout != nil {
+		rollout := *raw.Rollout
+		eventfile.ShortenAll(maxNameBytes, &rollout.OldImage, &rollout.NewImage)
+		rollout.Stopped = append([]k8s.StoppedProgram(nil), rollout.Stopped...)
+		for i := range rollout.Stopped {
+			eventfile.ShortenAll(maxTextBytes, &rollout.Stopped[i].Name)
+		}
+		raw.Rollout = &rollout
+	}
 	t, err := parseTime(raw.Time)
 	if err != nil {
 		// A timestamp this store cannot read poisons everything downstream: the
@@ -472,6 +483,7 @@ func (s *Store) Add(raw k8s.TetragonEvent) {
 		NetSrc:     raw.NetSrc,
 		DropReason: raw.DropReason,
 		Lost:       raw.Lost,
+		Rollout:    raw.Rollout,
 	}
 	// Whether the store will actually keep this one. It does not when it is
 	// older than the TTL, or of a severity whose retention cap is zero — and
@@ -593,6 +605,21 @@ func (s *Store) Run(ctx context.Context, k8sStore *k8s.Store) {
 		s.Add(evt)
 	}
 	s.Flush()
+}
+
+// Recall hands the stored events to a k8s store that has just started: what
+// was killed in the last minutes, and which rollouts were reported as blocked,
+// are what it tells a blocked rollout by.
+func (s *Store) Recall(k8sStore *k8s.Store) {
+	for _, e := range s.List() {
+		if e.Action != "kill" && e.Rollout == nil {
+			continue
+		}
+		k8sStore.RecallSecurityEvent(k8s.TetragonEvent{
+			Time: e.Time, Namespace: e.Namespace, Pod: e.Pod, Container: e.Container, Binary: e.Binary,
+			FilePath: e.FilePath, Action: e.Action, PolicyName: e.PolicyName, Rollout: e.Rollout,
+		}, e.Count)
+	}
 }
 
 // WaitForFlush blocks until every flush started so far has finished. Test-only:

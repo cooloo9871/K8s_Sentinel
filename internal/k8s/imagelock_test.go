@@ -268,23 +268,22 @@ func TestAProbeAddedLaterTakesTheOutsideRuleAway(t *testing.T) {
 
 // The new image starts with a file the list does not have, so in Protect its
 // container is killed before it is ever running, and a list is only read from
-// a running container. The lock stays as it is and says so: taking it out of
-// Protect is for whoever looks after it.
-func TestAnImageTheLockKeepsFromStartingIsMarkedAndTheModeLeftAlone(t *testing.T) {
+// a running container. The lock stays as it is: taking it out of Protect is
+// for whoever looks after it. That it blocks the rollout is said by what the
+// kills show (rollout_test.go).
+func TestAnImageTheLockKeepsFromStartingLeavesTheModeAlone(t *testing.T) {
 	files := map[string][]string{"c1": {"/old"}}
 	s := imageLockStore(t, files, webDeployment(nil), lockedPod("web-1", "sha256:one", "c1"))
 	ctx := context.Background()
 	if _, err := s.CreateImageLock(ctx, "shop", Workload{"Deployment", "web"}, "Protect", "andy"); err != nil {
 		t.Fatal(err)
 	}
-	state := func() (mode, paths, blocked string) {
+	state := func() (mode, paths string) {
 		o, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("shop").Get(ctx, "image-lock-web", metav1.GetOptions{})
 		if err != nil {
 			t.Fatal(err)
 		}
-		records := []PolicyRecord{{Name: "image-lock-web", Namespace: "shop", ImageLock: "Deployment/web", Mode: detectMode(o.Object)}}
-		s.MarkImageBlocked(records)
-		return detectMode(o.Object), strings.Join(lockPaths(t, o.Object), ","), records[0].ImageBlocked
+		return detectMode(o.Object), strings.Join(lockPaths(t, o.Object), ",")
 	}
 	pods := s.typed.CoreV1().Pods("shop")
 	replace := func(old string, p *corev1.Pod) {
@@ -300,51 +299,20 @@ func TestAnImageTheLockKeepsFromStartingIsMarkedAndTheModeLeftAlone(t *testing.T
 		return p
 	}
 
-	// A container of the image already read that keeps stopping: not the lock's doing.
-	replace("web-1", killed("web-1", "sha256:one"))
-	if _, _, blocked := state(); blocked != "" {
-		t.Fatalf("blocked = %q for an image already read", blocked)
-	}
-
 	// The image is changed, and its container is killed as it starts.
 	replace("web-1", killed("web-2", "sha256:two"))
-	if mode, paths, blocked := state(); mode != "Protect" || paths != "/old" || blocked != "sha256:two" {
-		t.Fatalf("mode = %s, paths = %s, blocked = %q: want the lock untouched and marked", mode, paths, blocked)
+	if mode, paths := state(); mode != "Protect" || paths != "/old" {
+		t.Fatalf("mode = %s, paths = %s: want the lock untouched", mode, paths)
 	}
 
-	// The workload is deleted with its pods, and the lock left: it is keeping
-	// nothing from starting. Put back, it is marked again.
-	deploy, err := s.typed.AppsV1().Deployments("shop").Get(ctx, "web", metav1.GetOptions{})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := s.typed.AppsV1().Deployments("shop").Delete(ctx, "web", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	s.syncImageLocks(ctx)
-	if _, _, blocked := state(); blocked != "" {
-		t.Errorf("blocked = %q with the workload gone", blocked)
-	}
-	deploy.ResourceVersion = ""
-	if _, err := s.typed.AppsV1().Deployments("shop").Create(ctx, deploy, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	s.syncImageLocks(ctx)
-	if _, _, blocked := state(); blocked != "sha256:two" {
-		t.Fatalf("blocked = %q with the workload back", blocked)
-	}
-
-	// Set to Monitoring by hand: the mark goes, the container runs and is read.
+	// Set to Monitoring by hand: the container runs and is read.
 	if err := s.SetPolicyMode(ctx, "image-lock-web", "shop", "Monitoring"); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, blocked := state(); blocked != "" {
-		t.Errorf("blocked = %q in Monitoring, where nothing is stopped", blocked)
-	}
 	files["c2"] = []string{"/new"}
 	replace("web-2", lockedPod("web-2", "sha256:two", "c2"))
-	if mode, paths, blocked := state(); mode != "Monitoring" || paths != "/new" || blocked != "" {
-		t.Errorf("mode = %s, paths = %s, blocked = %q: want the new list, still in Monitoring", mode, paths, blocked)
+	if mode, paths := state(); mode != "Monitoring" || paths != "/new" {
+		t.Errorf("mode = %s, paths = %s: want the new list, still in Monitoring", mode, paths)
 	}
 }
 
@@ -375,14 +343,6 @@ func TestASidecarAmongTheInitContainersIsCovered(t *testing.T) {
 	if got := names[0].(map[string]any)["values"]; len(got.([]any)) != 2 || got.([]any)[0] != "proxy" || got.([]any)[1] != "web" {
 		t.Errorf("containers = %v, want proxy and web, and not the one that ran once", got)
 	}
-	// The one that ran once has an image nobody read, and stopped: that is
-	// how it ends, not the lock keeping it from starting.
-	s.syncImageLocks(ctx)
-	records := []PolicyRecord{{Name: "image-lock-web", Namespace: "shop", ImageLock: "Deployment/web", Mode: "Protect"}}
-	s.MarkImageBlocked(records)
-	if records[0].ImageBlocked != "" {
-		t.Errorf("blocked = %q for an init container that finished", records[0].ImageBlocked)
-	}
 }
 
 // A container a webhook adds is in the pod, not in the workload's template.
@@ -410,37 +370,5 @@ func TestAnExecProbeOnAnInjectedContainerIsSeen(t *testing.T) {
 	o, _ = s.client.Resource(tracingPolicyNamespacedGVR).Namespace("shop").Get(ctx, "image-lock-web", metav1.GetOptions{})
 	if o.GetResourceVersion() != before {
 		t.Error("an unchanged workload was rebuilt")
-	}
-}
-
-// What a deleted lock kept from starting is not said of a lock made later
-// under the same name.
-func TestADeletedLockLeavesNoMarkBehind(t *testing.T) {
-	s := imageLockStore(t, map[string][]string{"c1": {"/old"}}, webDeployment(nil), lockedPod("web-1", "sha256:one", "c1"))
-	ctx := context.Background()
-	if _, err := s.CreateImageLock(ctx, "shop", Workload{"Deployment", "web"}, "Protect", "andy"); err != nil {
-		t.Fatal(err)
-	}
-	p := lockedPod("web-2", "sha256:two", "c2")
-	p.Status.ContainerStatuses[0].State = corev1.ContainerState{Waiting: &corev1.ContainerStateWaiting{Reason: "CrashLoopBackOff"}}
-	_ = s.typed.CoreV1().Pods("shop").Delete(ctx, "web-1", metav1.DeleteOptions{})
-	if _, err := s.typed.CoreV1().Pods("shop").Create(ctx, p, metav1.CreateOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	s.syncImageLocks(ctx)
-	marked := func() string {
-		records := []PolicyRecord{{Name: "image-lock-web", Namespace: "shop", ImageLock: "Deployment/web", Mode: "Protect"}}
-		s.MarkImageBlocked(records)
-		return records[0].ImageBlocked
-	}
-	if marked() != "sha256:two" {
-		t.Fatalf("blocked = %q, want the new image", marked())
-	}
-	if err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("shop").Delete(ctx, "image-lock-web", metav1.DeleteOptions{}); err != nil {
-		t.Fatal(err)
-	}
-	s.syncImageLocks(ctx)
-	if marked() != "" {
-		t.Errorf("blocked = %q after the lock was deleted", marked())
 	}
 }

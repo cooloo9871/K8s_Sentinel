@@ -27,6 +27,7 @@ func TestRuleTypeLabelsWhatTheRuleGoverns(t *testing.T) {
 		// historical label.
 		{"no function stays process", WebhookPayload{}, "Process Rule"},
 		{"a workload a policy no longer selects", WebhookPayload{Function: k8s.EventProtectionLost, Lost: &k8s.LostDetail{}}, "Protection lost"},
+		{"a rollout a policy blocks", WebhookPayload{Function: k8s.EventRolloutBlocked, Rollout: &k8s.RolloutDetail{}}, "Rollout blocked"},
 	}
 	for _, c := range cases {
 		if got := ruleType(c.p); got != c.want {
@@ -68,5 +69,29 @@ func TestTheMessageOfProtectionLost(t *testing.T) {
 		if !strings.Contains(got, want) {
 			t.Errorf("the message lacks %q:\n%s", want, got)
 		}
+	}
+}
+
+// The message of a rollout a policy blocks says which workload, which image,
+// what was stopped and how many pods are left.
+func TestTheMessageOfRolloutBlocked(t *testing.T) {
+	got := buildSlackText(WebhookPayload{
+		RuleName: "all", Severity: "critical", Namespace: "shop", Pod: "Deployment/web", PolicyName: "web-allow",
+		Function: k8s.EventRolloutBlocked,
+		Rollout: &k8s.RolloutDetail{Kind: "Deployment", Name: "web", Mode: "Protect",
+			OldImage: "registry.example/shop/web:2.4.0", NewImage: "registry.example/shop/web:2.5.0",
+			Stopped: []k8s.StoppedProgram{{Name: "/bin/date", Count: 14}, {Name: "/bin/ash", Count: 6}}, Restarting: 2, Serving: 3},
+	})
+	for _, want := range []string{
+		"*Rule:* Rollout blocked", "*Policy:* `web-allow`", "*Workload:* Deployment `shop/web`",
+		"*Image:* `registry.example/shop/web:2.4.0` → `registry.example/shop/web:2.5.0`",
+		"*Stopped:* `/bin/date` ×14, `/bin/ash` ×6", "*New pods:* 2 restarting", "*Old pods:* 3 running",
+	} {
+		if !strings.Contains(got, want) {
+			t.Errorf("the message lacks %q:\n%s", want, got)
+		}
+	}
+	if strings.Contains(got, "*Pod:*") {
+		t.Errorf("the message speaks of a pod:\n%s", got)
 	}
 }

@@ -53,6 +53,8 @@ type PolicyRecord struct {
 	// The workloads it selected and no longer selects all the running pods
 	// of: see coverage.go.
 	Lost []LostWorkload `json:"lost,omitempty"`
+	// The workloads it keeps a new version of from starting: see rollout.go.
+	Blocks []BlockedWorkload `json:"blocks,omitempty"`
 	// Which object this is, and which version of it: what the agents said of
 	// an earlier one is not said of this one.
 	UID        string `json:"-"`
@@ -62,9 +64,6 @@ type PolicyRecord struct {
 	// The workload ("Kind/name") an image lock was made for. Sentinel writes
 	// such a policy's list itself, so it is not edited by hand.
 	ImageLock string `json:"imageLock,omitempty"`
-	// The image an image lock in Protect keeps from starting: its files are
-	// not on the list, and are only read once a container of it runs.
-	ImageBlocked string `json:"imageBlocked,omitempty"`
 	// The policy records the Tetragon agent writing its own log of events.
 	OwnLog bool `json:"ownLog,omitempty"`
 	// A change of the policy that is under way, and why its last change was
@@ -172,6 +171,7 @@ type Store struct {
 
 	// Which workloads each policy has selected: see coverage.go.
 	coverage coverage
+	rollouts rollouts
 
 	// Policy attribution cache (CNP selectors + pod labels), used to name the
 	// policy behind a denial Hubble could not correlate
@@ -199,8 +199,6 @@ type Store struct {
 	vulnPods    map[string]VulnCounts
 	vulnBg      atomic.Bool
 
-	// Image locks that keep a new image from starting — see MarkImageBlocked.
-	imageBlocked sync.Map
 	// Policy name to when it last recorded the agent's own log; see MarkOwnLog.
 	ownLogAt sync.Map
 	// Read and written only under vulnRefresh.
@@ -249,7 +247,13 @@ func (s *Store) Ingestion() *IngestionHealth { return s.ingestion }
 // ── Security events on their way to the store ───────────────────────────────
 
 // QueueSecurityEvent hands the store-to-be an event as a stream does.
-func (s *Store) QueueSecurityEvent(e TetragonEvent) { s.tetragonQueue.push(e) }
+func (s *Store) QueueSecurityEvent(e TetragonEvent) {
+	// What a policy killed may be why a new version does not start.
+	if e.Action == "kill" {
+		s.rollouts.note(e)
+	}
+	s.tetragonQueue.push(e)
+}
 
 // NextSecurityEvent returns the security event that has waited longest, and
 // waits for one. It returns false when ctx has ended and none waits.

@@ -87,6 +87,9 @@ func main() {
 	// What each Tracing Policy has selected, so that a workload one stops
 	// selecting is reported.
 	store.StartCoverage(ctx, data("coverage.json"), securityStore.LostRecalled())
+	// The same look tells a rollout a policy blocks, from what was killed:
+	// what the events stored before this start say of that is not lost.
+	securityStore.Recall(store)
 	// Single Tetragon stream — the security store reads it, and the alert and
 	// rsyslog dispatchers the store, rather than opening independent streams.
 	store.StartTetragonBroadcast(ctx)

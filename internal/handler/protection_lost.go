@@ -26,6 +26,14 @@ func listProtectionLost(store *k8s.Store) http.HandlerFunc {
 	}
 }
 
+// listRolloutsBlocked is the rollouts a policy blocks now: see k8s/rollout.go.
+// Each is a workload's, as above.
+func listRolloutsBlocked(store *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		writeJSON(w, http.StatusOK, inScope(scopeOf(r), store.RolloutsBlocked(), func(b k8s.RolloutBlocked) string { return b.Namespace }))
+	}
+}
+
 // dismissProtectionLost makes Sentinel forget that a policy selected a
 // workload: the answer to a warning about a move that was meant.
 func dismissProtectionLost(store *k8s.Store, events *security.Store) http.HandlerFunc {

@@ -45,6 +45,8 @@ type lostServer struct {
 
 	mu   sync.Mutex
 	pods []*corev1.Pod
+	// The StatefulSets, as the API gives them.
+	sets []any
 	now  time.Time
 	dyn  *dynfake.FakeDynamicClient
 }
@@ -99,6 +101,10 @@ func newLostServer(t *testing.T) *lostServer {
 		if strings.HasSuffix(r.URL.Path, "/pods") {
 			s.mu.Lock()
 			list["items"] = s.pods
+			defer s.mu.Unlock()
+		} else if strings.HasSuffix(r.URL.Path, "/statefulsets") {
+			s.mu.Lock()
+			list["items"] = s.sets
 			defer s.mu.Unlock()
 		}
 		w.Header().Set("Content-Type", "application/json")

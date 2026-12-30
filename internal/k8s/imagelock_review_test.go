@@ -211,9 +211,9 @@ func TestAContainerWaitingToRestartIsNotReadAgain(t *testing.T) {
 			t.Fatalf("%d, side %s: %d temporary policies, outcomes %+v, built %q", i, state, len(c.bridges()), s.said(), lock.GetAnnotations()[annotationImageLockBuilt])
 		}
 		records := []PolicyRecord{{Name: "image-lock-web", Namespace: "shop", ImageLock: "Deployment/web", Mode: "Protect"}}
-		s.MarkImageBlocked(records)
-		if records[0].ImageBlocked != "" {
-			t.Errorf("%d: said to be blocked: %s", i, records[0].ImageBlocked)
+		s.MarkBlocked(records)
+		if len(records[0].Blocks) != 0 {
+			t.Errorf("%d: said to be blocked: %+v", i, records[0].Blocks)
 		}
 	}
 

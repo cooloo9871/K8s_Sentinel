@@ -166,10 +166,12 @@ func New(cfg Config) http.Handler {
 			})
 		})
 
-		// The workloads a Tracing Policy no longer selects.
+		// The workloads a Tracing Policy no longer selects, and those it keeps a
+		// new version of from starting.
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaTracing, view))
 			r.Get("/api/protection-lost", listProtectionLost(cfg.Store))
+			r.Get("/api/rollouts-blocked", listRolloutsBlocked(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaTracing, manage))
 				r.Post("/api/protection-lost/check", bounded(stopsSelecting(cfg.Store)))

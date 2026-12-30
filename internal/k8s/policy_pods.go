@@ -237,6 +237,8 @@ type PodInfo struct {
 	// The Deployment, StatefulSet, DaemonSet, CronJob or Job it belongs to,
 	// and the pod itself (Kind "Pod") when nothing owns it.
 	Workload Workload
+	// Which version of that it is of, where it is rolled out: see rollout.go.
+	Version string
 	// Every container it is to have: init, ordinary and ephemeral.
 	Containers []PodContainer
 }
@@ -248,6 +250,13 @@ type PodContainer struct {
 	Repo string
 	// Tetragon applies a policy only to a container that runs.
 	Running bool
+	// Since when it runs.
+	Since time.Time
+	// The image it is to run, as the pod names it.
+	Image string
+	// The last run of it that ended, from when to when. Not that of an init
+	// container that did what it was for.
+	Began, Ended time.Time
 }
 
 // podSnapshotTTL is for how long one reading of the pods answers everyone.
@@ -266,6 +275,11 @@ type podSnapshot struct {
 	// See workloadKeys.
 	keys     []string
 	keysOnce sync.Once
+	// The newest version of each workload that had one before it; nil when
+	// that could not be read. See rollout.go.
+	newest map[string]string
+	// Every image named so far, each kept once.
+	images map[string]string
 }
 
 func newPodSnapshot() *podSnapshot {
@@ -289,29 +303,43 @@ func (snap *podSnapshot) add(pods []corev1.Pod, owners map[string]metav1.OwnerRe
 		}
 		if w, ok := workloads[pod.Namespace+"/"+pod.Name]; ok {
 			info.Workload = w
+			info.Version = pod.Labels[versionLabel[w.Kind]]
 		}
 		info.Containers = make([]PodContainer, 0, len(pod.Spec.InitContainers)+len(pod.Spec.Containers)+len(pod.Spec.EphemeralContainers))
 		for _, c := range pod.Spec.InitContainers {
-			info.Containers = append(info.Containers, PodContainer{Name: c.Name})
+			info.Containers = append(info.Containers, PodContainer{Name: c.Name, Image: snap.image(c.Image)})
 		}
 		for _, c := range pod.Spec.Containers {
-			info.Containers = append(info.Containers, PodContainer{Name: c.Name})
+			info.Containers = append(info.Containers, PodContainer{Name: c.Name, Image: snap.image(c.Image)})
 		}
 		for _, c := range pod.Spec.EphemeralContainers {
-			info.Containers = append(info.Containers, PodContainer{Name: c.Name})
+			info.Containers = append(info.Containers, PodContainer{Name: c.Name, Image: snap.image(c.Image)})
 		}
-		for _, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses} {
+		for kind, statuses := range [][]corev1.ContainerStatus{pod.Status.InitContainerStatuses, pod.Status.ContainerStatuses, pod.Status.EphemeralContainerStatuses} {
 			for _, st := range statuses {
-				if st.State.Running == nil {
-					continue
-				}
 				for j := range info.Containers {
-					if c := &info.Containers[j]; c.Name == st.Name {
-						c.Running = true
-						// "registry/name@sha256:…", and nothing else is a repo.
-						if parts := strings.Split(st.ImageID, "@"); len(parts) == 2 {
-							c.Repo = parts[0]
+					c := &info.Containers[j]
+					if c.Name != st.Name {
+						continue
+					}
+					end := st.State.Terminated
+					if end == nil {
+						end = st.LastTerminationState.Terminated
+					}
+					if end != nil && !(kind == 0 && end.ExitCode == 0) {
+						c.Began, c.Ended = end.StartedAt.Time, end.FinishedAt.Time
+						// One that could not be started at all has no start.
+						if c.Began.Unix() <= 0 {
+							c.Began = c.Ended
 						}
+					}
+					if st.State.Running == nil {
+						continue
+					}
+					c.Running, c.Since = true, st.State.Running.StartedAt.Time
+					// "registry/name@sha256:…", and nothing else is a repo.
+					if parts := strings.Split(st.ImageID, "@"); len(parts) == 2 {
+						c.Repo = parts[0]
 					}
 				}
 			}
@@ -320,8 +348,21 @@ func (snap *podSnapshot) add(pods []corev1.Pod, owners map[string]metav1.OwnerRe
 	}
 }
 
+// image is the name of an image, the same string for every container of it.
+func (snap *podSnapshot) image(name string) string {
+	if kept, ok := snap.images[name]; ok {
+		return kept
+	}
+	if snap.images == nil {
+		snap.images = map[string]string{}
+	}
+	snap.images[name] = name
+	return name
+}
+
 // done puts the pods in order, once all are added.
 func (snap *podSnapshot) done() {
+	snap.images = nil
 	sort.Slice(snap.pods, func(i, j int) bool {
 		if snap.pods[i].Namespace != snap.pods[j].Namespace {
 			return snap.pods[i].Namespace < snap.pods[j].Namespace
@@ -445,6 +486,8 @@ type PodCount struct {
 	Pods      *int   `json:"pods,omitempty"`
 	// What it no longer selects: see WithLost.
 	Lost []LostWorkload `json:"lost,omitempty"`
+	// What it blocks the rollout of: see WithBlocked.
+	Blocks []BlockedWorkload `json:"blocks,omitempty"`
 }
 
 // countsCache is the numbers worked out from one reading of the pods.
@@ -494,8 +537,12 @@ func (s *Store) readPods(ctx context.Context) (*podSnapshot, error) {
 	// named by what owns it directly, the ReplicaSet or the Job.
 	owners := map[string]metav1.OwnerReference{}
 	tops := map[string]bool{}
+	newest := versions{}
 	owned := func(kind string) func(*metav1.PartialObjectMetadata) {
 		return func(o *metav1.PartialObjectMetadata) {
+			if kind == "ReplicaSet" {
+				newest.replicaSet(o)
+			}
 			tops[workloadKey(o.Namespace, Workload{Kind: kind, Name: o.Name})] = true
 			if ref := metav1.GetControllerOf(o); ref != nil {
 				owners[kind+"/"+o.Namespace+"/"+o.Name] = *ref
@@ -503,11 +550,17 @@ func (s *Store) readPods(ctx context.Context) (*podSnapshot, error) {
 			}
 		}
 	}
-	_ = eachListed(ctx, s.typed.AppsV1().RESTClient(), "replicasets", owned("ReplicaSet"))
+	versioned := eachListed(ctx, s.typed.AppsV1().RESTClient(), "replicasets", owned("ReplicaSet")) == nil
 	_ = eachListed(ctx, s.typed.BatchV1().RESTClient(), "jobs", owned("Job"))
+	// Which version of a workload is the new one: see rollout.go.
+	versioned = versioned && eachListed(ctx, s.typed.AppsV1().RESTClient(), "statefulsets", newest.statefulSet) == nil
+	versioned = versioned && eachListed(ctx, s.typed.AppsV1().RESTClient(), "daemonsets", newest.daemonSet) == nil
 
 	snap := newPodSnapshot()
 	snap.tops = tops
+	if versioned {
+		snap.newest = newest.newest()
+	}
 	some := make([]corev1.Pod, 0, podsAtATime)
 	err := eachListed(ctx, s.typed.CoreV1().RESTClient(), "pods", func(pod *corev1.Pod) {
 		if some = append(some, *pod); len(some) == podsAtATime {

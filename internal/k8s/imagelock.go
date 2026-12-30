@@ -537,8 +537,8 @@ func lockBuilt(targets string, selector *metav1.LabelSelector, outside bool) str
 // Where that stops the new container from starting at all, there is never a
 // running container to read from, and the workload stays down. Sentinel does
 // not take a lock out of Protect on its own to mend that: whoever can make a
-// pod could then switch a lock off. It says so on the list, and the mode is
-// for the administrator to change.
+// pod could then switch a lock off. It is said as a rollout that is blocked
+// (rollout.go), and the mode is for the administrator to change.
 func (s *Store) StartImageLockLoop(ctx context.Context) {
 	go func() {
 		t := time.NewTicker(15 * time.Second)
@@ -554,51 +554,17 @@ func (s *Store) StartImageLockLoop(ctx context.Context) {
 	}()
 }
 
-// unreadImage is the image of a container that is not running and that the
-// list was not read from, or nothing. A container of an image already read
-// that keeps stopping has some other trouble.
-func unreadImage(stopped []stoppedContainer, built string) string {
-	read := builtImages(built)
-	if read == nil {
-		return ""
-	}
-	for _, c := range stopped {
-		if !slices.Contains(read, c.image) {
-			return c.image
-		}
-	}
-	return ""
-}
-
-// MarkImageBlocked sets, on each image lock in Protect whose workload has a
-// container of an image not yet read that is not running, that image: the lock
-// is what keeps it from starting.
-func (s *Store) MarkImageBlocked(records []PolicyRecord) {
-	for i := range records {
-		// The mode as it is now: one just set to Monitoring stops nothing,
-		// whatever the last pass found.
-		if records[i].ImageLock == "" || records[i].Mode == "Monitoring" {
-			continue
-		}
-		if image, ok := s.imageBlocked.Load(records[i].Namespace + "/" + records[i].Name); ok {
-			records[i].ImageBlocked = image.(string)
-		}
-	}
-}
-
 func (s *Store) syncImageLocks(ctx context.Context) {
 	list, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace("").List(ctx, fromCache)
 	if err != nil {
 		return
 	}
-	locks := map[string]bool{}
 	for i := range list.Items {
 		item := &list.Items[i]
 		kind, name, ok := strings.Cut(item.GetAnnotations()[annotationImageLock], "/")
 		if !ok {
 			continue
 		}
-		locks[item.GetNamespace()+"/"+item.GetName()] = true
 		// Its mode is being switched: writing its list now would end that
 		// change as one made by someone else. The next pass does it.
 		if _, changing := s.Changing(item.GetNamespace(), item.GetName()); changing {
@@ -608,14 +574,6 @@ func (s *Store) syncImageLocks(ctx context.Context) {
 			log.Printf("image-lock: %s/%s: %v", item.GetNamespace(), item.GetName(), err)
 		}
 	}
-	// A lock that was deleted is not blocking anything, and one made later
-	// under its name is not the one that was.
-	s.imageBlocked.Range(func(key, _ any) bool {
-		if !locks[key.(string)] {
-			s.imageBlocked.Delete(key)
-		}
-		return true
-	})
 }
 
 func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructured, w Workload) error {
@@ -623,9 +581,7 @@ func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructur
 	key := ns + "/" + item.GetName()
 	selector, spec, err := s.workloadSpec(ctx, ns, w.Kind, w.Name)
 	if errors.Is(err, ErrWorkloadNotFound) {
-		// The policy outlives its workload until someone deletes it. It has
-		// no container left to keep from starting.
-		s.imageBlocked.Delete(key)
+		// The policy outlives its workload until someone deletes it.
 		return nil
 	}
 	if err != nil {
@@ -637,12 +593,6 @@ func (s *Store) syncImageLock(ctx context.Context, item *unstructured.Unstructur
 		return err
 	}
 	was := item.GetAnnotations()[annotationImageLockBuilt]
-	enforcing := detectMode(item.Object) != "Monitoring"
-	if image := unreadImage(stopped, was); image != "" && enforcing {
-		s.imageBlocked.Store(key, image)
-	} else {
-		s.imageBlocked.Delete(key)
-	}
 	if noPod {
 		return nil
 	}

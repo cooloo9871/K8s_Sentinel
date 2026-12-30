@@ -37,7 +37,7 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 				writeJSON(w, http.StatusServiceUnavailable, map[string]string{"error": "failed to count pods"})
 				return
 			}
-			counts = store.WithLost(inScope(scopeOf(r), counts, func(c k8s.PodCount) string { return c.Namespace }))
+			counts = store.WithBlocked(store.WithLost(inScope(scopeOf(r), counts, func(c k8s.PodCount) string { return c.Namespace })))
 			writeJSON(w, http.StatusOK, map[string]any{"age": age.Milliseconds(), "counts": counts})
 			return
 		}
@@ -53,7 +53,7 @@ func listPolicies(store *k8s.Store) http.HandlerFunc {
 		// agents is asked for every policy, whoever reads the list.
 		store.MarkInactive(r.Context(), records)
 		records = inScope(scopeOf(r), records, func(p k8s.PolicyRecord) string { return p.Namespace })
-		store.MarkImageBlocked(records)
+		store.MarkBlocked(records)
 		store.MarkChanging(records)
 		if !can(r, auth.AreaTracing, auth.LevelManage) {
 			withoutOffers(records)

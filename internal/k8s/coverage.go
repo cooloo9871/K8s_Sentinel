@@ -1101,6 +1101,9 @@ func (s *Store) lookAtCoverage(ctx context.Context) {
 	if err != nil {
 		return
 	}
+	for _, e := range s.rollouts.look(s.podsClock()(), snap, records) {
+		s.QueueSecurityEvent(e)
+	}
 	c := &s.coverage
 	c.mu.Lock()
 	fresh := c.fresh

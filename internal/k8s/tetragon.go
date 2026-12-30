@@ -76,6 +76,8 @@ type TetragonEvent struct {
 	ProcessUID *uint32 `json:"processUid,omitempty"`
 	// Of a "protection-lost" event, which no agent sent: see coverage.go.
 	Lost *LostDetail `json:"lost,omitempty"`
+	// Of a "rollout-blocked" event, which no agent sent either: see rollout.go.
+	Rollout *RolloutDetail `json:"rollout,omitempty"`
 }
 
 // Severity classifies an event for retention, alerting and display. Actions
@@ -90,7 +92,7 @@ func (e TetragonEvent) Severity() string {
 		}
 		return "critical"
 	}
-	if e.Blocked() {
+	if e.Blocked() || e.Rollout != nil {
 		return "critical"
 	}
 	return "warning"
@@ -109,7 +111,7 @@ func (e TetragonEvent) Blocked() bool {
 // come from the base sensor and belong to process discovery, and policy
 // denials are only synthesized when Hubble can name the denying policy.
 func (e TetragonEvent) IsSecurityEvent() bool {
-	return (e.HookKind() != "" || e.Type == "policy-deny" || e.Type == EventProtectionLost) && e.PolicyName != ""
+	return (e.HookKind() != "" || e.Type == "policy-deny" || e.Type == EventProtectionLost || e.Type == EventRolloutBlocked) && e.PolicyName != ""
 }
 
 // HookKind names the hook that produced the event — kprobe, tracepoint, uprobe

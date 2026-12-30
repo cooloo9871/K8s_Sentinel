@@ -51,6 +51,8 @@ type WebhookPayload struct {
 	DropReason  string            `json:"dropReason,omitempty"`
 	// Of a workload a policy no longer selects; Pod is "Kind/name" of it.
 	Lost *k8s.LostDetail `json:"lost,omitempty"`
+	// Of a rollout a policy blocks; Pod is "Kind/name" of the workload.
+	Rollout *k8s.RolloutDetail `json:"rollout,omitempty"`
 }
 
 // ruleType labels the alert with what the rule governs. Content first — a
@@ -62,6 +64,9 @@ type WebhookPayload struct {
 func ruleType(p WebhookPayload) string {
 	if p.Lost != nil {
 		return "Protection lost"
+	}
+	if p.Rollout != nil {
+		return "Rollout blocked"
 	}
 	if p.NetDest != "" || p.NetSrc != "" {
 		return "Network Rule"
@@ -106,6 +111,23 @@ func buildSlackText(p WebhookPayload) string {
 		if l.PodLabels != "" {
 			lines = append(lines, fmt.Sprintf("*Pod labels:* `%s`", l.PodLabels))
 		}
+		return strings.Join(lines, "\n")
+	}
+	if r := p.Rollout; r != nil {
+		lines = append(lines, fmt.Sprintf("*Workload:* %s `%s/%s`", r.Kind, p.Namespace, r.Name))
+		if r.NewImage != "" {
+			image := "`" + r.NewImage + "`"
+			if r.OldImage != "" {
+				image = "`" + r.OldImage + "` → " + image
+			}
+			lines = append(lines, "*Image:* "+image)
+		}
+		stopped := make([]string, len(r.Stopped))
+		for i, s := range r.Stopped {
+			stopped[i] = fmt.Sprintf("`%s` ×%d", s.Name, s.Count)
+		}
+		lines = append(lines, "*Stopped:* "+strings.Join(stopped, ", "),
+			fmt.Sprintf("*New pods:* %d restarting", r.Restarting), fmt.Sprintf("*Old pods:* %d running", r.Serving))
 		return strings.Join(lines, "\n")
 	}
 	lines = append(lines, fmt.Sprintf("*Pod:* `%s/%s`", p.Namespace, p.Pod))
@@ -616,6 +638,7 @@ func (d *Dispatcher) post(rule AlertRule, evt k8s.TetragonEvent, severity, coold
 		NetSrc:     evt.NetSrc,
 		DropReason: evt.DropReason,
 		Lost:       evt.Lost,
+		Rollout:    evt.Rollout,
 	}
 	buildPayload(&payload)
 	body, err := json.Marshal(payload)
