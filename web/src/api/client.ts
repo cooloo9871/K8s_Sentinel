@@ -317,6 +317,8 @@ export interface SignedPolicyRecord {
   namespaces?: string[]
   // What was found of its images the last time someone opened them.
   found?: SignedImageCounts
+  // A binding of the policy is for no namespace: its selector cannot be read.
+  bindingUnread?: boolean
 }
 
 export interface SignedImageCounts {
@@ -351,6 +353,8 @@ export interface SignedImagesPageData {
   counts: SignedImageCounts
   namespaces: string[]
   asking: number
+  // When "check again" will next ask a registry anything; absent when it would now.
+  againAt?: string
   total: number
   page: number
   pageSize: number

@@ -346,6 +346,11 @@ func (s *session) send(method, rawURL, accept, authorization string, limit int64
 		}
 		resp, err := s.do(client, req, limit)
 		if err != nil {
+			// Named as it is written, not by the address it was found at:
+			// where a name leads inside the network is not for the page.
+			if f, ok := err.(*failure); ok && f.code == CodeAddress {
+				return nil, fail(CodeAddress, "%.255s %s", u.Host, notAllowed)
+			}
 			return nil, err
 		}
 		if resp.status < 300 || resp.status > 399 || resp.status == http.StatusNotModified {
@@ -669,4 +674,14 @@ func sameRegistry(entered, registry string) bool {
 		entered = "docker.io"
 	}
 	return entered == registry
+}
+
+// HasLogin says whether a registry is among those entered with a login.
+func HasLogin(entered []Registry, registry string) bool {
+	for _, r := range entered {
+		if r.Username != "" && sameRegistry(r.Host, registry) {
+			return true
+		}
+	}
+	return false
 }

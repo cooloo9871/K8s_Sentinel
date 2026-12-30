@@ -57,13 +57,19 @@ export function privateKeyInManifest(rawYaml: string): string {
   return isSignedImagesManifest(rawYaml) && rawYaml.includes('PRIVATE KEY') ? PRIVATE_KEY_PASTED : ''
 }
 
-// What the list says of a policy's images: how many were found not signed, and
-// how many could not be checked, the last time someone opened them. The two
-// are never added together, and a policy nobody has looked at says nothing.
-export function foundBadges(found?: { notSigned: number; notChecked: number }): { text: string; signed: boolean }[] {
-  const out: { text: string; signed: boolean }[] = []
-  if (found?.notSigned) out.push({ text: `${found.notSigned} not signed`, signed: true })
-  if (found?.notChecked) out.push({ text: `${found.notChecked} not checked`, signed: false })
+// What the list says of a policy's images, as they were the last time someone
+// opened them: how many are signed, how many not, how many could not be
+// checked. The three are never added together. A policy nobody has looked at
+// says nothing, and so differs from one that was looked at and is all signed.
+// With a binding that cannot be read, what was found is not all there is: the
+// signed count is left out, and the list says why.
+export type FoundTone = 'signed' | 'not-signed' | 'not-checked'
+export function foundBadges(found?: { signed: number; notSigned: number; notChecked: number }, bindingUnread?: boolean): { text: string; tone: FoundTone }[] {
+  const out: { text: string; tone: FoundTone }[] = []
+  if (found?.signed && !bindingUnread) out.push({ text: `${found.signed} signed`, tone: 'signed' })
+  if (found?.notSigned) out.push({ text: `${found.notSigned} not signed`, tone: 'not-signed' })
+  if (found?.notChecked) out.push({ text: `${found.notChecked} not checked`, tone: 'not-checked' })
+  if (bindingUnread) out.push({ text: 'Binding not read', tone: 'not-checked' })
   return out
 }
 

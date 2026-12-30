@@ -281,3 +281,60 @@ func toImageSignatureBindingRecord(item unstructured.Unstructured) ImageSignatur
 	}
 	return rec
 }
+
+// ImageSignatureBound is where the bindings of a policy put it.
+type ImageSignatureBound struct {
+	// Namespaces are those the bindings that can be read are for.
+	Namespaces map[string]bool
+	// Unread names the bindings whose selector cannot be read. They are for
+	// no namespace.
+	Unread []string
+}
+
+// ImageSignatureBindingNamespaces says where each policy that has a binding
+// is bound: the namespaces its bindings select, as the cluster's namespaces
+// are labelled now. A policy without a binding is not in the answer. The
+// second answer is the cluster's namespaces.
+func (s *Store) ImageSignatureBindingNamespaces(ctx context.Context) (map[string]ImageSignatureBound, map[string]bool, error) {
+	bindings, err := s.client.Resource(imageSigBindingGVR).List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return nil, nil, imageSigErr(err)
+	}
+	labelled := map[string]map[string]string{}
+	if s.typed != nil {
+		namespaces, err := s.typed.CoreV1().Namespaces().List(ctx, fromCache)
+		if err != nil {
+			return nil, nil, fmt.Errorf("list namespaces: %w", err)
+		}
+		for _, ns := range namespaces.Items {
+			labelled[ns.Name] = ns.Labels
+		}
+	}
+	names := map[string]bool{}
+	for name := range labelled {
+		names[name] = true
+	}
+	return imageSignatureBound(bindings.Items, labelled), names, nil
+}
+
+func imageSignatureBound(bindings []unstructured.Unstructured, namespaces map[string]map[string]string) map[string]ImageSignatureBound {
+	out := map[string]ImageSignatureBound{}
+	for _, b := range bindings {
+		policy, _, _ := unstructured.NestedString(b.Object, "spec", "policyName")
+		bound := out[policy]
+		if bound.Namespaces == nil {
+			bound.Namespaces = map[string]bool{}
+		}
+		sel, err := ImageSignatureNamespaceSelector(b.Object)
+		if err != nil {
+			bound.Unread = append(bound.Unread, b.GetName())
+		}
+		for name, set := range namespaces {
+			if sel.Matches(labels.Set(set)) {
+				bound.Namespaces[name] = true
+			}
+		}
+		out[policy] = bound
+	}
+	return out
+}

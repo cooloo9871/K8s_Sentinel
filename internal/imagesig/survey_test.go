@@ -15,6 +15,8 @@ type asked struct {
 	answers map[string]Status
 	clock   *time.Time
 	gate    chan struct{}
+	// free are the images whose check asks no registry anything.
+	free map[string]bool
 }
 
 func (a *asked) check(_ context.Context, image, _ string, _ []Key) Result {
@@ -24,7 +26,11 @@ func (a *asked) check(_ context.Context, image, _ string, _ []Key) Result {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 	a.count[image]++
-	return Result{Status: a.answers[image], At: *a.clock}
+	r := Result{Status: a.answers[image], At: *a.clock, Requests: 3}
+	if a.free[image] {
+		r.Requests = 0
+	}
+	return r
 }
 
 func (a *asked) times(image string) int {
@@ -129,6 +135,60 @@ func TestHowOftenAnImageIsAskedAbout(t *testing.T) {
 				t.Errorf("asked %d times, want %d", got, tc.want)
 			}
 		})
+	}
+}
+
+// A check that asked no registry anything (the registry is not entered) may
+// be made again at once: the person may just have entered it. And the page
+// is told when "check again" will next ask anything.
+func TestCheckAgainStraightAfterARegistryWasEntered(t *testing.T) {
+	s, a, now := surveyOf(map[string]Status{"harbor.internal/a": NotChecked, "r.example.com/b": NotSigned, "r.example.com/c": Signed})
+	a.free = map[string]bool{"harbor.internal/a": true}
+	images := []Image{{Name: "harbor.internal/a"}, {Name: "r.example.com/b"}, {Name: "r.example.com/c"}}
+	s.Look(surveyKeys, images, false)
+	s.settle(t)
+	if at := s.AgainAt(surveyKeys, images); !at.IsZero() {
+		t.Errorf("check again would ask about the registry that was not entered, and the page is told to wait until %v", at)
+	}
+
+	// Entered: its check now costs the registry something.
+	*now = now.Add(5 * time.Second)
+	a.free = nil
+	s.Look(surveyKeys, images, true)
+	s.settle(t)
+	if got := a.times("harbor.internal/a"); got != 2 {
+		t.Errorf("after the registry was entered, check again asked %d times, want 2", got)
+	}
+	if got := a.times("r.example.com/b"); got != 1 {
+		t.Errorf("an image not signed 5 s ago was asked about %d times, want 1", got)
+	}
+	// Nothing would be asked now: the first is the unsigned image, 30 s
+	// after its answer.
+	if at, want := s.AgainAt(surveyKeys, images), now.Add(25*time.Second); !at.Equal(want) {
+		t.Errorf("check again will next ask at %v, want %v", at, want)
+	}
+	for i := 0; i < 20; i++ {
+		s.Look(surveyKeys, images, true)
+		s.settle(t)
+	}
+	if a.times("harbor.internal/a") != 2 || a.times("r.example.com/b") != 1 || a.times("r.example.com/c") != 1 {
+		t.Errorf("pressed 20 times within the 30 s: %v", a.count)
+	}
+	*now = now.Add(25 * time.Second)
+	if at := s.AgainAt(surveyKeys, images); !at.IsZero() {
+		t.Errorf("30 s after the answer check again asks, and the page is told to wait until %v", at)
+	}
+
+	// All signed: nothing to ask again for a day.
+	s, _, now = surveyOf(map[string]Status{"r.example.com/c": Signed})
+	images = []Image{{Name: "r.example.com/c"}}
+	if at := s.AgainAt(surveyKeys, images); !at.IsZero() {
+		t.Errorf("nothing is known yet, and the page is told to wait until %v", at)
+	}
+	s.Look(surveyKeys, images, false)
+	s.settle(t)
+	if at, want := s.AgainAt(surveyKeys, images), now.Add(24*time.Hour); !at.Equal(want) {
+		t.Errorf("all signed: check again will next ask at %v, want %v", at, want)
 	}
 }
 
