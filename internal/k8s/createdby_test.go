@@ -38,7 +38,7 @@ func TestCreatedBySurvivesEveryEditPath(t *testing.T) {
 	}
 
 	// Created in Sentinel, by admin.
-	if err := s.Apply(ctx, tp, "admin"); err != nil {
+	if _, err := s.Apply(ctx, tp, "admin"); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "watch-nginx", "admin", "after create")
@@ -49,7 +49,7 @@ func TestCreatedBySurvivesEveryEditPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Apply(ctx, tp, ""); err != nil {
+	if _, err := s.Apply(ctx, tp, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "watch-nginx", "admin", "after a form edit")
@@ -60,7 +60,7 @@ func TestCreatedBySurvivesEveryEditPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.ApplyRaw(ctx, rec.RawYAML, ""); err != nil {
+	if _, err := s.ApplyRaw(ctx, rec.RawYAML, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "watch-nginx", "admin", "after a YAML edit")
@@ -68,7 +68,7 @@ func TestCreatedBySurvivesEveryEditPath(t *testing.T) {
 	// And a YAML edit that REMOVES the annotation block entirely — an operator
 	// pruning metadata they did not recognise.
 	pruned := strings.ReplaceAll(rec.RawYAML, "sentinel.io/created-by: admin", "pruned: 'true'")
-	if err := s.ApplyRaw(ctx, pruned, ""); err != nil {
+	if _, err := s.ApplyRaw(ctx, pruned, ""); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "watch-nginx", "admin", "after a YAML edit that dropped the annotation")
@@ -97,13 +97,13 @@ func TestAnEditAdoptsAnUnattributedPolicy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := s.Apply(ctx, tp, "editor"); err != nil {
+	if _, err := s.Apply(ctx, tp, "editor"); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "pre-annotation", "editor", "after an edit adopted it")
 
 	// A second editor does not steal it.
-	if err := s.Apply(ctx, tp, "someone-else"); err != nil {
+	if _, err := s.Apply(ctx, tp, "someone-else"); err != nil {
 		t.Fatal(err)
 	}
 	assertCreatedBy(t, s, "pre-annotation", "editor", "after a second editor saved")

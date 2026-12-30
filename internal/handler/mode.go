@@ -2,6 +2,7 @@ package handler
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
@@ -69,7 +70,12 @@ func setMode(store *k8s.Store) http.HandlerFunc {
 				auditOf(r).now(now)
 				auditOf(r).didPartOf()
 			}
-			auditOf(r).cause(err)
+			// By name when the names are known; else what the cluster said,
+			// which the entry does not quote.
+			var still *k8s.ErrStillEnforcing
+			if !errors.As(err, &still) {
+				auditOf(r).cause(err)
+			}
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "Not every policy was set to Monitoring. " + err.Error()})
 			return
 		}

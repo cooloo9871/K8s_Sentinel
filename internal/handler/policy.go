@@ -10,6 +10,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"sigs.k8s.io/yaml"
 
+	"github.com/cooloo9871/K8s_Sentinel/internal/audit"
 	"github.com/cooloo9871/K8s_Sentinel/internal/k8s"
 	"github.com/cooloo9871/K8s_Sentinel/internal/policy"
 )
@@ -94,7 +95,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			}
 		}
 		if req.Source == "yaml" {
-			if err := store.ApplyRaw(r.Context(), req.RawYAML, createdBy); err != nil {
+			if _, err := store.ApplyRaw(r.Context(), req.RawYAML, createdBy); err != nil {
 				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 				return
@@ -119,7 +120,7 @@ func createPolicy(store *k8s.Store) http.HandlerFunc {
 			writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
 			return
 		}
-		if err := store.Apply(r.Context(), tp, createdBy); err != nil {
+		if _, err := store.Apply(r.Context(), tp, createdBy); err != nil {
 			if errors.Is(err, k8s.ErrReserved) {
 				auditOf(r).cause(err)
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
@@ -199,13 +200,15 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 				return
 			}
 			auditPolicy(r, store, ns, urlName, true)
-			if err := store.ApplyRaw(r.Context(), req.RawYAML, editor); err != nil {
+			changing, err := store.ApplyRaw(r.Context(), req.RawYAML, editor)
+			if err != nil {
 				auditOf(r).cause(err)
-				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				if !refusedAsChanging(w, err) {
+					writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
+				}
 				return
 			}
-			auditPolicy(r, store, ns, urlName, false)
-			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+			answerChange(w, r, store, ns, urlName, changing)
 			return
 		}
 
@@ -236,17 +239,68 @@ func updatePolicy(store *k8s.Store) http.HandlerFunc {
 			return
 		}
 		auditPolicy(r, store, ns, urlName, true)
-		if err := store.Apply(r.Context(), tp, editor); err != nil {
-			if errors.Is(err, k8s.ErrReserved) {
-				auditOf(r).cause(err)
+		changing, err := store.Apply(r.Context(), tp, editor)
+		if err != nil {
+			auditOf(r).cause(err)
+			switch {
+			case refusedAsChanging(w, err):
+			case errors.Is(err, k8s.ErrReserved):
 				writeJSON(w, http.StatusBadRequest, map[string]string{"error": err.Error()})
-				return
+			default:
+				writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			}
-			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to apply policy"})
 			return
 		}
-		auditPolicy(r, store, ns, urlName, false)
+		answerChange(w, r, store, ns, urlName, changing)
+	}
+}
+
+// refusedAsChanging answers for a change of a policy that is being changed.
+func refusedAsChanging(w http.ResponseWriter, err error) bool {
+	var changing *k8s.ErrChanging
+	if !errors.As(err, &changing) {
+		return false
+	}
+	writeJSON(w, http.StatusConflict, map[string]string{"error": changing.Error()})
+	return true
+}
+
+// answerChange answers for an edit that was taken. One that goes on by itself
+// is not yet so: the entry gets the policy as it was asked for, how it ends is
+// an entry of its own (see BridgeAudit), and the list says how far it is.
+func answerChange(w http.ResponseWriter, r *http.Request, store *k8s.Store, namespace, name string, changing bool) {
+	if !changing {
+		auditPolicy(r, store, namespace, name, false)
 		writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		return
+	}
+	if raw, ok := store.Asked(r.Context(), name, namespace); ok {
+		auditOf(r).now(audit.Manifest(raw))
+	}
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "changing"})
+}
+
+// applyWithoutBridge makes at once the change of a policy that waits for the
+// nodes, or that was not made because they did not load its temporary policy.
+func applyWithoutBridge(store *k8s.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := chi.URLParam(r, "name")
+		namespace := r.URL.Query().Get("namespace")
+		if refuseOutside(w, r, namespace) {
+			return
+		}
+		auditPolicy(r, store, namespace, name, true)
+		err := store.ApplyWithoutBridge(r.Context(), name, namespace, usernameFromCtx(r))
+		switch {
+		case err == nil:
+			auditPolicy(r, store, namespace, name, false)
+			writeJSON(w, http.StatusOK, map[string]string{"status": "updated"})
+		case errors.Is(err, k8s.ErrNotChanging), errors.Is(err, k8s.ErrChangedSince):
+			writeJSON(w, http.StatusConflict, map[string]string{"error": err.Error()})
+		default:
+			auditOf(r).cause(err)
+			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": err.Error()})
+		}
 	}
 }
 
@@ -279,9 +333,15 @@ func deletePolicy(store *k8s.Store) http.HandlerFunc {
 		}
 
 		auditPolicy(r, store, namespace, name, true)
-		if err := store.Delete(r.Context(), name, namespace); err != nil {
+		held, err := store.Delete(r.Context(), name, namespace)
+		if err != nil {
 			auditOf(r).cause(err)
 			writeJSON(w, http.StatusInternalServerError, map[string]string{"error": "failed to delete policy"})
+			return
+		}
+		if held != "" {
+			// Asked of the cluster, and not gone: not "deleted".
+			writeJSON(w, http.StatusAccepted, map[string]string{"status": "deleting", "held": held})
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "deleted"})

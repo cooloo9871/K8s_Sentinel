@@ -61,9 +61,11 @@ type PolicyRecord struct {
 	// not made: see bridge.go.
 	Change     *PolicyChange `json:"change,omitempty"`
 	NotChanged string        `json:"notChanged,omitempty"`
-	CreatedBy  string        `json:"createdBy"` // sentinel username or "k8s-apply"
-	CreatedAt  string        `json:"createdAt"`
-	RawYAML    string        `json:"rawYaml"`
+	// That change can be made without a bridge: see ApplyWithoutBridge.
+	CanApply  bool   `json:"canApply,omitempty"`
+	CreatedBy string `json:"createdBy"` // sentinel username or "k8s-apply"
+	CreatedAt string `json:"createdAt"`
+	RawYAML   string `json:"rawYaml"`
 }
 
 // Store manages TracingPolicy and TracingPolicyNamespaced CRDs.
@@ -921,35 +923,30 @@ func (s *Store) Get(ctx context.Context, name, namespace string) (PolicyRecord, 
 	return toRecord(*item, scope)
 }
 
-// Apply creates or updates a policy from a TracingPolicy struct.
-func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy string) error {
+// Apply creates a policy from a TracingPolicy struct, or changes the one
+// there is. It reports whether a change was started that goes on by itself:
+// see apply.
+func (s *Store) Apply(ctx context.Context, tp policy.TracingPolicy, createdBy string) (changing bool, err error) {
 	data, err := json.Marshal(tp)
 	if err != nil {
-		return fmt.Errorf("marshal policy: %w", err)
+		return false, fmt.Errorf("marshal policy: %w", err)
 	}
 	obj := &unstructured.Unstructured{}
 	if err := json.Unmarshal(data, &obj.Object); err != nil {
-		return fmt.Errorf("unmarshal to unstructured: %w", err)
+		return false, fmt.Errorf("unmarshal to unstructured: %w", err)
 	}
-
-	name := tp.Metadata.Name
-	ns := tp.Metadata.Namespace
-
-	if ns != "" {
-		return s.applyNamespaced(ctx, ns, name, obj, createdBy)
-	}
-	return s.applyCluster(ctx, name, obj, createdBy)
+	return s.apply(ctx, obj, createdBy)
 }
 
 // ApplyRaw applies a raw YAML string to the cluster, detecting scope from the namespace field.
-func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) error {
+func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) (changing bool, err error) {
 	jsonBytes, err := yaml.YAMLToJSON([]byte(rawYAML))
 	if err != nil {
-		return fmt.Errorf("invalid YAML: %w", err)
+		return false, fmt.Errorf("invalid YAML: %w", err)
 	}
 	obj := &unstructured.Unstructured{}
 	if err := json.Unmarshal(jsonBytes, &obj.Object); err != nil {
-		return fmt.Errorf("unmarshal YAML: %w", err)
+		return false, fmt.Errorf("unmarshal YAML: %w", err)
 	}
 
 	// The YAML editor shows the object as the cluster returned it, so an edited
@@ -960,38 +957,34 @@ func (s *Store) ApplyRaw(ctx context.Context, rawYAML string, createdBy string) 
 	obj.SetResourceVersion("")
 	obj.SetUID("")
 	obj.SetManagedFields(nil)
-
-	name := obj.GetName()
-	ns := obj.GetNamespace()
-
-	if ns != "" {
-		return s.applyNamespaced(ctx, ns, name, obj, createdBy)
-	}
-	return s.applyCluster(ctx, name, obj, createdBy)
+	return s.apply(ctx, obj, createdBy)
 }
 
-// Delete removes a policy by name and optional namespace.
-func (s *Store) Delete(ctx context.Context, name, namespace string) error {
+// Delete removes a policy by name and optional namespace. held says what
+// keeps it in the cluster after that, when something does: it is being
+// deleted then, and not gone.
+func (s *Store) Delete(ctx context.Context, name, namespace string) (held string, err error) {
 	// Its bridge first: left for a moment after the policy, it would go on
 	// stopping what the policy was deleted to let through.
-	orig, err := s.policies(namespace).Get(ctx, name, metav1.GetOptions{})
+	ri := s.policies(namespace)
+	orig, err := ri.Get(ctx, name, metav1.GetOptions{})
 	if err == nil && s.isBridge(orig) {
-		return fmt.Errorf("delete policy %q: not found", name)
+		return "", fmt.Errorf("delete policy %q: not found", name)
 	}
 	if err == nil {
 		if _, err := s.dropBridgeOf(ctx, namespace, orig, "the policy was deleted"); err != nil {
-			return fmt.Errorf("delete policy %q: %w", name, err)
+			return "", fmt.Errorf("delete policy %q: %w", name, err)
 		}
 	}
-	if namespace != "" {
-		err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(namespace).Delete(ctx, name, metav1.DeleteOptions{})
-	} else {
-		err = s.client.Resource(tracingPolicyGVR).Delete(ctx, name, metav1.DeleteOptions{})
+	if err := ri.Delete(ctx, name, metav1.DeleteOptions{}); err != nil {
+		return "", fmt.Errorf("delete policy %q: %w", name, err)
 	}
-	if err != nil {
-		return fmt.Errorf("delete policy %q: %w", name, err)
+	if now, err := ri.Get(ctx, name, metav1.GetOptions{}); err == nil && orig != nil && now.GetUID() == orig.GetUID() {
+		if held = heldBy(now); held == "" {
+			held = "it is still there"
+		}
 	}
-	return nil
+	return held, nil
 }
 
 // noisyLabelPrefixes are auto-generated labels that are not useful as pod selectors.
@@ -1469,7 +1462,34 @@ func (s *Store) StopEnforcing(ctx context.Context) (left []string, err error) {
 			left = append(left, strings.TrimPrefix(bridge, "/"))
 		}
 	}
-	return left, errors.Join(failed...)
+	if len(failed) == 0 {
+		return left, nil
+	}
+	// What the cluster said is for the log. The answer is what is still in
+	// force, by name.
+	log.Printf("set all to Monitoring: %v", errors.Join(failed...))
+	records, err = s.List(ctx)
+	if err != nil {
+		return left, errors.Join(failed...)
+	}
+	var still []string
+	for _, r := range records {
+		if r.Mode != "Monitoring" {
+			still = append(still, strings.TrimPrefix(policyKey(r.Namespace, r.Name), "/"))
+		}
+	}
+	if len(still) == 0 {
+		return left, nil
+	}
+	return left, &ErrStillEnforcing{Names: still}
+}
+
+// ErrStillEnforcing names the policies that Set all to Monitoring could not
+// switch.
+type ErrStillEnforcing struct{ Names []string }
+
+func (e *ErrStillEnforcing) Error() string {
+	return "Still in Protect: " + strings.Join(e.Names, ", ") + "."
 }
 
 // modeAction is the Tetragon action a mode applies.
@@ -1505,18 +1525,24 @@ func (s *Store) setPolicyAction(ctx context.Context, name, namespace, action str
 	// Written at once, whatever change is under way: this is the switch for
 	// when enforcement is what is hurting. A bridge to Protect would go on
 	// killing until the next look at it.
-	if left, err = s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring"); err != nil {
-		return "", err
+	// A bridge that will not go is said, and the policy is switched all the
+	// same.
+	left, stays := s.dropBridgeOf(ctx, namespace, obj, "ended by Set all to Monitoring")
+	// As it is now: the end of its change may have been written on it.
+	if obj, err = ri.Get(ctx, name, metav1.GetOptions{}); err != nil {
+		return left, errors.Join(stays, err)
 	}
 	changed, held := rewriteActions(obj.Object, action)
 	if changed == 0 {
-		if held > 0 {
+		if held > 0 && stays == nil {
 			return left, ErrUnconditional
 		}
-		return left, nil // nothing to switch — leave the object untouched
+		return left, stays // nothing to switch — leave the object untouched
 	}
-	_, err = ri.Update(ctx, obj, metav1.UpdateOptions{})
-	return left, err
+	if _, err = ri.Update(ctx, obj, metav1.UpdateOptions{}); err != nil && stays == nil {
+		return left, err
+	}
+	return left, errors.Join(stays, err)
 }
 
 // ErrUnconditional says a policy was asked to enforce and has nothing that can:
@@ -1623,48 +1649,48 @@ func preserveCreatedBy(obj, existing *unstructured.Unstructured) {
 	}
 }
 
-func (s *Store) applyCluster(ctx context.Context, name string, obj *unstructured.Unstructured, createdBy string) error {
+// apply makes a policy, or changes the one there is under its name: cluster
+// scoped without a namespace. A policy that is there is not written over at
+// once: Tetragon would unload it and load it again, and stop nothing
+// meanwhile. The change is started (see beginChange) and goes on by itself;
+// changing says so. Nothing is started for content that is there already.
+func (s *Store) apply(ctx context.Context, obj *unstructured.Unstructured, createdBy string) (changing bool, err error) {
 	if reserved(obj) {
-		return ErrReserved
+		return false, ErrReserved
 	}
+	ri := s.policies(obj.GetNamespace())
 	setCreatedByAnnotation(obj, createdBy)
-	_, err := s.client.Resource(tracingPolicyGVR).Create(ctx, obj, metav1.CreateOptions{})
-	if err == nil {
-		return nil
+	_, err = ri.Create(ctx, obj, metav1.CreateOptions{})
+	if err == nil || !k8serrors.IsAlreadyExists(err) {
+		return false, err
 	}
-	if !k8serrors.IsAlreadyExists(err) {
-		return err
-	}
-	existing, err := s.client.Resource(tracingPolicyGVR).Get(ctx, name, metav1.GetOptions{})
+	existing, err := ri.Get(ctx, obj.GetName(), metav1.GetOptions{})
 	if err != nil {
-		return err
+		return false, err
 	}
 	obj.SetResourceVersion(existing.GetResourceVersion())
 	preserveCreatedBy(obj, existing)
-	_, err = s.client.Resource(tracingPolicyGVR).Update(ctx, obj, metav1.UpdateOptions{})
-	return err
-}
-
-func (s *Store) applyNamespaced(ctx context.Context, ns, name string, obj *unstructured.Unstructured, createdBy string) error {
-	if reserved(obj) {
-		return ErrReserved
+	// The mark of its last change is Sentinel's: an edit neither sets it nor
+	// takes it away.
+	ann := obj.GetAnnotations()
+	delete(ann, annotationLastChange)
+	if mark, ok := existing.GetAnnotations()[annotationLastChange]; ok {
+		if ann == nil {
+			ann = map[string]string{}
+		}
+		ann[annotationLastChange] = mark
 	}
-	setCreatedByAnnotation(obj, createdBy)
-	_, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Create(ctx, obj, metav1.CreateOptions{})
-	if err == nil {
-		return nil
+	obj.SetAnnotations(ann)
+	if specHash(obj) == specHash(existing) && metaOf(obj) == metaOf(existing) {
+		// As asked already, unless it is being made something else.
+		if current, err := s.bridgeOf(ctx, obj.GetNamespace(), string(existing.GetUID())); err != nil {
+			return false, err
+		} else if current != nil {
+			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
+		}
+		return false, nil
 	}
-	if !k8serrors.IsAlreadyExists(err) {
-		return err
-	}
-	existing, err := s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Get(ctx, name, metav1.GetOptions{})
-	if err != nil {
-		return err
-	}
-	obj.SetResourceVersion(existing.GetResourceVersion())
-	preserveCreatedBy(obj, existing)
-	_, err = s.client.Resource(tracingPolicyNamespacedGVR).Namespace(ns).Update(ctx, obj, metav1.UpdateOptions{})
-	return err
+	return s.beginChange(ctx, existing, obj, true, "edit", detectMode(obj.Object), createdBy)
 }
 
 func toRecord(item unstructured.Unstructured, scope string) (PolicyRecord, error) {

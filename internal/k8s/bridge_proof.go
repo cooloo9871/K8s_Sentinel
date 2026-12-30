@@ -124,7 +124,7 @@ func bridgeProof(key []byte, b *unstructured.Unstructured) string {
 		ann[annotationBridgeFor], ann[annotationBridgeForUID], ann[annotationBridgeFrom],
 		ann[annotationBridgeBy], ann[annotationBridgeStarted],
 		ann[annotationBridgeWhat], ann[annotationBridgeWas], ann[annotationBridgeTo],
-		specHash(b),
+		specHash(b), ann[annotationBridgeMeta],
 	})
 	mac := hmac.New(sha256.New, key)
 	mac.Write(said)
@@ -147,6 +147,12 @@ func (s *Store) isBridge(item *unstructured.Unstructured) bool {
 	if s.bridges.isMaking(policyKey(item.GetNamespace(), item.GetName())) {
 		return true
 	}
+	return s.proven(item)
+}
+
+// proven reports whether an object carries the proof that Sentinel made it,
+// as it is.
+func (s *Store) proven(item *unstructured.Unstructured) bool {
 	given, err := hex.DecodeString(item.GetAnnotations()[annotationBridgeProof])
 	if err != nil || len(given) == 0 {
 		return false

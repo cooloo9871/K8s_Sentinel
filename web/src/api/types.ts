@@ -40,6 +40,8 @@ export interface PolicyRecord {
   change?: { mode?: string; loaded: number; of: number }
   /** Why the last change was not made. */
   notChanged?: string
+  // That change can be made without a temporary policy.
+  canApply?: boolean
   /** The workload ("Kind/name") an image lock was made for. */
   imageLock?: string
   /** The image an image lock in Protect keeps from starting. */

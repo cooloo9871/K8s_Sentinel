@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -59,6 +60,19 @@ const (
 	annotationBridgeWhat = "sentinel.io/bridge-what"
 	annotationBridgeWas  = "sentinel.io/bridge-was"
 	annotationBridgeTo   = "sentinel.io/bridge-to"
+	// The labels and annotations the policy gets with the bridge's content,
+	// when the change is of those too: an edit. Without it they stay.
+	annotationBridgeMeta = "sentinel.io/bridge-meta"
+
+	// On the policy, written with the bridge's content and never alone but
+	// for a bridge that the cluster will neither remove nor let be changed:
+	// "written:<uid>" when the bridge of that uid has written the policy, and
+	// "ended:<uid>" when its change is over, one beside the other with a comma
+	// between. Either way that bridge does not
+	// write the policy again, whatever else of the change is forgotten: a
+	// Sentinel that starts without its Audit Log would otherwise take a bridge
+	// that is still there for a change still to be made.
+	annotationLastChange = "sentinel.io/last-change"
 )
 
 var (
@@ -118,6 +132,9 @@ type BridgeOutcome struct {
 	// LeftEnforcing: and it is still in Protect.
 	Left          string
 	LeftEnforcing bool
+	// Unbridged: the policy was written without waiting for the nodes, because
+	// someone asked for that.
+	Unbridged bool
 	// Lost: the bridge lost its proof half way, or was removed by someone
 	// else. What is said is of the policy as it is now, by what this Sentinel
 	// remembered of the change, and not of a change followed to its end.
@@ -200,6 +217,9 @@ type bridgeState struct {
 type bridgeFailure struct {
 	why string
 	at  time.Time
+	// The bridge of the change, when the change can be made without one: the
+	// agents did not load it.
+	bridge *unstructured.Unstructured
 }
 
 type bridgeCall struct {
@@ -292,8 +312,24 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 		if held > 0 {
 			return false, ErrUnconditional
 		}
+		// In that mode already, and being taken out of it: not "done".
+		if current, err := s.bridgeOf(ctx, namespace, string(orig.GetUID())); err != nil {
+			return false, err
+		} else if current != nil {
+			return false, &ErrChanging{By: current.GetAnnotations()[annotationBridgeBy]}
+		}
 		return false, nil
 	}
+	return s.beginChange(ctx, orig, target, false, "mode", mode, by)
+}
+
+// beginChange starts the change of a policy to what target is: its spec, and
+// with meta its labels and annotations too. It reports whether a change was
+// started: false is a cluster with no agent, where the policy is written at
+// once.
+func (s *Store) beginChange(ctx context.Context, orig, target *unstructured.Unstructured, meta bool, what, to, by string) (started bool, err error) {
+	name, namespace := orig.GetName(), orig.GetNamespace()
+	ri := s.policies(namespace)
 	agents, err := s.agentsThere(ctx)
 	if err != nil {
 		return false, fmt.Errorf("the Tetragon agents could not be listed, so the policy was not changed: %w", err)
@@ -310,22 +346,26 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 		s.bridges.mu.Unlock()
 		return false, nil
 	}
+	annotations := map[string]any{
+		annotationBridgeFor:     name,
+		annotationBridgeForUID:  string(orig.GetUID()),
+		annotationBridgeFrom:    specHash(orig),
+		annotationBridgeBy:      by,
+		annotationBridgeStarted: time.Now().UTC().Format(time.RFC3339Nano),
+		annotationBridgeWhat:    what,
+		annotationBridgeWas:     detectMode(orig.Object),
+		annotationBridgeTo:      to,
+	}
+	if meta {
+		annotations[annotationBridgeMeta] = metaOf(target)
+	}
 	bridge := &unstructured.Unstructured{Object: map[string]any{
 		"apiVersion": orig.GetAPIVersion(),
 		"kind":       orig.GetKind(),
 		"metadata": map[string]any{
-			"name":   bridgeName(string(orig.GetUID())),
-			"labels": map[string]any{BridgeLabel: "true"},
-			"annotations": map[string]any{
-				annotationBridgeFor:     name,
-				annotationBridgeForUID:  string(orig.GetUID()),
-				annotationBridgeFrom:    specHash(orig),
-				annotationBridgeBy:      by,
-				annotationBridgeStarted: time.Now().UTC().Format(time.RFC3339Nano),
-				annotationBridgeWhat:    "mode",
-				annotationBridgeWas:     detectMode(orig.Object),
-				annotationBridgeTo:      mode,
-			},
+			"name":        bridgeName(string(orig.GetUID())),
+			"labels":      map[string]any{BridgeLabel: "true"},
+			"annotations": annotations,
 		},
 		"spec": runtime.DeepCopyJSONValue(specOf(target)),
 	}}
@@ -371,7 +411,7 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 	}
 	b.mu.Lock()
 	key := policyKey(namespace, name)
-	b.changing[key] = &bridgeState{by: by, change: PolicyChange{Mode: mode, Of: agents}}
+	b.changing[key] = &bridgeState{by: by, change: PolicyChange{Mode: to, Of: agents}}
 	delete(b.failed, key)
 	b.names[bridgeKey] = bridgeOf{policy: name}
 	b.known[string(made.GetUID())] = knownOf(made)
@@ -385,6 +425,78 @@ func (s *Store) BeginModeSwitch(ctx context.Context, name, namespace, mode, by s
 		}
 	}
 	return true, nil
+}
+
+// metaOf is the labels and annotations of an object, as a bridge records them
+// for its policy. Not the mark of the policy's last change: that is the
+// bridge's to write.
+func metaOf(obj *unstructured.Unstructured) string {
+	ann := map[string]string{}
+	for k, v := range obj.GetAnnotations() {
+		if k != annotationLastChange {
+			ann[k] = v
+		}
+	}
+	labels := obj.GetLabels()
+	if labels == nil {
+		labels = map[string]string{}
+	}
+	data, _ := json.Marshal(map[string]map[string]string{"labels": labels, "annotations": ann})
+	return string(data)
+}
+
+// isTarget reports whether a policy is what its bridge is to make of it.
+func isTarget(orig, bridge *unstructured.Unstructured) bool {
+	if specHash(orig) != specHash(bridge) {
+		return false
+	}
+	meta, recorded := bridge.GetAnnotations()[annotationBridgeMeta]
+	return !recorded || metaOf(orig) == meta
+}
+
+// bridged is the policy as its bridge makes it: the one write of a change.
+func bridged(orig, bridge *unstructured.Unstructured) *unstructured.Unstructured {
+	next := orig.DeepCopy()
+	next.Object["spec"] = runtime.DeepCopyJSONValue(specOf(bridge))
+	var meta struct{ Labels, Annotations map[string]string }
+	if recorded, ok := bridge.GetAnnotations()[annotationBridgeMeta]; ok && json.Unmarshal([]byte(recorded), &meta) == nil {
+		if len(meta.Labels) == 0 {
+			meta.Labels = nil
+		}
+		// The mark is not the bridge's to take away.
+		if mark, ok := orig.GetAnnotations()[annotationLastChange]; ok {
+			if meta.Annotations == nil {
+				meta.Annotations = map[string]string{}
+			}
+			meta.Annotations[annotationLastChange] = mark
+		}
+		next.SetLabels(meta.Labels)
+		next.SetAnnotations(meta.Annotations)
+	}
+	return next
+}
+
+// marked sets on a policy what the bridge of that uid has done with it. What
+// it was told of changes that are over stays: their bridges may still be
+// there.
+func marked(obj *unstructured.Unstructured, what string, bridge types.UID) {
+	ann := obj.GetAnnotations()
+	if ann == nil {
+		ann = map[string]string{}
+	}
+	marks := []string{}
+	for _, m := range strings.Split(ann[annotationLastChange], ",") {
+		if strings.HasPrefix(m, "ended:") && m != "ended:"+string(bridge) {
+			marks = append(marks, m)
+		}
+	}
+	ann[annotationLastChange] = strings.Join(append(marks, what+":"+string(bridge)), ",")
+	obj.SetAnnotations(ann)
+}
+
+// hasMark reports whether a policy says that of the bridge of that uid.
+func hasMark(obj *unstructured.Unstructured, what, bridge string) bool {
+	return slices.Contains(strings.Split(obj.GetAnnotations()[annotationLastChange], ","), what+":"+bridge)
 }
 
 func (b *bridges) init() {
@@ -435,6 +547,7 @@ func (s *Store) MarkChanging(records []PolicyRecord) {
 				continue
 			}
 			records[i].NotChanged = f.why
+			records[i].CanApply = f.bridge != nil
 		}
 	}
 }
@@ -613,7 +726,12 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 	out := outcomeOf(bridge)
 	state := &bridgeState{by: out.By, change: PolicyChange{Mode: out.To}}
 	end := func(o BridgeOutcome, short string) (*bridgeState, bool) {
-		s.endBridge(ctx, bridge, o, short)
+		s.endBridge(ctx, bridge, o, short, 0)
+		return nil, true
+	}
+	// The agents did not take the bridge: the change can be made without one.
+	offer := func(o BridgeOutcome, short string) (*bridgeState, bool) {
+		s.endBridge(ctx, bridge, o, short, endOffer)
 		return nil, true
 	}
 	// Its outcome is written, by a Sentinel that did not get to remove it:
@@ -632,7 +750,11 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 	}
 	key, bridgeKey := policyKey(namespace, name), policyKey(namespace, bridge.GetName())
 	switch {
-	case specHash(orig) == specHash(bridge):
+	case hasMark(orig, "ended", out.ID):
+		// Over, and said so by the Sentinel that ended it: only cleared away.
+		s.endBridge(ctx, bridge, out, "", endQuiet)
+		return nil, true
+	case isTarget(orig, bridge):
 		loads := s.loadsOf(ctx, key, orig, false)
 		state.change.Loaded, state.change.Of = len(loads.loaded), loads.waitedFor()
 		if !loads.all() && time.Since(out.Started) < bridgeEndLimit {
@@ -645,12 +767,16 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 			out.Reason = fmt.Sprintf("The policy was changed. No Tetragon agent said it has the change within %d min.", int(bridgeEndLimit.Minutes()))
 		}
 		return end(out, "")
+	case hasMark(orig, "written", out.ID):
+		// Written by this bridge, and no longer what it wrote.
+		out.Reason = "the policy was changed by someone else meanwhile"
+		return end(out, "changed by someone else")
 	case specHash(orig) == ann[annotationBridgeFrom]:
 		loads := s.loadsOf(ctx, bridgeKey, bridge, true)
 		state.change.Of = loads.waitedFor()
 		if node, why := loads.firstFailure(); node != "" {
 			out.Reason = fmt.Sprintf("%s could not load the temporary policy: %s. The policy was not changed.", node, why)
-			return end(out, node+" could not load it")
+			return offer(out, node+" could not load it")
 		}
 		if loads.all() {
 			if err := s.writeBridged(ctx, orig, bridge); err != nil && !k8serrors.IsConflict(err) && !k8serrors.IsNotFound(err) {
@@ -670,7 +796,7 @@ func (s *Store) passBridge(ctx context.Context, bridge *unstructured.Unstructure
 				short = who + " did not load it"
 				out.Reason = fmt.Sprintf("%s did not load the temporary policy within %d s. The policy was not changed.", who, int(bridgeLoadLimit.Seconds()))
 			}
-			return end(out, short)
+			return offer(out, short)
 		}
 		return state, false
 	default:
@@ -706,8 +832,8 @@ func (s *Store) writeBridged(ctx context.Context, orig, bridge *unstructured.Uns
 	if now.GetUID() != bridge.GetUID() || !s.isBridge(now) {
 		return k8serrors.NewNotFound(tracingPolicyGVR.GroupResource(), bridge.GetName())
 	}
-	next := orig.DeepCopy()
-	next.Object["spec"] = runtime.DeepCopyJSONValue(specOf(bridge))
+	next := bridged(orig, bridge)
+	marked(next, "written", bridge.GetUID())
 	_, err = ri.Update(ctx, next, metav1.UpdateOptions{})
 	return err
 }
@@ -735,18 +861,25 @@ func (s *Store) outcomeWritten(out BridgeOutcome) bool {
 // Monitoring, listed from then on as the policy it is, and the Audit Log says
 // so: in the change's own entry when it is known beforehand (a finalizer),
 // in a second one when the delete itself failed. It reports what was left.
-func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured, out BridgeOutcome, short string) (left string, enforcing bool) {
+func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured, out BridgeOutcome, short string, how int) (left string, enforcing bool) {
 	b := &s.bridges
 	ri := s.policies(bridge.GetNamespace())
 	uid := string(bridge.GetUID())
 	b.mu.Lock()
 	b.init()
-	first := !b.recorded[uid]
+	first := !b.recorded[uid] && how&endQuiet == 0
 	b.recorded[uid] = true
 	delete(b.known, uid)
 	record := b.record
+	if how&endQuiet != 0 {
+		record = nil
+	}
 	if first && !out.Changed && !out.Leftover {
-		b.failed[policyKey(out.Namespace, out.Name)] = bridgeFailure{why: short, at: time.Now()}
+		f := bridgeFailure{why: short, at: time.Now()}
+		if how&endOffer != 0 {
+			f.bridge = bridge.DeepCopy()
+		}
+		b.failed[policyKey(out.Namespace, out.Name)] = f
 	}
 	b.mu.Unlock()
 	said := false
@@ -791,7 +924,12 @@ func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured
 		}
 		left, enforcing = s.neutralise(ctx, now, why)
 	}
-	if !said && !again {
+	// As it was, and so a bridge still to whoever reads it without knowing
+	// this: the policy is told that its change is over.
+	if still, err := ri.Get(ctx, bridge.GetName(), metav1.GetOptions{}); err == nil && still.GetUID() == bridge.GetUID() && s.proven(still) {
+		s.markEnded(ctx, bridge)
+	}
+	if !said && !again && how&endQuiet == 0 {
 		log.Printf("bridge: %s/%s: %s", bridge.GetNamespace(), bridge.GetName(), left)
 		if record != nil {
 			record(BridgeOutcome{ID: out.ID, Namespace: out.Namespace, Name: out.Name, By: out.By, Started: out.Started,
@@ -799,6 +937,36 @@ func (s *Store) endBridge(ctx context.Context, bridge *unstructured.Unstructured
 		}
 	}
 	return left, enforcing
+}
+
+// How a bridge is ended, beside the usual: with the offer to make the change
+// without one, and without a word in the Audit Log.
+const (
+	endOffer = 1 << iota
+	endQuiet
+)
+
+// markEnded writes on a bridge's policy that the change is over. This is a
+// write of an annotation alone, which Tetragon before v1.8 takes as a change
+// of the policy and loads it again: it is made only for a bridge that the
+// cluster neither removes nor lets be changed.
+func (s *Store) markEnded(ctx context.Context, bridge *unstructured.Unstructured) {
+	ann := bridge.GetAnnotations()
+	ri := s.policies(bridge.GetNamespace())
+	for range 3 {
+		orig, err := ri.Get(ctx, ann[annotationBridgeFor], metav1.GetOptions{})
+		if err != nil || string(orig.GetUID()) != ann[annotationBridgeForUID] ||
+			hasMark(orig, "ended", string(bridge.GetUID())) {
+			return
+		}
+		marked(orig, "ended", bridge.GetUID())
+		if _, err = ri.Update(ctx, orig, metav1.UpdateOptions{}); err == nil || !k8serrors.IsConflict(err) {
+			if err != nil {
+				log.Printf("bridge: %s/%s: its policy could not be told that the change is over: %v", bridge.GetNamespace(), bridge.GetName(), err)
+			}
+			return
+		}
+	}
 }
 
 // heldBy says what keeps an object in the cluster after a delete, if anything.
@@ -934,7 +1102,7 @@ func (s *Store) dropBridgeOf(ctx context.Context, namespace string, orig *unstru
 	s.bridges.mu.Unlock()
 	out := outcomeOf(current)
 	out.Reason = why
-	said, enforcing := s.endBridge(ctx, current, out, why)
+	said, enforcing := s.endBridge(ctx, current, out, why, 0)
 	if enforcing {
 		return "", errors.New(said)
 	}
@@ -970,7 +1138,7 @@ func (s *Store) ApplyNow(ctx context.Context, name, namespace, by string) error 
 	}
 	out := outcomeOf(bridge)
 	switch {
-	case specHash(orig) == specHash(bridge):
+	case isTarget(orig, bridge):
 	case specHash(orig) == bridge.GetAnnotations()[annotationBridgeFrom]:
 		if err := s.writeBridged(ctx, orig, bridge); err != nil {
 			return err
@@ -978,15 +1146,81 @@ func (s *Store) ApplyNow(ctx context.Context, name, namespace, by string) error 
 	default:
 		return errors.New("the policy was changed by someone else meanwhile")
 	}
-	out.Changed = true
-	out.Reason = "Applied without waiting for the nodes, by " + by + "."
+	out.Changed, out.Unbridged = true, true
+	out.Reason = "Applied without bridge by " + by + "."
 	s.bridges.mu.Lock()
 	delete(s.bridges.changing, policyKey(namespace, name))
 	s.bridges.mu.Unlock()
-	if left, enforcing := s.endBridge(ctx, bridge, out, ""); enforcing {
+	if left, enforcing := s.endBridge(ctx, bridge, out, "", 0); enforcing {
 		return errors.New(left)
 	}
 	return nil
+}
+
+// ErrChangedSince is for a change that was not made and can no longer be: the
+// policy is not what it was when the change was asked for.
+var ErrChangedSince = errors.New("the policy was changed since; edit it again")
+
+// ApplyWithoutBridge makes a change of a policy at once, with no bridge to
+// cover the second or so in which each node loads the policy again: the change
+// that is under way (see ApplyNow), or the last one, which was not made
+// because the agents did not load its bridge. That one is remembered by this
+// Sentinel only, and for as long as the list says "Not changed".
+func (s *Store) ApplyWithoutBridge(ctx context.Context, name, namespace, by string) error {
+	if err := s.ApplyNow(ctx, name, namespace, by); !errors.Is(err, ErrNotChanging) {
+		return err
+	}
+	b := &s.bridges
+	key := policyKey(namespace, name)
+	s.bridges.pass.Lock()
+	defer s.bridges.pass.Unlock()
+	b.mu.Lock()
+	f, ok := b.failed[key]
+	b.mu.Unlock()
+	if !ok || f.bridge == nil || time.Since(f.at) > bridgeFailedFor {
+		return ErrNotChanging
+	}
+	ri := s.policies(namespace)
+	orig, err := ri.Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return err
+	}
+	ann := f.bridge.GetAnnotations()
+	if string(orig.GetUID()) != ann[annotationBridgeForUID] || specHash(orig) != ann[annotationBridgeFrom] {
+		b.mu.Lock()
+		delete(b.failed, key)
+		b.mu.Unlock()
+		return ErrChangedSince
+	}
+	if _, err := ri.Update(ctx, bridged(orig, f.bridge), metav1.UpdateOptions{}); err != nil {
+		if k8serrors.IsConflict(err) {
+			return ErrChangedSince
+		}
+		return err
+	}
+	b.mu.Lock()
+	delete(b.failed, key)
+	b.mu.Unlock()
+	return nil
+}
+
+// Asked is the policy as the change that is under way makes it, for the
+// Audit Log entry of the request that asked for it.
+func (s *Store) Asked(ctx context.Context, name, namespace string) (rawYAML string, ok bool) {
+	orig, err := s.policies(namespace).Get(ctx, name, metav1.GetOptions{})
+	if err != nil {
+		return "", false
+	}
+	bridge, err := s.bridgeOf(ctx, namespace, string(orig.GetUID()))
+	if err != nil || bridge == nil {
+		return "", false
+	}
+	scope := "cluster"
+	if namespace != "" {
+		scope = "namespaced"
+	}
+	rec, err := toRecord(*bridged(orig, bridge), scope)
+	return rec.RawYAML, err == nil
 }
 
 // policyLoadsOn is what the agents of the last asking say of one policy.

@@ -135,9 +135,9 @@ export function PolicyEditPage() {
       setLoading(true)
       try {
         const payload = { source: 'form' as const, form: formValues, action }
-        if (isNew) await policyApi.create(payload)
-        else await policyApi.update(name!, payload, namespace)
-        toast.success('Policy applied')
+        // 202: started, and the list says how far it is.
+        const res = isNew ? await policyApi.create(payload) : await policyApi.update(name!, payload, namespace)
+        if (res?.status !== 202) toast.success('Policy applied')
         navigate('/policies/tracing', { state: { saved: true } })
       } catch (e) {
         // The builder refuses some forms — no rules, a relative binary path —
@@ -161,9 +161,8 @@ export function PolicyEditPage() {
       setLoading(true)
       try {
         const payload = { source: 'yaml' as const, rawYaml: yamlContent }
-        if (isNew) await policyApi.create(payload)
-        else await policyApi.update(name!, payload, namespace)
-        toast.success('Policy applied')
+        const res = isNew ? await policyApi.create(payload) : await policyApi.update(name!, payload, namespace)
+        if (res?.status !== 202) toast.success('Policy applied')
         navigate('/policies/tracing', { state: { saved: true } })
       } catch (e) {
         toast.error(e instanceof Error && e.message ? e.message : 'Failed to apply YAML')

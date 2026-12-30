@@ -5,7 +5,7 @@ import type { PolicyRecord } from '../api/types'
 
 // The server: what the list answers with, read by read. The last answer is
 // repeated. Every read is counted.
-const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '' }))
+const server = vi.hoisted(() => ({ answers: [] as unknown[][], reads: 0, hold: 0, refuse: '', applied: [] as string[], held: '' }))
 const toast = vi.hoisted(() => ({ success: vi.fn(), error: vi.fn() }))
 
 vi.mock('../api/client', async (actual) => ({
@@ -18,7 +18,11 @@ vi.mock('../api/client', async (actual) => ({
       if (answer instanceof Error) throw answer
       return structuredClone(answer)
     },
-    delete: async () => {},
+    delete: async () => server.held ? { status: 202, data: { held: server.held } } : { status: 200 },
+    applyWithoutBridge: async (name: string, namespace?: string) => {
+      if (server.refuse) throw { response: { data: { error: server.refuse } } }
+      server.applied.push(`${namespace}/${name}`)
+    },
     setMode: async () => { if (server.refuse) throw { response: { data: { error: server.refuse } } } },
   },
 }))
@@ -50,6 +54,8 @@ beforeEach(() => {
   server.reads = 0
   server.hold = 0
   server.refuse = ''
+  server.applied = []
+  server.held = ''
   toast.error.mockClear()
   toast.success.mockClear()
 })
@@ -261,5 +267,42 @@ describe('a policy whose mode is being switched', () => {
     await open()
     expect(screen.getByText('Not changed: w2 did not load it')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Edit' })).toBeEnabled()
+    expect(screen.queryByRole('button', { name: 'Apply without bridge' })).toBeNull()
+  })
+
+  it('offers to make it without a temporary policy when it can be, asks first, and reads again', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true })], [policy()]]
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    expect(server.applied).toEqual([])
+    expect(screen.getByRole('alertdialog')).toHaveTextContent('Apply without bridge?')
+    fireEvent.click(screen.getAllByRole('button', { name: 'Apply without bridge' }).slice(-1)[0])
+    await pass(0)
+    expect(server.applied).toEqual(['shop/block-shells'])
+    expect(toast.success).toHaveBeenCalledWith('block-shells: applied')
+    expect(screen.queryByText(/Not changed/)).toBeNull()
+  })
+
+  it('says what the server says when that cannot be done any more', async () => {
+    server.answers = [[policy({ notChanged: 'w2 did not load it', canApply: true })]]
+    server.refuse = 'the policy was changed since; edit it again'
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Apply without bridge' }))
+    fireEvent.click(screen.getAllByRole('button', { name: 'Apply without bridge' }).slice(-1)[0])
+    await pass(0)
+    expect(toast.error).toHaveBeenCalledWith('the policy was changed since; edit it again')
+  })
+})
+
+describe('a policy that the cluster keeps', () => {
+  it('is not said to be deleted', async () => {
+    server.answers = [[policy()]]
+    server.held = 'held by the finalizer example.com/hold'
+    await open()
+    fireEvent.click(screen.getByRole('button', { name: 'Delete' }))
+    fireEvent.click(screen.getAllByRole('button', { name: /^Delete/ }).slice(-1)[0])
+    await pass(0)
+    expect(toast.success).not.toHaveBeenCalled()
+    expect(toast.error).toHaveBeenCalledWith('block-shells is not deleted yet: held by the finalizer example.com/hold')
   })
 })

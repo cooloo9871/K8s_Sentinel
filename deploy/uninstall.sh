@@ -204,10 +204,20 @@ fi
 for kind in tracingpolicies.cilium.io tracingpoliciesnamespaced.cilium.io; do
   served "$kind" || continue
   # Not waited for: one that a finalizer holds would keep this script for ever.
-  del "$kind" -A -l sentinel.io/bridge=true --wait=false
-  $DRY_RUN || kubectl get "$kind" -A -l sentinel.io/bridge=true --no-headers \
-    -o custom-columns='NS:.metadata.namespace,NAME:.metadata.name,HELD:.metadata.finalizers' 2>/dev/null |
-    sed 's/^/  still there, held by a finalizer: /'
+  # A cluster that refuses the delete does not end it either: what stays is
+  # named below.
+  del "$kind" -A -l sentinel.io/bridge=true --wait=false || true
+  # What is still there is named, with whether it kills: that goes on for as
+  # long as a Tetragon runs.
+  $DRY_RUN || kubectl get "$kind" -A -l sentinel.io/bridge=true \
+    -o jsonpath='{range .items[*]}{.metadata.namespace}|{.metadata.name}|{.metadata.finalizers}|{.spec.kprobes[*].selectors[*].matchActions[*].action} {.spec.tracepoints[*].selectors[*].matchActions[*].action} {.spec.uprobes[*].selectors[*].matchActions[*].action} {.spec.lsmhooks[*].selectors[*].matchActions[*].action}{"\n"}{end}' 2>/dev/null |
+    while IFS='|' read -r ns name held actions; do
+      case "$actions" in
+        *Sigkill*) mode="in Protect: it goes on killing while Tetragon runs" ;;
+        *) mode="in Monitoring" ;;
+      esac
+      echo "  still there: ${ns:+$ns/}$name${held:+, held by $held}, $mode"
+    done
 done
 
 # What deploy/install-job.yaml leaves. In kube-system from a version before

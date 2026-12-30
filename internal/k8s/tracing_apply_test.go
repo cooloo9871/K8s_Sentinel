@@ -43,7 +43,7 @@ metadata:
 spec:
   kprobes: []
 `
-	if err := s.ApplyRaw(context.Background(), raw, "admin"); err != nil {
+	if _, err := s.ApplyRaw(context.Background(), raw, "admin"); err != nil {
 		t.Fatalf("ApplyRaw on a cluster-returned manifest failed: %v", err)
 	}
 }

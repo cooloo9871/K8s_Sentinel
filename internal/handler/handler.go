@@ -152,6 +152,7 @@ func New(cfg Config) http.Handler {
 					r.Post("/api/policies/image-lock", createImageLock(cfg.Store))
 					r.Put("/api/policies/{name}", updatePolicy(cfg.Store))
 					r.Put("/api/policies/{name}/mode", setPolicyMode(cfg.Store))
+					r.Post("/api/policies/{name}/apply", applyWithoutBridge(cfg.Store))
 					r.Delete("/api/policies/{name}", deletePolicy(cfg.Store))
 					r.Delete("/api/discovery/profiles", clearDiscoveryProfiles(cfg.Store))
 				})

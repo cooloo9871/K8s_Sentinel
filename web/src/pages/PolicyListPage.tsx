@@ -52,6 +52,7 @@ export function PolicyListPage() {
   const [search, setSearch] = useState('')
   const [nsFilter, setNsFilter] = useState<string[]>([])
   const [deleteTarget, setDeleteTarget] = useState<PolicyRecord | null>(null)
+  const [applyTarget, setApplyTarget] = useState<PolicyRecord | null>(null)
   const [pendingModeChange, setPendingModeChange] = useState<{
     policy: PolicyRecord
     mode: 'Monitoring' | 'Protect'
@@ -168,12 +169,26 @@ export function PolicyListPage() {
   const handleDelete = async () => {
     if (!deleteTarget) return
     try {
-      await policyApi.delete(deleteTarget.name, deleteTarget.namespace)
-      toast.success('Policy deleted')
+      const res = await policyApi.delete(deleteTarget.name, deleteTarget.namespace)
+      // 202: the cluster keeps it, and the list still has it.
+      if (res?.status === 202) toast.error(`${deleteTarget.name} is not deleted yet: ${res.data?.held ?? 'the cluster keeps it'}`)
+      else toast.success('Policy deleted')
       fetchPolicies(false, true)
     } catch {
       toast.error('Failed to delete policy')
     }
+  }
+
+  const handleApply = async () => {
+    if (!applyTarget) return
+    try {
+      await policyApi.applyWithoutBridge(applyTarget.name, applyTarget.namespace)
+      toast.success(`${applyTarget.name}: applied`)
+    } catch (e) {
+      const msg = (e as { response?: { data?: { error?: string } } })?.response?.data?.error
+      toast.error(msg || `Failed to apply ${applyTarget.name}`)
+    }
+    fetchPolicies(false, true)
   }
 
   const handleModeChange = async (p: PolicyRecord, mode: 'Monitoring' | 'Protect') => {
@@ -284,6 +299,11 @@ export function PolicyListPage() {
                             {/* A node's name can be long: it wraps, and stays in its column. */}
                             <Badge variant="destructive" className="mt-1 h-auto max-w-full justify-start rounded-xl text-left whitespace-normal">Not changed: {p.notChanged}</Badge>
                           </div>
+                        )}
+                        {p.canApply && isAdmin && (
+                          <Button variant="outline" size="xs" className="mt-1.5" onClick={() => setApplyTarget(p)}>
+                            Apply without bridge
+                          </Button>
                         )}
                         {p.ownLog && (
                           <Badge variant="destructive" className="mt-1" title="Tetragon writes every event to /var/log/tetragon and this policy records that write, so events never stop and real ones are lost. Exclude /usr/bin/tetragon or that directory.">Records Tetragon's own log</Badge>
@@ -425,6 +445,22 @@ export function PolicyListPage() {
             <Button onClick={handleLock} disabled={!lockWorkload || locking}>
               {locking ? 'Reading the image...' : 'Lock'}
             </Button>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog open={!!applyTarget} onOpenChange={(open) => { if (!open) setApplyTarget(null) }}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Apply without bridge?</AlertDialogTitle>
+            <AlertDialogDescription>
+              <strong>{applyTarget?.name}</strong> is changed at once. Each node stops nothing and records nothing
+              under it for about a second while it loads it again.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction onClick={handleApply}>Apply without bridge</AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
       </AlertDialog>

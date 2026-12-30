@@ -47,6 +47,8 @@ type cluster struct {
 	refuseDelete error
 	// What the server answers to an update of a bridge, when set.
 	refuseUpdate error
+	// When set, only the bridge of this name is refused.
+	refuseOnly string
 	// Every write of a policy, as "verb namespace/name".
 	writes []string
 }
@@ -128,7 +130,7 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 				return true, nil, err
 			}
 			was := stored.(*unstructured.Unstructured)
-			if c.refuseUpdate != nil && strings.HasPrefix(obj.GetName(), bridgePrefix) {
+			if c.refuseUpdate != nil && strings.HasPrefix(obj.GetName(), bridgePrefix) && (c.refuseOnly == "" || c.refuseOnly == obj.GetName()) {
 				return true, nil, c.refuseUpdate
 			}
 			if obj.GetResourceVersion() != was.GetResourceVersion() {
@@ -146,7 +148,7 @@ func newCluster(t *testing.T, policies ...*unstructured.Unstructured) *cluster {
 			c.writes = append(c.writes, "update "+policyKey(obj.GetNamespace(), obj.GetName()))
 		case "delete":
 			a := action.(k8stesting.DeleteAction)
-			if c.refuseDelete != nil && strings.HasPrefix(a.GetName(), bridgePrefix) {
+			if c.refuseDelete != nil && strings.HasPrefix(a.GetName(), bridgePrefix) && (c.refuseOnly == "" || c.refuseOnly == a.GetName()) {
 				return true, nil, c.refuseDelete
 			}
 			// As the API server does with a finalizer: marked, and kept.
@@ -416,7 +418,7 @@ func TestAModeSwitchIsMadeBehindABridge(t *testing.T) {
 	if updates != 1 {
 		t.Errorf("writes: %v", c.writes)
 	}
-	if now.GetAnnotations()[annotationCreatedBy] != "alice" || now.GetLabels()["team"] != "shop" || len(now.GetAnnotations()) != 1 {
+	if now.GetAnnotations()[annotationCreatedBy] != "alice" || now.GetLabels()["team"] != "shop" || len(now.GetAnnotations()) != 2 || now.GetAnnotations()[annotationLastChange] == "" {
 		t.Errorf("the policy's own labels and annotations: %v %v", now.GetLabels(), now.GetAnnotations())
 	}
 }
@@ -457,11 +459,11 @@ func TestABridgeIsNotAPolicy(t *testing.T) {
 	if _, err := s.Get(context.Background(), bridge, "shop"); err == nil {
 		t.Error("the bridge can be opened")
 	}
-	if err := s.Delete(context.Background(), bridge, "shop"); err == nil || len(c.bridges()) != 1 {
+	if _, err := s.Delete(context.Background(), bridge, "shop"); err == nil || len(c.bridges()) != 1 {
 		t.Errorf("the bridge can be deleted as a policy: %v", err)
 	}
 	over := allowlist(bridge, "Post")
-	if err := s.applyNamespaced(context.Background(), "shop", bridge, over, "bob"); !errors.Is(err, ErrReserved) {
+	if _, err := s.apply(context.Background(), over, "bob"); !errors.Is(err, ErrReserved) {
 		t.Errorf("a policy written under the bridge's name: %v", err)
 	}
 	s.MarkChanging(list)
@@ -770,7 +772,7 @@ func TestDeletingOrStoppingRemovesTheBridgeAtOnce(t *testing.T) {
 		c := newCluster(t, allowlist("web-allow", "Post"))
 		s := c.sentinel()
 		s.begin("web-allow", "Protect", "alice")
-		if err := s.Delete(context.Background(), "web-allow", "shop"); err != nil {
+		if _, err := s.Delete(context.Background(), "web-allow", "shop"); err != nil {
 			t.Fatal(err)
 		}
 		if len(c.stored()) != 0 {

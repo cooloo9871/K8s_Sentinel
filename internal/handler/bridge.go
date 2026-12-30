@@ -21,6 +21,12 @@ const (
 	statusIncomplete = http.StatusMultiStatus
 )
 
+// What the entry of a change's end is called: as the request that started it.
+var bridgeActions = map[string]string{
+	"mode": "Set tracing policy mode",
+	"edit": "Update tracing policy",
+}
+
 // BridgeAudit writes how a change of a tracing policy ended. The request that
 // asked for it has its own entry, written before it was answered; this one is
 // written when the change is in force on the nodes, or was given up, which is
@@ -30,7 +36,7 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 	return func(o k8s.BridgeOutcome) {
 		e := audit.Entry{
 			User:      o.By,
-			Action:    "Set tracing policy mode",
+			Action:    bridgeActions[o.What],
 			Kind:      kindTracing,
 			Verb:      verbChange,
 			Namespace: o.Namespace,
@@ -50,11 +56,15 @@ func BridgeAudit(store *audit.Store) func(k8s.BridgeOutcome) {
 		case !o.Changed:
 			e.Status = statusNotChanged
 		default:
-			if len(o.Nodes) == 0 || o.Left != "" {
+			if len(o.Nodes) == 0 && !o.Unbridged || o.Left != "" {
 				e.Status = statusIncomplete
 			}
-			was, to := o.Was, o.To
-			e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
+			if was, to := o.Was, o.To; was != to {
+				e.Changes = []audit.Change{{Path: "mode", Before: &was, After: &to}}
+			}
+			if o.Unbridged {
+				break
+			}
 			e.Bridge = &audit.Bridge{
 				Seconds:      math.Round(o.Took.Seconds()*10) / 10,
 				Nodes:        o.Nodes,

@@ -335,7 +335,7 @@ func TestSetAllToMonitoringIsNotDoneWhileATemporaryPolicyIsInForce(t *testing.T)
 	})
 
 	w, e := s.as("root", http.MethodPut, "/api/mode", map[string]string{"mode": "Monitoring"})
-	if w.Code < 400 || !strings.Contains(w.Body.String(), temp.GetName()) || !strings.Contains(w.Body.String(), "still in force") {
+	if w.Code < 400 || !strings.Contains(w.Body.String(), temp.GetName()) || !strings.Contains(w.Body.String(), "Still in Protect") {
 		t.Fatalf("answer: %d %s", w.Code, w.Body)
 	}
 	if e == nil || e.Status < 400 || !strings.Contains(e.Reason, temp.GetName()) || strings.Join(changes(e), ";") != "shop/zz-kills: Protect → Monitoring" {

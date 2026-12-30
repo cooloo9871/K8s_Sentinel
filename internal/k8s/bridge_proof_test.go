@@ -80,7 +80,7 @@ func (s *sentinel) ordinary(name string) {
 	if s.twin(&e, "exec-1", time.Now()) || e.PolicyName != name {
 		t.Errorf("its event is under %q", e.PolicyName)
 	}
-	if err := s.Delete(ctx, name, "shop"); err != nil || s.c.get("shop", name) != nil {
+	if _, err := s.Delete(ctx, name, "shop"); err != nil || s.c.get("shop", name) != nil {
 		t.Errorf("%s cannot be deleted: %v", name, err)
 	}
 }
@@ -237,7 +237,7 @@ func TestWhatMarksABridgeIsRefused(t *testing.T) {
 		p := allowlist("new-policy", "Sigkill")
 		mark(p)
 		data, _ := p.MarshalJSON()
-		if err := s.ApplyRaw(ctx, string(data), "mallory"); !errors.Is(err, ErrReserved) {
+		if _, err := s.ApplyRaw(ctx, string(data), "mallory"); !errors.Is(err, ErrReserved) {
 			t.Errorf("%s, as YAML: %v", name, err)
 		}
 	}
@@ -610,7 +610,7 @@ func TestAChangeCanBeToldToApplyAtOnce(t *testing.T) {
 		if len(s.outcomes) != 1 {
 			t.Fatalf("outcomes: %+v", s.outcomes)
 		}
-		if o := s.outcomes[0]; !o.Changed || o.By != "alice" || len(o.Nodes) != 0 || o.Reason != "Applied without waiting for the nodes, by bob." {
+		if o := s.outcomes[0]; !o.Changed || o.By != "alice" || len(o.Nodes) != 0 || o.Reason != "Applied without bridge by bob." || !o.Unbridged {
 			t.Errorf("outcome: %+v", o)
 		}
 	})

@@ -129,7 +129,7 @@ func TestSetAllToMonitoringSaysWhatItCouldNotStop(t *testing.T) {
 	held := c.hold()
 	c.refuseUpdate = k8serrors.NewForbidden(tracingPolicyNamespacedGVR.GroupResource(), held.GetName(), nil)
 	_, err := s.StopEnforcing(context.Background())
-	if err == nil || !strings.Contains(err.Error(), held.GetName()) || !strings.Contains(err.Error(), "still in force") {
+	if err == nil || !strings.Contains(err.Error(), held.GetName()) || !strings.Contains(err.Error(), "Still in Protect") {
 		t.Fatalf("Set all to Monitoring with a bridge that stays in Protect: %v", err)
 	}
 	for _, name := range []string{"api-allow", "zz-allow"} {

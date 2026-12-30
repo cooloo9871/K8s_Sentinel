@@ -67,18 +67,25 @@ export const policyApi = {
   get: (name: string, namespace?: string): Promise<PolicyRecord> =>
     api.get(`/policies/${name}`, { params: { namespace } }).then((r) => r.data),
 
-  create: (payload: CreatePolicyPayload): Promise<void> =>
+  create: (payload: CreatePolicyPayload): Promise<{ status: number } | void> =>
     api.post('/policies', payload),
 
   // The namespace the policy opened from is pinned on the request ("" for a
   // cluster-scoped one), so the server can refuse an edit that renames the
   // policy, moves it, or switches its kind — each would create a copy and
   // leave the original in place.
-  update: (name: string, payload: CreatePolicyPayload, namespace?: string): Promise<void> =>
+  // 202 when the change was started and is not yet in force: the list says how far it is.
+  update: (name: string, payload: CreatePolicyPayload, namespace?: string): Promise<{ status: number } | void> =>
     api.put(`/policies/${name}`, payload, { params: { namespace: namespace ?? '' } }),
 
-  delete: (name: string, namespace?: string): Promise<void> =>
+  // 202 when something holds the policy in the cluster: it is not gone.
+  delete: (name: string, namespace?: string): Promise<{ status: number; data?: { held?: string } } | void> =>
     api.delete(`/policies/${name}`, { params: { namespace } }),
+
+  // Makes at once the change that was not made because a node did not load
+  // the temporary policy.
+  applyWithoutBridge: (name: string, namespace?: string): Promise<void> =>
+    api.post(`/policies/${name}/apply`, null, { params: { namespace } }),
 
   // 202 when the change was started and is not yet in force: the list says how far it is.
   setMode: (name: string, namespace: string | undefined, mode: 'Monitoring' | 'Protect'): Promise<{ status: number } | void> =>
