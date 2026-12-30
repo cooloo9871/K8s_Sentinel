@@ -114,7 +114,7 @@ export function AdmissionEventsPage() {
             // any meaning, so the namespace choice is cleared with it.
             onChange: v => { setSources(v); setNamespaceFilter([]) },
             options: [
-              { key: 'audit', label: 'Audit log' },
+              { key: 'audit', label: 'API Server' },
               { key: 'k8s-event', label: 'K8s event' },
             ],
           },
@@ -180,7 +180,7 @@ export function AdmissionEventsPage() {
                         }
                       </TableCell>
                       <TableCell className="text-sm">
-                        {e.source === 'audit' ? 'audit log' : 'k8s event'}
+                        {e.source === 'audit' ? 'API Server' : 'K8s event'}
                       </TableCell>
                       <TableCell className="text-sm truncate" title={e.namespace}>{e.namespace || '—'}</TableCell>
                       <TableCell className="text-sm">

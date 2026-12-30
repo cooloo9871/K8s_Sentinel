@@ -93,3 +93,18 @@ describe('Admission Events with nothing to list', () => {
     expect(link()).toBeNull()
   })
 })
+
+describe('where an admission event came from', () => {
+  // Not "audit log": Settings has an Audit Log of its own.
+  it('is named alike in the filter and on each event', () => {
+    page.events = [event(), event({ id: 'e2', source: 'k8s-event', involvedKind: 'Pod', involvedName: 'api-2' })]
+    show()
+    fireEvent.click(screen.getByRole('button', { name: /Filter/ }))
+    expect(screen.getByRole('checkbox', { name: 'API Server' }).getAttribute('aria-checked')).toBe('true')
+    fireEvent.click(screen.getByRole('checkbox', { name: 'API Server' }))
+    expect(screen.getByRole('checkbox', { name: 'K8s event' })).toBeTruthy()
+    const sources = screen.getAllByRole('row').slice(1).map(r => r.querySelectorAll('td')[2]?.textContent)
+    expect(sources).toEqual(['API Server', 'K8s event'])
+    expect(document.body.textContent).not.toMatch(/audit log/i)
+  })
+})

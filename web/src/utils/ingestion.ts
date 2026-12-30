@@ -132,12 +132,12 @@ export function summarizeSources(
     const forwarders = audit.filter(a => !a.state)
     const silent = forwarders.filter(a => !a.connected).map(a => a.name).sort()
     const losing = forwarders.filter(a => isLosing(a.lastLostAt, now)).map(a => a.name).sort()
-    if (silent.length > 0) problems.push(`Audit log on ${silent.join(', ')}`)
-    else if (losing.length > 0) problems.push(`Audit log losing events on ${losing.join(', ')}`)
+    if (silent.length > 0) problems.push(`API Server on ${silent.join(', ')}`)
+    else if (losing.length > 0) problems.push(`API Server losing events on ${losing.join(', ')}`)
     else if (forwarders.length > 0) { /* they deliver it, whatever is posted to the webhook */ }
-    else if (webhook?.state === 'refused') problems.push('Audit log refused')
-    else if (webhook?.state === 'stopped') problems.push('Audit log stopped')
-    else if (webhook?.state === 'none') missing.push('No audit log')
+    else if (webhook?.state === 'refused') problems.push('API Server refused')
+    else if (webhook?.state === 'stopped') problems.push('API Server stopped')
+    else if (webhook?.state === 'none') missing.push('No API server events')
   }
   if (scanner !== 'muted') {
     total++

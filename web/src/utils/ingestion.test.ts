@@ -64,9 +64,9 @@ describe('summarizeSources', () => {
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2')]))
       .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1'), fw('m2', { connected: false })]).problems)
-      .toEqual(['Audit log on m2'])
+      .toEqual(['API Server on m2'])
     expect(summarizeSources([agent('n1')], null, 'muted', now, [fw('m1', { lastLostAt: '2026-01-01T00:09:00Z' })]).problems)
-      .toEqual(['Audit log losing events on m1'])
+      .toEqual(['API Server losing events on m1'])
   })
 
   it('counts the audit log on every cluster, and one that is not sent as missing, not as a problem', () => {
@@ -74,15 +74,15 @@ describe('summarizeSources', () => {
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('receiving')]))
       .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('none')]))
-      .toEqual({ reporting: 1, total: 2, problems: [], missing: ['No audit log'] })
+      .toEqual({ reporting: 1, total: 2, problems: [], missing: ['No API server events'] })
   })
 
   it('counts an audit log that is refused or has stopped as a source that is not delivering', () => {
     const hook = (state: string) => ({ name: 'kube-apiserver', connected: false, state })
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('refused')]))
-      .toEqual({ reporting: 1, total: 2, problems: ['Audit log refused'], missing: [] })
+      .toEqual({ reporting: 1, total: 2, problems: ['API Server refused'], missing: [] })
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [hook('stopped')]))
-      .toEqual({ reporting: 1, total: 2, problems: ['Audit log stopped'], missing: [] })
+      .toEqual({ reporting: 1, total: 2, problems: ['API Server stopped'], missing: [] })
   })
 
   it('goes by the forwarders where the cluster has them, whatever is posted to the webhook', () => {
@@ -92,7 +92,7 @@ describe('summarizeSources', () => {
         .toEqual({ reporting: 2, total: 2, problems: [], missing: [] })
     }
     expect(summarizeSources([agent('n1')], null, 'muted', 0, [{ name: 'm1', connected: false }, hook('refused')]).problems)
-      .toEqual(['Audit log on m1'])
+      .toEqual(['API Server on m1'])
   })
 
   it('counts a scanner that is stale or unreadable as not reporting', () => {
