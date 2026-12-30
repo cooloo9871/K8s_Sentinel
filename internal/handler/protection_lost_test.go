@@ -98,6 +98,7 @@ func newLostServer(t *testing.T) *lostServer {
 			list["items"] = s.pods
 			defer s.mu.Unlock()
 		}
+		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(list)
 	}))
 	t.Cleanup(api.Close)
