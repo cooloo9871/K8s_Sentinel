@@ -40,7 +40,7 @@ describe('the Signed Images form', () => {
     fireEvent.change(screen.getByLabelText('Image 1'), { target: { value: 'harbor.example.com/shop/*' } })
     fireEvent.click(screen.getByText('+ Add Image'))
     fireEvent.change(screen.getByLabelText('Image 2'), { target: { value: 'https://harbor.example.com/x' } })
-    expect(screen.getByText(/without https:\/\/ or spaces/)).toBeTruthy()
+    expect(screen.getByText(/An image is one repository .* or everything under a path/)).toBeTruthy()
     fireEvent.click(screen.getByText('+ Add Key'))
     fireEvent.change(screen.getByLabelText('Key 1 name'), { target: { value: 'release' } })
     fireEvent.change(screen.getByLabelText('Key 2 name'), { target: { value: 'release' } })

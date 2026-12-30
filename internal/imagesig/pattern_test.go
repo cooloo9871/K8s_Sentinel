@@ -98,3 +98,18 @@ func TestTheResourceKindHoldsTheSameSyntax(t *testing.T) {
 		t.Errorf("deploy/sentinel.yaml does not hold the pattern %s", PatternSyntax)
 	}
 }
+
+// And the form refuses it before it is sent, with the same sentence.
+func TestTheFormHoldsTheSameSyntax(t *testing.T) {
+	form, err := os.ReadFile("../../web/src/pages/vapSignedImages.tsx")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A / is escaped in a JavaScript expression, and nothing else differs.
+	if want := "IMAGE_PATTERN = /" + strings.ReplaceAll(PatternSyntax, "/", `\/`) + "/\n"; !strings.Contains(string(form), want) {
+		t.Errorf("the form does not hold %s", want)
+	}
+	if want := "IMAGE_RULE = '" + PatternRule + "'\n"; !strings.Contains(string(form), want) {
+		t.Errorf("the form does not hold %s", want)
+	}
+}

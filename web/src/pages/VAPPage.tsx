@@ -51,7 +51,7 @@ import {
 } from './vapMoreRules'
 import {
   type SignedImagesRule, SIGNED_POLICY_KIND, SIGNED_BINDING_KIND,
-  emptySignedImagesRule, signedImagesRuleValid, isSignedImagesManifest,
+  emptySignedImagesRule, signedImagesRuleValid, isSignedImagesManifest, privateKeyInManifest, keysSummary,
   generateSignedPolicyYaml, generateSignedBindingYaml, tryParseSignedPolicy, tryParseSignedBinding,
   SignedImagesFields,
 } from './vapSignedImages'
@@ -1681,6 +1681,11 @@ export function VAPPage() {
 
   const handleSave = async () => {
     if (!editor || !editorValid) return
+    const privateKey = privateKeyInManifest(editorYaml)
+    if (privateKey) {
+      toast.error(privateKey)
+      return
+    }
     setSaving(true)
     try {
       // By its kind: the two sets of routes take the same calls.
@@ -2700,7 +2705,10 @@ export function VAPPage() {
                           <Badge variant="outline" className="ml-2 text-[10px]">Not enforced</Badge>
                         </TableCell>
                         <TableCell className="text-muted-foreground">—</TableCell>
-                        <TableCell className="text-muted-foreground">{p.signed.keys.length} {p.signed.keys.length === 1 ? 'key' : 'keys'}</TableCell>
+                        <TableCell className="text-muted-foreground">
+                          {keysSummary(p.signed.keys).count}
+                          {keysSummary(p.signed.keys).unusable && <span className="ml-2 text-destructive">{keysSummary(p.signed.keys).unusable}</span>}
+                        </TableCell>
                         <TableCell className="text-muted-foreground text-xs">{p.createdBy}</TableCell>
                         <TableCell className="text-muted-foreground">{formatTWTime(p.createdAt)}</TableCell>
                         <TableCell className="text-right">
@@ -2778,6 +2786,7 @@ export function VAPPage() {
                         <TableCell className="font-medium">
                           {b.name}
                           {b.namespaces?.map(ns => <Badge key={ns} variant="outline" className="ml-2 font-mono text-[10px]">{ns}</Badge>)}
+                          {'problem' in b && b.problem && <Badge variant="destructive" className="ml-2 text-[10px]">Selector unreadable: no namespace</Badge>}
                         </TableCell>
                         <TableCell className="text-muted-foreground">{b.policyName}</TableCell>
                         <TableCell>

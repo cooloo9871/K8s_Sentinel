@@ -23,15 +23,49 @@ export const emptySignedImagesRule = (): SignedImagesRule => ({ images: [''], ke
 
 const PEM = /^-----BEGIN PUBLIC KEY-----\s+[A-Za-z0-9+/=\s]+-----END PUBLIC KEY-----$/
 
+const PRIVATE_KEY_PASTED = 'This is a private key. Paste the public key (cosign.pub).'
+
 // What is wrong with a pasted key, or '' when it is a public key or nothing yet.
 export function publicKeyProblem(text: string): string {
-  if (text.includes('PRIVATE KEY')) return 'This is a private key. Paste the public key (cosign.pub).'
+  if (text.includes('PRIVATE KEY')) return PRIVATE_KEY_PASTED
   const t = text.trim()
   if (t === '' || PEM.test(t)) return ''
   return 'One PEM public key: -----BEGIN PUBLIC KEY----- to -----END PUBLIC KEY-----'
 }
 
-const imageOk = (image: string) => !/\s/.test(image.trim()) && !image.includes('://')
+// What an image pattern may be: the same expression, and the same sentence,
+// as internal/imagesig/pattern.go and the resource kind hold.
+export const IMAGE_PATTERN = /^(\*|([a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?\/)?([a-z0-9]+([._-]+[a-z0-9]+)*\/)*([a-z0-9]+([._-]+[a-z0-9]+)*|\*))$/
+export const IMAGE_RULE = 'An image is one repository (registry.example.com/team/app) or everything under a path (registry.example.com/team/*); * alone is every image. Lower case, without tag or digest.'
+
+// What is wrong with an image pattern, or '' when it is one or nothing yet.
+export function imageProblem(text: string): string {
+  const image = text.trim()
+  if (image === '') return ''
+  if (!IMAGE_PATTERN.test(image) || image.length > 512) return IMAGE_RULE
+  // A container runtime would read a host alone as an image of Docker Hub.
+  if (!image.includes('/') && /[.:]/.test(image)) return `To name every image of a registry, write ${image}/*. ${IMAGE_RULE}`
+  return ''
+}
+
+const imageOk = (image: string) => imageProblem(image) === ''
+
+// A manifest written in the YAML editor is refused here, before it is sent,
+// when it holds a private key: Sentinel would refuse it too, but by then it
+// has crossed the network.
+export function privateKeyInManifest(rawYaml: string): string {
+  return isSignedImagesManifest(rawYaml) && rawYaml.includes('PRIVATE KEY') ? PRIVATE_KEY_PASTED : ''
+}
+
+// The keys of a policy as its row in the list says them. One written past
+// Sentinel that is not a public key has no fingerprint, and is counted apart.
+export function keysSummary(keys: { fingerprint: string }[]): { count: string; unusable: string } {
+  const bad = keys.filter(k => !k.fingerprint).length
+  return {
+    count: `${keys.length} ${keys.length === 1 ? 'key' : 'keys'}`,
+    unusable: bad === 0 ? '' : `${bad} not a public key`,
+  }
+}
 const cleanImages = (rule: SignedImagesRule) => rule.images.map(i => i.trim()).filter(Boolean)
 
 export function signedImagesRuleValid(rule: SignedImagesRule): boolean {
@@ -220,7 +254,7 @@ export function SignedImagesFields({ rule, onChange }: { rule: SignedImagesRule;
                 </Button>
               )}
             </div>
-            {!imageOk(image) && <p className="text-xs text-destructive">As written in a Pod, without https:// or spaces.</p>}
+            {!imageOk(image) && <p className="text-xs text-destructive">{imageProblem(image)}</p>}
           </div>
         ))}
       </div>

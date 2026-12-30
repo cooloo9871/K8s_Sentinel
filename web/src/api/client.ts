@@ -324,6 +324,8 @@ export interface SignedBindingRecord {
   createdAt: string
   rawYaml: string
   namespaces?: string[]
+  // Why the binding is for no namespace: its selector cannot be read.
+  problem?: string
 }
 
 export interface AdmissionEvent {

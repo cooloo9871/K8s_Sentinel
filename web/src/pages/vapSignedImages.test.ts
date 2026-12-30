@@ -4,6 +4,7 @@ import {
   emptySignedImagesRule, signedImagesRuleValid, publicKeyProblem,
   generateSignedPolicyYaml, generateSignedBindingYaml,
   tryParseSignedPolicy, tryParseSignedBinding, isSignedImagesManifest,
+  IMAGE_RULE, imageProblem, privateKeyInManifest, keysSummary,
 } from './vapSignedImages'
 
 // Made for this test and used nowhere: the public half of a throwaway P-256 key.
@@ -16,7 +17,7 @@ MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgTHISISNOTAREALKEY
 -----END PRIVATE KEY-----`
 
 const rule = () => ({
-  images: ['harbor.example.com/shop/*', '  harbor.example.com/base/nginx:*  ', ''],
+  images: ['harbor.example.com/shop/*', '  harbor.example.com/base/nginx  ', ''],
   keys: [{ name: 'release-2026', publicKey: PUBLIC + '\n' }],
 })
 
@@ -40,7 +41,7 @@ describe('Signed Images policy', () => {
     expect(doc.apiVersion).toBe('sentinel.io/v1')
     expect(doc.kind).toBe('ImageSignaturePolicy')
     expect(doc.metadata.name).toBe('signed-shop-images')
-    expect(doc.spec.images).toEqual(['harbor.example.com/shop/*', 'harbor.example.com/base/nginx:*'])
+    expect(doc.spec.images).toEqual(['harbor.example.com/shop/*', 'harbor.example.com/base/nginx'])
     expect(doc.spec.keys).toEqual([{ name: 'release-2026', publicKey: PUBLIC + '\n' }])
   })
 
@@ -80,7 +81,7 @@ describe('Signed Images policy', () => {
     const parsed = tryParseSignedPolicy(fromCluster(generateSignedPolicyYaml('signed-shop-images', rule())))
     expect(parsed).toEqual({
       name: 'signed-shop-images',
-      rule: { images: ['harbor.example.com/shop/*', 'harbor.example.com/base/nginx:*'], keys: [{ name: 'release-2026', publicKey: PUBLIC + '\n' }] },
+      rule: { images: ['harbor.example.com/shop/*', 'harbor.example.com/base/nginx'], keys: [{ name: 'release-2026', publicKey: PUBLIC + '\n' }] },
     })
     // One of a limited account carries the server's mark, which the server keeps.
     expect(tryParseSignedPolicy(fromCluster(generateSignedPolicyYaml('p', rule()), d => { d.metadata.annotations['sentinel.io/namespaces'] = 'shop' }))).not.toBeNull()
@@ -130,5 +131,37 @@ describe('Signed Images binding', () => {
     const saved = generateSignedBindingYaml('b', 'p', 'include', ['shop'])
     expect(tryParseSignedBinding(fromCluster(saved, d => { d.spec.matchResources.namespaceSelector.matchLabels = { team: 'a' } }))).toBeNull()
     expect(tryParseSignedBinding(fromCluster(saved, d => { d.metadata.labels = { a: 'b' } }))).toBeNull()
+  })
+})
+
+describe('an image pattern', () => {
+  it('is one repository, everything under a path, or every image', () => {
+    for (const ok of ['', '*', 'nginx', 'bitnami/nginx', 'registry.example.com/team/app', 'registry.example.com:5000/team/*', 'registry.example.com/*', ' registry.example.com/team/* ']) {
+      expect(imageProblem(ok), ok).toBe('')
+    }
+    for (const bad of ['**', '*/*', 'registry.example.com/team*', 'harbor.example.com*', 'r/x,y', 'r/x y', 'nginx:1.27',
+      'registry.example.com/app@sha256:' + 'a'.repeat(64), 'Registry.example.com/app', 'https://registry.example.com/app']) {
+      expect(imageProblem(bad), bad).toBe(IMAGE_RULE)
+    }
+    expect(imageProblem('registry.example.com')).toBe('To name every image of a registry, write registry.example.com/*. ' + IMAGE_RULE)
+    expect(signedImagesRuleValid({ ...rule(), images: ['registry.example.com/team*'] })).toBe(false)
+  })
+})
+
+describe('the YAML editor', () => {
+  it('does not send a Signed Images manifest that holds a private key', () => {
+    const withPrivate = generateSignedPolicyYaml('p', rule()).replace(PUBLIC.split('\n')[1], PRIVATE.split('\n')[1]).replace('BEGIN PUBLIC KEY', 'BEGIN PRIVATE KEY')
+    expect(privateKeyInManifest(withPrivate)).toMatch(/private key/)
+    expect(privateKeyInManifest(generateSignedBindingYaml('b', 'p', 'all', []) + '# -----BEGIN EC PRIVATE KEY-----\n')).toMatch(/private key/)
+    expect(privateKeyInManifest(generateSignedPolicyYaml('p', rule()))).toBe('')
+    // An admission policy is not this page's to judge by a word in it.
+    expect(privateKeyInManifest('kind: ValidatingAdmissionPolicy\nmetadata:\n  name: no-PRIVATE KEY-mounts\n')).toBe('')
+  })
+})
+
+describe('the list', () => {
+  it('counts apart the keys that are not public keys', () => {
+    expect(keysSummary([{ fingerprint: 'SHA256:aa' }])).toEqual({ count: '1 key', unusable: '' })
+    expect(keysSummary([{ fingerprint: 'SHA256:aa' }, { fingerprint: '' }, { fingerprint: '' }])).toEqual({ count: '3 keys', unusable: '2 not a public key' })
   })
 })
