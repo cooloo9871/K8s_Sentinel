@@ -329,7 +329,9 @@ func (k *killed) seenIn(pod *PodInfo) {
 	if pod.UID != k.uid {
 		n := 0
 		for _, t := range k.times {
-			if !t.Before(pod.Created) {
+			// A pod's time of making is in whole seconds, and nothing runs
+			// in it in its first.
+			if t.Unix() > pod.Created.Unix() {
 				k.times[n] = t
 				n++
 			}

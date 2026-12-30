@@ -68,10 +68,10 @@ func (s *rolloutScene) web() {
 	s.newest["shop/Deployment/web"] = "v2"
 }
 
-// fresh is a pod made and started now.
+// fresh is a pod made three seconds ago and started now.
 func (s *rolloutScene) fresh(workload, version, name string) *corev1.Pod {
 	pod := s.pod(workload, version, name)
-	pod.CreationTimestamp = metav1.NewTime(s.now)
+	pod.CreationTimestamp = metav1.NewTime(s.now.Add(-3 * time.Second))
 	s.start(name, "app")
 	return pod
 }
@@ -804,10 +804,18 @@ func TestKillsOfAnEarlierPodOfThatName(t *testing.T) {
 		s.kill("db-1", "app", "db-allow", "/usr/bin/pg_old")
 	}
 	s.quiet(1, "the old version, killed in and running")
+	// Killed once more, and replaced within the second: a pod's time of
+	// making is given in whole seconds.
+	at := s.now
+	s.now = at.Add(300 * time.Millisecond)
+	s.kill("db-1", "app", "db-allow", "/usr/bin/pg_old")
+	s.kill("db-1", "app", "db-allow", "/usr/bin/pg_late")
 	delete(s.pods, "shop/db-1")
-	s.now = s.now.Add(5 * time.Second)
-	s.fresh("StatefulSet/db", "r2", "db-1").UID = "db-1-second"
+	s.now = at
+	again := s.fresh("StatefulSet/db", "r2", "db-1")
+	again.UID, again.CreationTimestamp = "db-1-second", metav1.NewTime(at)
 	s.newest["shop/StatefulSet/db"] = "r2"
+	s.now = at.Add(2 * time.Second)
 	s.kill("db-1", "app", "db-allow", "/usr/bin/pg_new")
 	s.stop("db-1", "app", 2*time.Second)
 	s.want(s.look(), []string{"shop/db-allow blocks StatefulSet shop/db r2: /usr/bin/pg_new ×1; 1 restarting, 1 running"}, "only what the new pod was killed for")
