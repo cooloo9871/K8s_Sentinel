@@ -2,6 +2,7 @@ package k8s
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/client-go/util/retry"
 )
 
 // Quarantine cuts a pod off from the network without killing it, so the process,
@@ -31,6 +33,16 @@ const (
 	// object rather than living somewhere that a restart would clear.
 	quarantineByAnnotation = "sentinel.io/quarantined-by"
 	quarantineAtAnnotation = "sentinel.io/quarantined-at"
+
+	// Keep: the label a ReplicaSet selects its pods by is given KeptHash, so
+	// the ReplicaSet no longer counts the pod and neither a rollout nor a
+	// scale-down deletes it. The Deployment starts a replacement. Every other
+	// label stays, and they are what the Tracing Policies select the pod by.
+	podTemplateHashLabel = "pod-template-hash"
+	// KeptHash is what pod-template-hash reads on a kept pod.
+	KeptHash = "quarantined"
+	// The Deployment and the hash the pod had, as "web/7c9d8f6b5", for the record.
+	keptFromAnnotation = "sentinel.io/kept-from"
 
 	quarantinePolicyName = "sentinel-quarantine"
 	// QuarantinePolicyName is the policy that isolates quarantined pods.
@@ -63,6 +75,11 @@ type QuarantinedPod struct {
 	// State is one of the Quarantine* states, and empty where it cannot be
 	// read: no Cilium, or a ClusterRole from before v0.94.22.
 	State string `json:"state,omitempty"`
+	// Kept is whether the pod was taken out of its Deployment, and absent
+	// for a pod that is no Deployment's: there is nothing to keep it from.
+	Kept *bool `json:"kept,omitempty"`
+	// Deployment is the one it is in, or was kept from, where that is known.
+	Deployment string `json:"deployment,omitempty"`
 }
 
 // quarantinePolicy is the one policy that does the containing.
@@ -207,14 +224,161 @@ type Quarantined struct {
 	By     string `json:"quarantinedBy,omitempty"`
 	At     string `json:"quarantinedAt,omitempty"`
 	Policy string `json:"policy,omitempty"`
+	// What keeping changes: see KeptHash.
+	TemplateHash string `json:"podTemplateHash,omitempty"`
+	Kept         string `json:"kept,omitempty"`
+	KeptFrom     string `json:"keptFrom,omitempty"`
+	// Why not, when keep was asked for and the pod is quarantined without it.
+	NotKept string `json:"notKept,omitempty"`
 }
 
 func quarantinedOf(p *corev1.Pod, policy string) Quarantined {
-	q := Quarantined{By: p.Annotations[quarantineByAnnotation], At: p.Annotations[quarantineAtAnnotation], Policy: policy}
+	q := Quarantined{
+		By: p.Annotations[quarantineByAnnotation], At: p.Annotations[quarantineAtAnnotation], Policy: policy,
+		TemplateHash: p.Labels[podTemplateHashLabel], KeptFrom: p.Annotations[keptFromAnnotation],
+	}
 	if v, ok := p.Labels[QuarantineLabel]; ok {
 		q.Label = QuarantineLabel + "=" + v
 	}
+	if isKept(p) {
+		q.Kept = "yes"
+	}
 	return q
+}
+
+func isKept(p *corev1.Pod) bool { return p.Labels[podTemplateHashLabel] == KeptHash }
+
+// deploymentOf names the Deployment whose pod this is: one owned by a
+// ReplicaSet that selects by pod-template-hash and is itself a Deployment's.
+// Empty for any other pod.
+func (s *Store) deploymentOf(ctx context.Context, p *corev1.Pod) (string, error) {
+	owner := metav1.GetControllerOf(p)
+	if owner == nil || owner.Kind != "ReplicaSet" {
+		return "", nil
+	}
+	rs, err := s.typed.AppsV1().ReplicaSets(p.Namespace).Get(ctx, owner.Name, metav1.GetOptions{})
+	if err != nil {
+		return "", fmt.Errorf("read ReplicaSet %s/%s: %w", p.Namespace, owner.Name, err)
+	}
+	if rs.Spec.Selector == nil || rs.Spec.Selector.MatchLabels[podTemplateHashLabel] == "" {
+		return "", nil
+	}
+	if dep := metav1.GetControllerOf(rs); dep != nil && dep.Kind == "Deployment" {
+		return dep.Name, nil
+	}
+	return "", nil
+}
+
+// Why a pod was quarantined and not kept, in words that are Sentinel's own:
+// they go to whoever asked and into the Audit Log, and what the cluster says
+// can quote what was sent to it.
+const (
+	// NotADeployments is the one reason that is not a failure: for such a pod
+	// keep is never offered.
+	NotADeployments = "it is not a Deployment's"
+
+	notKeptDeleting = "it is already being deleted"
+	notKeptUnread   = "its ReplicaSet could not be read"
+	notKeptBusy     = "it kept changing while Sentinel tried"
+	notKeptReleased = "it is no longer quarantined"
+	notKeptRefused  = "the cluster refused the change"
+)
+
+// keptFrom is what the kept-from annotation of this pod would say, or why
+// the pod cannot be kept.
+//
+// Only a Deployment's pod can. A StatefulSet would never replace the member
+// taken out of it, and for a DaemonSet or a Job the label to change is often
+// the one a Tracing Policy selects by, so keeping would end the protection.
+func (s *Store) keptFrom(ctx context.Context, p *corev1.Pod) (from, not string) {
+	if p.DeletionTimestamp != nil {
+		return "", notKeptDeleting
+	}
+	dep, err := s.deploymentOf(ctx, p)
+	if err != nil {
+		return "", notKeptUnread
+	}
+	if dep == "" {
+		return "", NotADeployments
+	}
+	return dep + "/" + p.Labels[podTemplateHashLabel], ""
+}
+
+// Keepable reports whether keep is offered for the pod.
+func (s *Store) Keepable(ctx context.Context, namespace, pod string) bool {
+	if s.typed == nil {
+		return false
+	}
+	p, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{})
+	if err != nil {
+		return false
+	}
+	_, not := s.keptFrom(ctx, p)
+	return not == ""
+}
+
+// podMeta is the metadata of a merge patch of a pod.
+type podMeta struct {
+	// Set, the patch is refused when the pod has changed since it was read.
+	ResourceVersion string             `json:"resourceVersion,omitempty"`
+	Labels          map[string]*string `json:"labels"`
+	Annotations     map[string]*string `json:"annotations,omitempty"`
+}
+
+// keep takes a quarantined pod out of its ReplicaSet, and says why not when
+// it could not. p is the pod as it was last read.
+//
+// The change is made on the condition that the pod is still as it was read:
+// between the two a rollout may have begun to delete it, or someone released
+// it, and neither is to be reported as kept. A pod that changed is read again
+// and decided again, four times in about a third of a second; one that
+// changes faster than that is not kept, and is quarantined all the same.
+func (s *Store) keep(ctx context.Context, p *corev1.Pod) (last *corev1.Pod, not string) {
+	namespace, name := p.Namespace, p.Name
+	last = p
+	err := retry.RetryOnConflict(retry.DefaultBackoff, func() error {
+		if p == nil {
+			read, err := s.typed.CoreV1().Pods(namespace).Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				not = notKeptRefused
+				return nil
+			}
+			p, last = read, read
+		}
+		not = ""
+		if isKept(p) {
+			return nil
+		}
+		if p.Labels[QuarantineLabel] != "true" {
+			not = notKeptReleased
+			return nil
+		}
+		from, why := s.keptFrom(ctx, p)
+		if why != "" {
+			not = why
+			return nil
+		}
+		hash := KeptHash
+		after, err := s.patchPod(ctx, namespace, name, podMeta{
+			ResourceVersion: p.ResourceVersion,
+			Labels:          map[string]*string{podTemplateHashLabel: &hash},
+			Annotations:     map[string]*string{keptFromAnnotation: &from},
+		})
+		switch {
+		case err == nil:
+			last = after
+		case k8serrors.IsConflict(err):
+			p = nil
+			return err
+		default:
+			not = notKeptRefused
+		}
+		return nil
+	})
+	if err != nil {
+		not = notKeptBusy
+	}
+	return last, not
 }
 
 // Quarantine contains a pod. The policy is ensured first: labelling a pod when
@@ -223,7 +387,16 @@ func quarantinedOf(p *corev1.Pod, policy string) Quarantined {
 // It returns what the pod carried before and carries now, for the Audit Log.
 // The policy is in the first only when it was there already: the first
 // quarantine on a cluster is what creates it.
-func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) (was, now Quarantined, err error) {
+//
+// Isolation comes first. With keep, the pod is quarantined by the same single
+// change as without, and only then taken out of its Deployment (see KeptHash)
+// by a second. Whatever stops the second, the pod is quarantined: now says
+// that it was not kept and why, and there is no error. The state in between,
+// quarantined and not kept, is what every quarantine was before there was
+// keep; kept and not quarantined never occurs.
+//
+// To keep a pod that is quarantined already, and not quarantine it: see Keep.
+func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string, keep bool) (was, now Quarantined, err error) {
 	if namespace == "" || pod == "" {
 		return was, now, fmt.Errorf("namespace and pod are required")
 	}
@@ -231,19 +404,19 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) (was,
 	if err != nil {
 		return was, now, err
 	}
-	if before, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{}); err == nil {
-		was = quarantinedOf(before, policy)
+	at := s.typed.CoreV1().Pods(namespace)
+	p, err := at.Get(ctx, pod, metav1.GetOptions{})
+	if err == nil {
+		was = quarantinedOf(p, policy)
 	}
 	if created {
 		was.Policy = ""
 	}
-	patch := fmt.Sprintf(
-		`{"metadata":{"labels":{%q:"true"},"annotations":{%q:%q,%q:%q}}}`,
-		QuarantineLabel,
-		quarantineByAnnotation, by,
-		quarantineAtAnnotation, time.Now().UTC().Format(time.RFC3339),
-	)
-	after, err := s.patchPod(ctx, namespace, pod, patch)
+	yes, when := "true", time.Now().UTC().Format(time.RFC3339)
+	p, err = s.patchPod(ctx, namespace, pod, podMeta{
+		Labels:      map[string]*string{QuarantineLabel: &yes},
+		Annotations: map[string]*string{quarantineByAnnotation: &by, quarantineAtAnnotation: &when},
+	})
 	if err != nil {
 		if created {
 			// The pod is as it was, and the policy is there that was not.
@@ -252,61 +425,100 @@ func (s *Store) Quarantine(ctx context.Context, namespace, pod, by string) (was,
 		return was, now, err
 	}
 	s.invalidateAttribution()
-	return was, quarantinedOf(after, policy), nil
+	if !keep {
+		return was, quarantinedOf(p, policy), nil
+	}
+	kept, not := s.keep(ctx, p)
+	now = quarantinedOf(kept, policy)
+	if not != "" {
+		now.Kept, now.NotKept = "no", not
+	}
+	return was, now, nil
+}
+
+// Keep takes a pod that is quarantined out of its Deployment, and does
+// nothing else: for a pod quarantined without keep, or by v0.99. Who
+// quarantined it and when stay as they are.
+//
+// It never quarantines. The list it is asked from may be older than a
+// release, and a pod somebody let go is not to be cut off again by a button
+// that says Keep: not says so, and the pod is as it was. The change carries
+// the version the pod was read at (see keep), so a release in between is seen.
+func (s *Store) Keep(ctx context.Context, namespace, pod string) (was, now Quarantined, not string, err error) {
+	if s.typed == nil {
+		return was, now, "", fmt.Errorf("no cluster connection")
+	}
+	p, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{})
+	if err != nil {
+		return was, now, "", podError(namespace, pod, err)
+	}
+	last, not := s.keep(ctx, p)
+	return quarantinedOf(p, ""), quarantinedOf(last, ""), not, nil
 }
 
 // Release lets a pod back onto the network by removing the label. The
 // annotations go with it, so a pod quarantined again later does not carry the
 // previous decision's timestamp.
 //
-// It returns what the pod carried before, for the Audit Log.
-func (s *Store) Release(ctx context.Context, namespace, pod string) (was Quarantined, err error) {
+// A kept pod stays outside its Deployment: put back, its ReplicaSet would
+// have one pod too many and delete one at once, possibly a healthy one. And
+// Sentinel deletes no pod.
+//
+// It returns what the pod carried before and carries now, for the Audit Log.
+func (s *Store) Release(ctx context.Context, namespace, pod string) (was, now Quarantined, err error) {
 	if s.typed != nil {
 		if before, err := s.typed.CoreV1().Pods(namespace).Get(ctx, pod, metav1.GetOptions{}); err == nil {
 			was = quarantinedOf(before, "")
 		}
 	}
-	patch := fmt.Sprintf(
-		`{"metadata":{"labels":{%q:null},"annotations":{%q:null,%q:null}}}`,
-		QuarantineLabel, quarantineByAnnotation, quarantineAtAnnotation,
-	)
-	if _, err := s.patchPod(ctx, namespace, pod, patch); err != nil {
-		return was, err
+	after, err := s.patchPod(ctx, namespace, pod, podMeta{
+		Labels:      map[string]*string{QuarantineLabel: nil},
+		Annotations: map[string]*string{quarantineByAnnotation: nil, quarantineAtAnnotation: nil},
+	})
+	if err != nil {
+		return was, now, err
 	}
 	s.invalidateAttribution()
 	// The denials in the topology buffer were caused by the policy just lifted,
 	// so they describe a state that no longer exists.
 	s.PruneBlockedFor(namespace, pod)
-	return was, nil
+	return was, quarantinedOf(after, ""), nil
 }
 
-func (s *Store) patchPod(ctx context.Context, namespace, pod, patch string) (*corev1.Pod, error) {
+func (s *Store) patchPod(ctx context.Context, namespace, pod string, m podMeta) (*corev1.Pod, error) {
 	if s.typed == nil {
 		return nil, fmt.Errorf("kubernetes client not initialised")
 	}
+	patch, _ := json.Marshal(map[string]podMeta{"metadata": m})
 	patched, err := s.typed.CoreV1().Pods(namespace).Patch(
-		ctx, pod, types.MergePatchType, []byte(patch), metav1.PatchOptions{})
+		ctx, pod, types.MergePatchType, patch, metav1.PatchOptions{})
+	if err != nil {
+		return nil, podError(namespace, pod, err)
+	}
+	return patched, nil
+}
+
+// podError says why a pod could not be read or labelled.
+func podError(namespace, pod string, err error) error {
 	switch {
-	case err == nil:
-		return patched, nil
 	case k8serrors.IsNotFound(err):
 		// The commonest refusal by far: events outlive the pods that raised them,
 		// so the button is still there on an event whose workload was replaced
 		// hours ago. "not found" alone reads like a bug in Sentinel.
-		return nil, fmt.Errorf("pod %s/%s no longer exists; it was probably replaced since this event",
+		return fmt.Errorf("pod %s/%s no longer exists; it was probably replaced since this event",
 			namespace, pod)
 	case k8serrors.IsForbidden(err) && strings.Contains(err.Error(), "security context constraint"):
 		// OpenShift checks a pod again when it is changed, against what the
 		// one changing it and the pod's own ServiceAccount may use. A pod an
 		// administrator made directly runs under the administrator's rights,
 		// which neither has.
-		return nil, fmt.Errorf("OpenShift refused the label on pod %s/%s: it runs under a security context constraint that neither its ServiceAccount nor Sentinel may use, as a pod created directly by an administrator does",
+		return fmt.Errorf("OpenShift refused the label on pod %s/%s: it runs under a security context constraint that neither its ServiceAccount nor Sentinel may use, as a pod created directly by an administrator does",
 			namespace, pod)
 	case k8serrors.IsForbidden(err):
-		return nil, fmt.Errorf("not allowed to label pod %s/%s; the ClusterRole needs pods/patch: %w",
+		return fmt.Errorf("not allowed to label pod %s/%s; the ClusterRole needs pods/patch: %w",
 			namespace, pod, err)
 	default:
-		return nil, fmt.Errorf("label pod %s/%s: %w", namespace, pod, err)
+		return fmt.Errorf("label pod %s/%s: %w", namespace, pod, err)
 	}
 }
 
@@ -329,14 +541,23 @@ func (s *Store) ListQuarantined(ctx context.Context) ([]QuarantinedPod, error) {
 		if readsState {
 			state = s.quarantineState(ctx, p.Namespace, p.Name, p.Annotations[quarantineAtAnnotation])
 		}
-		out = append(out, QuarantinedPod{
+		q := QuarantinedPod{
 			Namespace: p.Namespace,
 			Pod:       p.Name,
 			Node:      p.Spec.NodeName,
 			By:        p.Annotations[quarantineByAnnotation],
 			At:        p.Annotations[quarantineAtAnnotation],
 			State:     state,
-		})
+		}
+		if kept := isKept(&p); kept {
+			q.Kept = &kept
+			q.Deployment, _, _ = strings.Cut(p.Annotations[keptFromAnnotation], "/")
+		} else if p.DeletionTimestamp != nil {
+			// It cannot be kept any more, so there is nothing to offer.
+		} else if dep, _ := s.deploymentOf(ctx, &p); dep != "" {
+			q.Kept, q.Deployment = &kept, dep
+		}
+		out = append(out, q)
 	}
 	return out, nil
 }

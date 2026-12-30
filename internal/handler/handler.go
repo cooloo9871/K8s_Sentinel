@@ -226,6 +226,7 @@ func New(cfg Config) http.Handler {
 		r.Group(func(r chi.Router) {
 			r.Use(need(auth.AreaQuarantine, view))
 			r.Get("/api/quarantine", bounded(listQuarantined(cfg.Store)))
+			r.Get("/api/quarantine/{namespace}/{pod}", keepable(cfg.Store))
 			r.Group(func(r chi.Router) {
 				r.Use(need(auth.AreaQuarantine, manage), logGate)
 				r.Post("/api/quarantine", quarantinePod(cfg.Store))

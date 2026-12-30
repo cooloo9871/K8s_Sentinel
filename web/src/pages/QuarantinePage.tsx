@@ -49,6 +49,20 @@ export function QuarantinePage() {
   }, [settling, load])
   const showsState = pods.some(p => p.state)
 
+  const keep = async (p: QuarantinedPod) => {
+    setBusy(p.namespace + '/' + p.pod)
+    try {
+      await quarantineApi.keep(p.namespace, p.pod)
+      toast.success(`${p.pod} kept`)
+    } catch (err) {
+      toast.error(err instanceof Error ? `${p.pod}: ${err.message}` : `Could not keep ${p.pod}`)
+    } finally {
+      // Refused, the row was out of date: released, or being deleted, since.
+      load()
+      setBusy('')
+    }
+  }
+
   const release = async (p: QuarantinedPod) => {
     setReleasing(null)
     setBusy(p.namespace + '/' + p.pod)
@@ -111,9 +125,10 @@ export function QuarantinePage() {
                   <TableHead>Pod</TableHead>
                   <TableHead>Node</TableHead>
                   {showsState && <TableHead>Status</TableHead>}
+                  <TableHead>Kept</TableHead>
                   <TableHead>By</TableHead>
                   <TableHead>Quarantined</TableHead>
-                  <TableHead className="w-24" />
+                  <TableHead className="w-36" />
                 </TableRow>
               </TableHeader>
               <TableBody>
@@ -131,9 +146,22 @@ export function QuarantinePage() {
                           {p.state ? quarantineStateLabel[p.state] : '—'}
                         </TableCell>
                       )}
+                      <TableCell className="text-sm">
+                        {p.kept === undefined ? '—' : p.kept ? 'Yes' : 'No'}
+                      </TableCell>
                       <TableCell className="text-sm">{p.by || '—'}</TableCell>
                       <TableCell className="text-sm">{p.at ? formatTWTime(p.at) : '—'}</TableCell>
-                      <TableCell>
+                      <TableCell className="space-x-4 text-right">
+                        {canEdit && p.kept === false && (
+                          <button
+                            type="button"
+                            className="text-sm text-primary hover:underline disabled:opacity-50"
+                            disabled={busy === key}
+                            onClick={() => keep(p)}
+                          >
+                            Keep
+                          </button>
+                        )}
                         {canEdit && (
                           <button
                             type="button"
@@ -163,6 +191,9 @@ export function QuarantinePage() {
                 {releasing?.namespace}/{releasing?.pod}
               </span>{' '}
               goes back on the network. This does not clear whatever got it contained.
+              {releasing?.kept && (
+                <> It stays outside {releasing.deployment ? `Deployment ${releasing.deployment}` : 'its Deployment'} until it is deleted.</>
+              )}
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
